@@ -3,6 +3,7 @@ package main
 // app.log：记下启动、退出和致命错误。
 // windowsgui 版本没有控制台，进程要是自己退了，事后只能靠这个文件知道为什么。
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -23,14 +24,28 @@ func appLogPath() string {
 	return filepath.Join(dir, "app.log")
 }
 
+// truncateTail 保留尾部约 keep 字节，但只在换行处切。
+// 直接按字节切会把 UTF-8 汉字劈成半个字符，截断后的第一行永远是乱码，
+// 而乱码正好出现在最该看的位置（上一次崩溃前后几行）。
+func truncateTail(data []byte, keep int) []byte {
+	if len(data) <= keep {
+		return data
+	}
+	cut := len(data) - keep
+	if i := bytes.IndexByte(data[cut:], '\n'); i >= 0 {
+		return data[cut+i+1:]
+	}
+	return data[cut:]
+}
+
 // logEvent 追加一行日志；超过 256 KB 先截到后 64 KB，免得无限长。
 func logEvent(format string, a ...any) {
 	appLogMu.Lock()
 	defer appLogMu.Unlock()
 	path := appLogPath()
 	if fi, err := os.Stat(path); err == nil && fi.Size() > 256*1024 {
-		if data, err := os.ReadFile(path); err == nil && len(data) > 64*1024 {
-			_ = os.WriteFile(path, data[len(data)-64*1024:], 0o644)
+		if data, err := os.ReadFile(path); err == nil {
+			_ = os.WriteFile(path, truncateTail(data, 64*1024), 0o644)
 		}
 	}
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)

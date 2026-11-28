@@ -1,0 +1,232 @@
+package main
+
+// 地图相关的路由：手动选图/楼层、当前位置、路线转发、小地图页面。
+// 全部从 main.go 那个 640 行的 handler() 里搬出来的，逻辑没改，
+// 只是把闭包变量换成了 appEnv 上的字段。
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"sync"
+	"time"
+)
+
+func registerMapRoutes(mux *http.ServeMux, env *appEnv) {
+	mux.HandleFunc("POST /manual-map", func(w http.ResponseWriter, r *http.Request) {
+		if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host {
+			http.Error(w, "Invalid origin", 403)
+			return
+		}
+		id := r.URL.Query().Get("id")
+		if _, ok := maps[id]; id != "" && !ok {
+			http.Error(w, "Unknown map", 400)
+			return
+		}
+		mapChoice.Lock()
+		mapChoice.ID = id
+		mapChoice.Raid = ""
+		mapChoice.Unlock()
+		floorChoice.Lock()
+		floorChoice.Map, floorChoice.Raid, floorChoice.Image = "", "", ""
+		floorChoice.Unlock()
+		w.WriteHeader(204)
+	})
+
+	mux.HandleFunc("POST /manual-floor", func(w http.ResponseWriter, r *http.Request) {
+		if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host {
+			http.Error(w, "Invalid origin", 403)
+			return
+		}
+		image := r.URL.Query().Get("id")
+		activeState.RLock()
+		mapID, raidID := activeState.Map, activeState.Raid
+		activeState.RUnlock()
+		if image != "" {
+			m, ok := maps[mapID]
+			if !ok {
+				http.Error(w, "No active map", 400)
+				return
+			}
+			if _, ok := m.floorByKey(image); !ok {
+				http.Error(w, "Unknown floor", 400)
+				return
+			}
+		}
+		floorChoice.Lock()
+		floorChoice.Map, floorChoice.Raid, floorChoice.Image = mapID, raidID, image
+		floorChoice.Unlock()
+		w.WriteHeader(204)
+	})
+
+	mux.HandleFunc("/position", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		var active raid
+		var position *Position
+		var err error
+		logError := env.logConfigErr
+		if logError == nil {
+			active, logError = detectRaid(env.logs)
+		}
+		detected := active.ID
+		if detected != "" {
+			if lastID, lastRaid := rememberedMap(); lastID != active.ID || lastRaid != active.Raid {
+				rememberMap(active.ID, active.Raid)
+			}
+		}
+		mapChoice.Lock()
+		manual := mapChoice.ID
+		if manual != "" {
+			// 手动选的图只对选时那一局有效：记下这局的 RaidId，换局就自动交还给日志识别。
+			if mapChoice.Raid == "" && active.Raid != "" {
+				mapChoice.Raid = active.Raid
+			}
+			if mapChoice.Raid != "" && active.Raid != "" && mapChoice.Raid != active.Raid {
+				mapChoice.ID, mapChoice.Raid, manual = "", "", ""
+			}
+		}
+		mapChoice.Unlock()
+		if manual != "" {
+			active = raid{ID: manual, Raid: active.Raid, Since: active.Since, Side: active.Side}
+			logError = nil
+		}
+		previous := false
+		if active.ID == "" && manual == "" {
+			// 还没读到这一局的日志：先把上一局的图铺上，进局后自动切走。
+			if lastID, _ := rememberedMap(); lastID != "" {
+				if _, ok := maps[lastID]; ok {
+					active.ID, previous = lastID, true
+				}
+			}
+		}
+		m, supported := maps[active.ID]
+		if supported && logError == nil && !previous {
+			position, err = latest(env.folder, m, active.Since)
+			if position != nil {
+				m.Projection = m.floor(position.Y)
+				updateLatestShot(position.Name)
+			}
+		}
+		activeState.Lock()
+		activeState.Map, activeState.Raid = active.ID, active.Raid
+		activeState.Unlock()
+		manualFloor := ""
+		if supported {
+			// 手动选的楼层按「地图」记忆：换图才交还给按高度判断。
+			// 不跟着 RaidId 走 —— 日志里的 RaidId 偶尔会抖动，跟着它会让选择无故丢失。
+			floorChoice.Lock()
+			if floorChoice.Map != "" && floorChoice.Map != active.ID {
+				floorChoice.Map, floorChoice.Raid, floorChoice.Image = "", "", ""
+			} else if floorChoice.Image != "" && floorChoice.Map == active.ID {
+				manualFloor = floorChoice.Image
+			}
+			floorChoice.Unlock()
+			if manualFloor != "" {
+				if floor, ok := m.floorByKey(manualFloor); ok {
+					m.Projection = floor
+				} else {
+					manualFloor = ""
+				}
+			}
+		}
+		message, logMessage := "", ""
+		if err != nil {
+			message = "Screenshot folder unavailable"
+		}
+		if logError != nil {
+			logMessage = "Game logs unavailable"
+		}
+		json.NewEncoder(w).Encode(struct {
+			Position                                  *Position
+			Map                                       Map
+			ID, Error, Folder, Logs, LogError, Manual string
+			Floor, FloorKey, ManualFloor              string
+			Floors                                    []Projection
+			Raid                                      string
+			Previous                                  bool
+			Side                                      string
+		}{position, m, active.ID, message, visiblePath(env.folder, env.mobile), visiblePath(env.logs, env.mobile), logMessage, manual, m.Image, floorKey(m.Projection), manualFloor, m.Floors, active.Raid, previous, active.Side})
+	})
+
+	// /route 只做转发：主页面把算好的路线折线 POST 上来，小地图 GET 同一份画出来（手机也一样）。
+	// store 挂在 env 上而不是包级：桌面端和手机端各自一份，互不覆盖。
+	mux.HandleFunc("/route", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host {
+				http.Error(w, "Invalid origin", 403)
+				return
+			}
+			body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+			if err != nil || len(body) == 0 || !json.Valid(body) {
+				http.Error(w, "Invalid body", 400)
+				return
+			}
+			env.routeStore.Lock()
+			env.routeStore.data = body
+			env.routeStore.Unlock()
+			w.WriteHeader(204)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		env.routeStore.Lock()
+		data := env.routeStore.data
+		env.routeStore.Unlock()
+		if len(data) == 0 {
+			data = []byte("null")
+		}
+		w.Write(data)
+	})
+
+	// 小地图（和手机）自己算不了路线：点「连线」时往这里打一下，
+	// 主页面轮询到 want=true 就自己把路线开关打开，把折线 POST 到 /route。
+	mux.HandleFunc("/route-want", func(w http.ResponseWriter, r *http.Request) {
+		env.routeWant.Lock()
+		defer env.routeWant.Unlock()
+		if r.Method == http.MethodPost {
+			if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host {
+				http.Error(w, "Invalid origin", 403)
+				return
+			}
+			// 小地图点「关闭」时会带 on=0 过来：把标记清掉，主页面就不再自动开路线了。
+			// 以前只有「打开」这一条路，主页面自己读到 want 又开回去，用户关不掉。
+			if r.URL.Query().Get("on") == "0" {
+				env.routeWant.at = time.Time{}
+				w.WriteHeader(204)
+				return
+			}
+			env.routeWant.at = time.Now()
+			w.WriteHeader(204)
+			return
+		}
+		// 读的时候绝对不要续期：主页面每 2.5 秒查一次，一续期这个标记就永远不过期，
+		// 用户关掉路线两秒后又会被打开。只按写入时间算 3 分钟窗口。
+		want := !env.routeWant.at.IsZero() && time.Since(env.routeWant.at) < 3*time.Minute
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		json.NewEncoder(w).Encode(map[string]bool{"want": want})
+	})
+
+	mux.HandleFunc("/mini", func(w http.ResponseWriter, r *http.Request) {
+		page, err := assets.ReadFile("mini.html")
+		if err != nil {
+			http.Error(w, "mini map unavailable", 404)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Write(page)
+	})
+}
+
+// routeStore 与 routeWant 的锁和状态：每个 appEnv 一套。
+type routeStoreState struct {
+	sync.Mutex
+	data []byte
+}
+
+type routeWantState struct {
+	sync.Mutex
+	at time.Time
+}

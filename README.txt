@@ -464,3 +464,52 @@ Chrome_WidgetWin_1 / MozillaWindowClass，最小化就先 SW_RESTORE，
 
 实测：任务卡「反将一军」折叠时高 634px（展开 3 组图要多出 450px 以上），
 卡片 computed max-height=none / overflow-y=visible，侧栏统一滚动。
+
+
+============================================================
+2026-11-28 工程重构（按体检清单做了 A / B / C 三组）
+============================================================
+
+【A 有实际后果的】
+1. 进版本管理：git 用的是项目内 .tools\git\cmd\git.exe（MinGit 2.47.1 解压进来，没装进系统
+   PATH）。基线 commit 36e7280。日常用法：
+       .tools\git\cmd\git.exe status --short
+       .tools\git\cmd\git.exe add -A
+       .tools\git\cmd\git.exe commit -m "说明"
+   .gitignore 忽略 .build/、.tools/、webview2-data/、webview2-mini-data/、*.exe*、*.bak*、
+   app.log、*.log、dev/shots/、dev/sources/、dev/archive/。
+2. 清理：根目录 5 个旧 exe 备份只留一份在 backup\exe\；删掉 .build\cache（871MB，是早期
+   build.sh 里 GOCACHE 指到项目内留下的废弃缓存）和 .build\src（旧工作区的源码副本）；
+   dev\tmp、dev\reports 移到 dev\archive\。项目体积 2.6GB → 约 2.1GB。
+3. fmt.Println 全部换成 logEvent。windowsgui 子系统没有控制台，原来那些输出（端口被占、
+   手机地址、找不到网卡、开浏览器失败）写了没人看得见，现在都在 app.log 里。
+
+【B 结构债】
+4. handler() 拆成三个文件：routes_system.go（退出/开浏览器/置顶/图层/更新/自动截图/清理）、
+   routes_map.go（选图/选层/定位/路线转发/小地图）、routes_task.go（数据/进度/前置/扫描）。
+   依赖收进 appenv.go 的 appEnv。handler 本身只剩组装 8 行。
+   ★ 注意 appEnv 是「每个入口一份」：桌面端和手机端各注册一次，所以 /route 与 /route-want
+     的状态互不覆盖（以前是在 handler 里定义的局部变量，同样各自一份，行为没变）。
+5. index.html 拆成三份：index.html（结构 12.5KB）+ app.css（样式 32KB）+ app.js（逻辑
+   144KB），三个都进 go:embed。改样式只看 app.css，改逻辑只看 app.js。
+6. OCR 的 PowerShell 从 taskscan.go 里的 Go 字符串常量搬到 ocr.ps1，用 //go:embed 载入。
+   改脚本不用再动 Go 代码，也不用担心反引号转义。
+
+【C 小项】
+7. app.log 截断改成按行切（truncateTail）：超过 256KB 保留尾部时不会再把 UTF-8 汉字劈成
+   半个，截断后的第一行不会乱码。
+8. http.Server 加 IdleTimeout 120 秒（页面 3 秒轮询、小地图 700ms 一次，断网/休眠后
+   僵连接以前永不回收）。
+9. 重复的数据文件归档：tasks.json 的 .bak / .manual 副本和 7 份旧进度备份移到 backup\data\，
+   根目录只留 tasks.json、tasks-selected.json 和最近 3 份进度备份。
+10. 新增 main_test.go：filterTaskIDs / filterStoryIDs / loadTaskState 共 7 个用例（含坏 JSON、
+    空文件、大写字段名、非法 id 混入）。
+
+【改完的验证】
+go vet / go test / go build 全绿；exe 15,992,832 字节（PID 35312）；重启后逐个接口打过：
+/ 200(12.5KB)、/app.css 200(32KB)、/app.js 200(144KB)、/mini 200、/position 200（Position
+有值、ID=shoreline）、/route 200、/route-want 200、/topmost 200、/layers 200、
+/update-status 200、/autoshot 200、/shotclean 200、/tasks-selected 200、/scan-tasks-all 200、
+/tasks.json 200(356KB)、/task-guides.json 200(883KB)、/quest-locale.json 200(138KB)、
+/keys.json 200。无头 Chrome dump-dom：页面 255 个任务行、212 处「地点未标注」、30 个撤离点
+元素；小地图的连线按钮与图层都在。窗口正常创建（hwnd 非 0、1500x950），没有白屏。

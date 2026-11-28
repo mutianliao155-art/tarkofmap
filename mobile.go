@@ -40,7 +40,9 @@ func phoneConfig(dir string) (port, token string) {
 	}
 	token = hex.EncodeToString(key[:])
 	if err := os.WriteFile(path, []byte(token+"\n"), 0o600); err != nil {
-		fmt.Println("Token file:", err)
+		// 写不进令牌文件，手机端这一轮就用不了；只留日志没人看得见，顺手弹一下。
+		logEvent("phone token file %s: %v", path, err)
+		messageBox(fmt.Sprintf("手机令牌写不进 %s：\v%v\n这一轮手机端用不了，但地图本身不受影响。", path, err), "塔科夫本地地图")
 	}
 	return port, token
 }
@@ -106,7 +108,11 @@ func mobileAccess(app http.Handler, listeners []net.Listener, prefix string, hos
 			w.Header().Set("Cache-Control", "no-store")
 			view.ServeHTTP(w, r)
 		})}
-		go func() { fmt.Println(server.Serve(listener)) }()
+		go func(listener net.Listener, server *http.Server) {
+			if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
+				logEvent("phone server %s 停了: %v", listener.Addr(), err)
+			}
+		}(listener, &server)
 	}
 	return urls
 }
