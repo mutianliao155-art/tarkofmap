@@ -1,0 +1,1 @@
+Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Windows Defender/Operational'; StartTime=(Get-Date).AddDays(-1)} -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'Tarkov' } | Select-Object -First 5 TimeCreated,Id,Message | Format-List | Out-String -Width 200

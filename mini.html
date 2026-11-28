@@ -1,0 +1,611 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>塔科夫小地图</title>
+<link rel="icon" href="/TarkovLocalMap.ico">
+<link rel="apple-touch-icon" href="/TarkovLocalMap.ico">
+<style>
+:root{color-scheme:dark}
+html,body{margin:0;height:100%;background:#0b1418;overflow:hidden;font:12px/1.4 system-ui,sans-serif;color:#dff2f6;-webkit-user-select:none;user-select:none}
+#wrap{position:absolute;inset:0 0 27px;overflow:hidden;cursor:grab;touch-action:none;background:#141f25}
+#wrap.dragging{cursor:grabbing}
+#inner{position:absolute;left:0;top:0;transform-origin:0 0}
+#inner svg{display:block;width:100%;height:100%}
+#hint{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);font-size:12.5px;color:#7e959b;text-align:center;pointer-events:none;max-width:86%;line-height:1.6}
+#bar{position:absolute;left:0;right:0;bottom:0;height:27px;box-sizing:border-box;display:flex;align-items:center;gap:5px;padding:0 6px;background:#081014e6;backdrop-filter:blur(3px)}
+#label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;color:#cfe2e6}
+#bar button{font:11.5px system-ui,sans-serif;line-height:1;padding:3px 7px;border-radius:5px;border:1px solid #33505a;background:#122229;color:#cfe2e6;cursor:pointer}
+#bar button:hover{background:#1b323b}
+#bar button.on{background:#2b5f34;border-color:#46a05a;color:#e8ffec}
+</style>
+</head>
+<body>
+<div id="wrap"><div id="inner"><svg id="mini" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none"></svg></div></div>
+<p id="hint">等待战局…</p>
+<div id="bar"><span id="label"></span><button type="button" id="layertasks" class="on" title="任务点（只显示「进行中」的任务）">任务</button><button type="button" id="layerloot" class="on" title="物资点（资源箱、藏匿桶与草盖）">物资</button><button type="button" id="zin" title="放大">＋</button><button type="button" id="zout" title="缩小">－</button><button type="button" id="zreset" title="复位（双击地图同样可以）">复位</button><button type="button" id="follow" class="on" title="放大时把红色箭头留在画面中央">跟随</button><button type="button" id="routebtn" title="让主页面算一条到任务点/最近撤离点的路线，小地图上画出这条线">连线</button></div>
+<script>
+(function () {
+  'use strict';
+  var NS = 'http://www.w3.org/2000/svg';
+  var wrap = document.querySelector('#wrap');
+  var inner = document.querySelector('#inner');
+  var mini = document.querySelector('#mini');
+  var hint = document.querySelector('#hint');
+  var label = document.querySelector('#label');
+  var followBtn = document.querySelector('#follow');
+
+  var FACTION = { pmc: '#63e6be', scav: '#f0a63c', shared: '#58c8e0' };
+  var svgCache = {};
+  var exits = null;
+  var sig = '';
+  var baseSig = '';
+  var poiSig = '';
+  var mapW = 100, mapH = 100;
+  var view = { z: 1, x: 0, y: 0 };
+  var follow = true;
+  var arrow = null;
+  var fitW = 100, fitH = 100;
+  var curMap = null;
+  var curID = '';
+  var curFloorKey = '';
+  var curFloorName = '';
+  var building = false;
+  var pending = null;
+  var tasks = null, sel = null, loot = null, caches = null;
+  var layers = { tasks: true, loot: true };
+  var layerSig = '';
+  var TASK_COLORS = ['#74c0fc','#ff8fab','#c0eb75','#e599f7','#ffd166','#66d9e8','#f783ac','#b197fc','#63e6be','#ffa94d'];
+  var layerTasksBtn = document.querySelector('#layertasks');
+  var layerLootBtn = document.querySelector('#layerloot');
+
+  function el(name, attrs) {
+    var n = document.createElementNS(NS, name);
+    if (attrs) for (var k in attrs) n.setAttribute(k, attrs[k]);
+    return n;
+  }
+
+  function fit() {
+    var cw = wrap.clientWidth, ch = wrap.clientHeight;
+    if (!cw || !ch) return;
+    var w = cw, h = w * (mapH / mapW);
+    if (h > ch) { h = ch; w = h * (mapW / mapH); }
+    fitW = w; fitH = h;
+    inner.style.width = w + 'px';
+    inner.style.height = h + 'px';
+    applyView();
+  }
+
+  function clampAxis(pos, viewport, content) {
+    if (content <= viewport) return (viewport - content) / 2;
+    return Math.min(0, Math.max(viewport - content, pos));
+  }
+
+  function applyView() {
+    var cw = wrap.clientWidth, ch = wrap.clientHeight;
+    view.z = Math.min(8, Math.max(1, view.z));
+    view.x = clampAxis(view.x, cw, fitW * view.z);
+    view.y = clampAxis(view.y, ch, fitH * view.z);
+    inner.style.transform = 'translate(' + view.x.toFixed(1) + 'px,' + view.y.toFixed(1) + 'px) scale(' + view.z.toFixed(3) + ')';
+    applyArrowScale();
+    scaleDots();
+  }
+
+  function centerOnArrow() {
+    if (!arrow || view.z <= 1.02) { view.x = (wrap.clientWidth - fitW * view.z) / 2; view.y = (wrap.clientHeight - fitH * view.z) / 2; applyView(); return; }
+    view.x = wrap.clientWidth / 2 - arrow.u * fitW * view.z;
+    view.y = wrap.clientHeight / 2 - arrow.v * fitH * view.z;
+    applyView();
+  }
+
+  function zoomAt(cx, cy, factor) {
+    var r = wrap.getBoundingClientRect();
+    var px = cx - r.left, py = cy - r.top;
+    var z0 = view.z;
+    var z1 = Math.min(8, Math.max(1, z0 * factor));
+    if (Math.abs(z1 - z0) < 1e-6) return;
+    var lx = (px - view.x) / z0;
+    var ly = (py - view.y) / z0;
+    view.z = z1;
+    view.x = px - lx * z1;
+    view.y = py - ly * z1;
+    if (z1 <= 1.02) { view.x = (wrap.clientWidth - fitW) / 2; view.y = (wrap.clientHeight - fitH) / 2; }
+    applyView();
+  }
+
+  function loadSvg(src) {
+    if (svgCache[src]) return Promise.resolve(svgCache[src]);
+    return fetch(src, { cache: 'force-cache' }).then(function (res) {
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return res.text();
+    }).then(function (text) {
+      var doc = new DOMParser().parseFromString(text, 'image/svg+xml');
+      var root = doc.documentElement;
+      if (!root || root.nodeName.toLowerCase() !== 'svg') throw new Error('bad svg');
+      svgCache[src] = root;
+      return root;
+    });
+  }
+
+  function applyGroups(svgEl, map, want) {
+    var known = {};
+    (map.Floors || []).forEach(function (f) {
+      var k = f.SvgGroup || f.Group || '';
+      if (k) known[k] = true;
+    });
+    Array.prototype.forEach.call(svgEl.querySelectorAll('g[id]'), function (g) {
+      if (!known[g.id]) return;
+      g.style.display = (want && g.id === want) ? 'inline' : 'none';
+    });
+  }
+
+  function renderPois(map) {
+    if (!exits) return;
+    var list = exits[curID] || [];
+    var key = curID + '|' + (map.Image || '');
+    if (key === poiSig) return;
+    poiSig = key;
+    var layer = mini.querySelector('#pois');
+    if (!layer) return;
+    layer.replaceChildren();
+    var r = Math.min(mapW, mapH) * 0.012;
+    list.forEach(function (p) {
+      if (p.image !== map.Image) return;
+      layer.appendChild(markDot(el('circle', {
+        cx: p.u * mapW, cy: p.v * mapH, r: r,
+        fill: FACTION[p.faction] || FACTION.pmc,
+        stroke: '#08131a', 'stroke-width': (r * 0.3).toFixed(3), opacity: 0.95
+      }), r, r * 0.3));
+    });
+    scaleDots();
+  }
+
+  function mapTaskList() {
+    if (!tasks) return [];
+    return tasks.filter(function (task) {
+      return (task.maps || []).indexOf(curID) >= 0 ||
+        (task.objectives || []).some(function (o) {
+          return (o.zones || []).some(function (z) { return z.map === curID; });
+        });
+    });
+  }
+
+  function selectedKey() {
+    if (!sel) return '';
+    return (sel.ids || []).join(',') + '|' + (sel.done || []).join(',');
+  }
+
+  function renderLayers(map) {
+    var taskLayer = mini.querySelector('#tasks');
+    var lootLayer = mini.querySelector('#loots');
+    if (!taskLayer || !lootLayer) return;
+    var key = [curID, curFloorKey, map.Image, map.Width, map.Height,
+      layers.tasks ? 1 : 0, layers.loot ? 1 : 0, selectedKey(),
+      tasks ? tasks.length : 0, loot ? 1 : 0, caches ? 1 : 0].join('|');
+    if (key === layerSig) return;
+    layerSig = key;
+    taskLayer.replaceChildren();
+    lootLayer.replaceChildren();
+    var base = Math.min(mapW, mapH);
+
+    if (layers.loot) {
+      ((loot && loot[curID]) || []).forEach(function (p) {
+        if (p.f && p.f !== curFloorKey) return;
+        lootLayer.appendChild(markDot(el('circle', {
+          cx: p.u * mapW, cy: p.v * mapH, r: base * 0.0042,
+          fill: '#b6c8ce', opacity: 0.4
+        }), base * 0.0042));
+      });
+      ((caches && caches[curID]) || []).forEach(function (p) {
+        if (p.f && p.f !== curFloorKey) return;
+        var c = markDot(el('circle', {
+          cx: p.u * mapW, cy: p.v * mapH, r: base * 0.012,
+          fill: '#d08bff', stroke: '#2a0f3d', 'stroke-width': base * 0.002, opacity: 0.9
+        }), base * 0.012, base * 0.002);
+        var t = el('title');
+        t.textContent = p.n || '藏匿点';
+        c.appendChild(t);
+        lootLayer.appendChild(c);
+      });
+    }
+
+    if (layers.tasks && tasks && sel) {
+      var list = mapTaskList();
+      var chosen = list.filter(function (t) {
+        return (sel.ids || []).indexOf(t.id) >= 0 && (sel.done || []).indexOf(t.id) < 0;
+      });
+      chosen.forEach(function (task) {
+        var color = TASK_COLORS[Math.max(0, list.indexOf(task)) % TASK_COLORS.length];
+        (task.objectives || []).forEach(function (o) {
+          (o.zones || []).forEach(function (z) {
+            if (z.map !== curID || z.image !== map.Image) return;
+            if (z.poly && z.poly.length >= 3) {
+              var pts = z.poly.map(function (p) {
+                return (p[0] * mapW).toFixed(2) + ',' + (p[1] * mapH).toFixed(2);
+              }).join(' ');
+              taskLayer.appendChild(el('polygon', {
+                points: pts, fill: color, 'fill-opacity': 0.17, stroke: color,
+                'stroke-opacity': 0.95, 'stroke-width': 1.4, 'vector-effect': 'non-scaling-stroke'
+              }));
+            }
+            if (z.c) {
+              var pin = markDot(el('circle', {
+                cx: z.c[0] * mapW, cy: z.c[1] * mapH, r: base * 0.016,
+                fill: color, stroke: '#08131a', 'stroke-width': base * 0.003
+              }), base * 0.016, base * 0.003);
+              var tip = el('title');
+              tip.textContent = task.name + (task.trader ? '（' + task.trader + '）' : '');
+              pin.appendChild(tip);
+              taskLayer.appendChild(pin);
+            }
+          });
+        });
+      });
+    }
+    scaleDots();
+  }
+
+  function syncLayerButtons() {
+    if (layerTasksBtn) layerTasksBtn.classList.toggle('on', !!layers.tasks);
+    if (layerLootBtn) layerLootBtn.classList.toggle('on', !!layers.loot);
+  }
+
+  function saveLayers() {
+    try { localStorage.setItem('miniLayers', JSON.stringify(layers)); } catch (e) {}
+  }
+
+  var arrowPath = null;
+  // 箭头按 1/缩放 反向缩：屏幕上大小恒定，放大到 8 倍也不会糊满整屏。
+  function applyArrowScale() {
+    if (!arrowPath || !arrow) return;
+    var k = 1 / (view.z || 1);
+    arrowPath.setAttribute('transform',
+      'translate(' + (arrow.u * mapW).toFixed(2) + ' ' + (arrow.v * mapH).toFixed(2) +
+      ') rotate(' + (arrow.angle || 0).toFixed(2) + ') scale(' + k.toFixed(4) + ')');
+  }
+
+  // 标点（出口/物资/藏匿点/任务点/路线终点）按 1/缩放 反向缩：
+  // 记下基础半径与基础描边，放大时按同样比例缩小，屏幕上大小恒定。
+  function markDot(node, r, sw) {
+    node.setAttribute('data-br', r);
+    if (sw) node.setAttribute('data-bsw', sw);
+    return node;
+  }
+
+  function scaleDots() {
+    var k = 1 / (view.z || 1);
+    var nodes = mini.querySelectorAll('circle[data-br]');
+    for (var i = 0; i < nodes.length; i++) {
+      var c = nodes[i];
+      var br = parseFloat(c.getAttribute('data-br')) || 0;
+      c.setAttribute('r', (br * k).toFixed(3));
+      var sw = parseFloat(c.getAttribute('data-bsw')) || 0;
+      if (sw) c.setAttribute('stroke-width', (sw * k).toFixed(3));
+    }
+  }
+
+  function drawArrow() {
+    var layer = mini.querySelector('#arrowlayer');
+    if (!layer) return;
+    arrowPath = null;
+    layer.replaceChildren();
+    if (!arrow) return;
+    var s = Math.min(mapW, mapH) * 0.062;
+    var d = 'M0 ' + (-s).toFixed(2) + ' L' + (s * 0.72).toFixed(2) + ' ' + (s * 0.9).toFixed(2) +
+      ' L0 ' + (s * 0.42).toFixed(2) + ' L' + (-s * 0.72).toFixed(2) + ' ' + (s * 0.9).toFixed(2) + ' Z';
+    var path = el('path', {
+      d: d,
+      fill: '#ff2b2b',
+      stroke: '#fff3f3',
+      'stroke-width': (s * 0.16).toFixed(3),
+      'stroke-linejoin': 'round'
+    });
+    arrowPath = path;
+    layer.appendChild(path);
+    applyArrowScale();
+  }
+
+  // 路线：主页面算好后 POST 到 /route，这里（包括手机）轮询同一份数据画出来。
+  var routeData = null, routeSig = '';
+  // 小地图自己算不了路线（寻路用的底图几何在主页面里）：点「连线」只是告诉程序
+  // 「我这边要线」，主页面轮询到就自己把路线开关打开算一次。
+  var routeBtn = document.querySelector('#routebtn');
+  var wantRoute = false;
+  function askRoute(on) {
+    fetch('route-want' + (on ? '' : '?on=0'), { method: 'POST', cache: 'no-store' }).catch(function () {});
+  }
+  routeBtn.onclick = function () {
+    wantRoute = !wantRoute;
+    routeBtn.classList.toggle('on', wantRoute);
+    // 关闭时也必须告诉程序一声：不然主页面还以为这边要线，过两秒又把线画回来。
+    askRoute(wantRoute);
+  };
+  setInterval(function () { if (wantRoute) askRoute(true); }, 20000);
+  function routeVisible() {
+    var rt = routeData;
+    if (!rt || !rt.map || rt.map !== curID) return false;
+    if (rt.floorKey && curFloorKey && rt.floorKey !== curFloorKey) return false;
+    if (!rt.at || Date.now() - rt.at > 25000) return false;
+    return !!(rt.segs && rt.segs.length);
+  }
+
+  function renderRoute() {
+    var layer = mini.querySelector('#routelayer');
+    if (!layer) return;
+    if (!routeVisible()) {
+      if (routeSig !== '') { layer.replaceChildren(); routeSig = ''; }
+      return;
+    }
+    var sig = routeData.at + '|' + routeData.map;
+    if (sig === routeSig) return;
+    routeSig = sig;
+    layer.replaceChildren();
+    routeData.segs.forEach(function (seg) {
+      if (!seg || !seg.pts || seg.pts.length < 2) return;
+      var pts = seg.pts.map(function (p) {
+        return (p[0] * mapW).toFixed(2) + ',' + (p[1] * mapH).toFixed(2);
+      }).join(' ');
+      if (!seg.ok) {
+        layer.appendChild(el('polyline', {
+          points: pts, fill: 'none', stroke: '#ff9a6b', 'stroke-width': 2,
+          'stroke-dasharray': '5 5', 'stroke-linejoin': 'round',
+          'vector-effect': 'non-scaling-stroke', opacity: '0.85'
+        }));
+        return;
+      }
+      layer.appendChild(el('polyline', {
+        points: pts, fill: 'none', stroke: '#04120e', 'stroke-width': 4.4,
+        'stroke-opacity': '0.5', 'stroke-linejoin': 'round', 'stroke-linecap': 'round',
+        'vector-effect': 'non-scaling-stroke'
+      }));
+      layer.appendChild(el('polyline', {
+        points: pts, fill: 'none', stroke: '#7cf7c4', 'stroke-width': 2.2,
+        'stroke-linejoin': 'round', 'stroke-linecap': 'round',
+        'vector-effect': 'non-scaling-stroke'
+      }));
+    });
+    var stops = routeData.stops || [];
+    var last = stops[stops.length - 1];
+    if (last) {
+      layer.appendChild(markDot(el('circle', {
+        cx: (last.u * mapW).toFixed(2), cy: (last.v * mapH).toFixed(2),
+        r: (Math.min(mapW, mapH) * 0.012).toFixed(2),
+        fill: '#7cf7c4', stroke: '#04120e', 'stroke-width': 1.2, 'vector-effect': 'non-scaling-stroke'
+      }), Math.min(mapW, mapH) * 0.012));
+      scaleDots();
+    }
+  }
+
+  function floorEntry(map, key) {
+    var list = (map && map.Floors) || [];
+    for (var i = 0; i < list.length; i++) {
+      var f = list[i];
+      var k = (f.Image || '') + (f.Group ? '#' + f.Group : '');
+      if (k === key) return f;
+    }
+    return null;
+  }
+
+  function buildBase(map, id) {
+    var fl = floorEntry(map, curFloorKey);
+    var src = (fl && fl.Svg) || map.Svg || map.Image || '';
+    var group = (fl && (fl.SvgGroup || fl.Group)) || map.SvgGroup || map.Group || '';
+    var want = [src, id, group, map.Width, map.Height].join('|');
+    if (want === baseSig) return Promise.resolve();
+    if (building) { pending = { map: map, id: id }; return Promise.resolve(); }
+    building = true;
+    mapW = map.Width || 100;
+    mapH = map.Height || 100;
+    mini.setAttribute('viewBox', '0 0 ' + mapW + ' ' + mapH);
+    mini.setAttribute('preserveAspectRatio', 'none');
+    var nodes = [];
+    var vector = /\.svg$/i.test(src);
+    var task = Promise.resolve(null);
+    if (vector && src) {
+      task = loadSvg(src).catch(function () { return null; });
+    }
+    return task.then(function (root) {
+      if (root) {
+        var clone = root.cloneNode(true);
+        clone.setAttribute('x', 0);
+        clone.setAttribute('y', 0);
+        clone.setAttribute('width', mapW);
+        clone.setAttribute('height', mapH);
+        clone.setAttribute('preserveAspectRatio', 'none');
+        applyGroups(clone, map, group);
+        nodes.push(clone);
+      } else if (src) {
+        nodes.push(el('image', {
+          href: src, x: 0, y: 0, width: mapW, height: mapH, preserveAspectRatio: 'none'
+        }));
+      }
+      nodes.push(el('g', { id: 'loots' }));
+      nodes.push(el('g', { id: 'tasks' }));
+      nodes.push(el('g', { id: 'pois' }));
+      nodes.push(el('g', { id: 'routelayer' }));
+      nodes.push(el('g', { id: 'arrowlayer' }));
+      mini.replaceChildren.apply(mini, nodes);
+      baseSig = want;
+      poiSig = '';
+      fit();
+      drawArrow();
+      renderRoute();
+      renderPois(curMap || map);
+      layerSig = '';
+      renderLayers(curMap || map);
+      var p = pending;
+      pending = null;
+      building = false;
+      if (p && (p.map !== map || p.id !== id)) buildBase(p.map, p.id);
+    }).catch(function () {
+      building = false;
+    });
+  }
+
+  function apply(data) {
+    curID = data.ID || '';
+    var map = data.Map || {};
+    curFloorKey = data.FloorKey || '';
+    curFloorName = map.Name || '';
+    if (!curID || !map.Image && !map.Svg) {
+      hint.textContent = '等待战局…';
+      hint.hidden = false;
+      label.textContent = '';
+      mapW = 100; mapH = 100;
+      return;
+    }
+    curMap = map;
+    var pos = data.Position;
+    arrow = pos ? { u: Math.min(1, Math.max(0, pos.U)), v: Math.min(1, Math.max(0, pos.V)), angle: pos.Angle || 0 } : null;
+    label.textContent = (map.Title || '塔科夫') + (curFloorName ? ' · ' + curFloorName : '') + (data.Previous ? '（上一局）' : '');
+    hint.hidden = !!pos;
+    if (!pos) hint.textContent = '战局已识别，进图后截一张图就会显示位置。';
+    buildBase(map, curID).then(function () {
+      renderPois(map);
+      renderLayers(map);
+      drawArrow();
+      renderRoute();
+      if (follow && view.z > 1.02) centerOnArrow();
+    });
+  }
+
+  function tick() {
+    fetch('route', { cache: 'no-store' }).then(function (res) {
+      return res.ok ? res.json() : null;
+    }).then(function (data) {
+      routeData = data;
+      renderRoute();
+    }).catch(function () {});
+    fetch('position', { cache: 'no-store' }).then(function (res) {
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return res.json();
+    }).then(function (data) {
+      apply(data);
+    }).catch(function () {
+      hint.hidden = false;
+      hint.textContent = '连接不上程序，确认 TarkovLocalMap 还在运行。';
+    }).then(function () {
+      setTimeout(tick, 700);
+    });
+  }
+
+  // 交互：滚轮/按钮缩放、拖动、双击复位
+  wrap.addEventListener('wheel', function (e) {
+    e.preventDefault();
+    zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.0016));
+    if (follow) centerOnArrow();
+  }, { passive: false });
+
+  var dragging = false;
+  var last = null;
+  var moved = false;
+  wrap.addEventListener('pointerdown', function (e) {
+    if (e.button !== 0) return;
+    dragging = true; moved = false;
+    last = { x: e.clientX, y: e.clientY };
+    wrap.classList.add('dragging');
+    if (wrap.setPointerCapture) wrap.setPointerCapture(e.pointerId);
+  });
+  wrap.addEventListener('pointermove', function (e) {
+    if (!dragging || !last) return;
+    var dx = e.clientX - last.x, dy = e.clientY - last.y;
+    if (Math.abs(dx) + Math.abs(dy) > 2) moved = true;
+    if (!moved) return;
+    last = { x: e.clientX, y: e.clientY };
+    follow = false;
+    followBtn.classList.remove('on');
+    view.x += dx; view.y += dy;
+    applyView();
+  });
+  function endDrag(e) {
+    dragging = false; last = null;
+    wrap.classList.remove('dragging');
+    if (wrap.releasePointerCapture && e && e.pointerId !== undefined) {
+      try { wrap.releasePointerCapture(e.pointerId); } catch (err) {}
+    }
+  }
+  wrap.addEventListener('pointerup', endDrag);
+  wrap.addEventListener('pointercancel', endDrag);
+  wrap.addEventListener('dblclick', function () {
+    view.z = 1; view.x = 0; view.y = 0;
+    follow = true;
+    followBtn.classList.add('on');
+    fit();
+  });
+
+  document.querySelector('#zin').addEventListener('click', function () {
+    var r = wrap.getBoundingClientRect();
+    zoomAt(r.left + r.width / 2, r.top + r.height / 2, 1.45);
+    if (follow) centerOnArrow();
+  });
+  document.querySelector('#zout').addEventListener('click', function () {
+    var r = wrap.getBoundingClientRect();
+    zoomAt(r.left + r.width / 2, r.top + r.height / 2, 1 / 1.45);
+    if (follow) centerOnArrow();
+  });
+  document.querySelector('#zreset').addEventListener('click', function () {
+    view.z = 1; view.x = 0; view.y = 0;
+    follow = true;
+    followBtn.classList.add('on');
+    fit();
+  });
+  followBtn.addEventListener('click', function () {
+    follow = !follow;
+    followBtn.classList.toggle('on', follow);
+    if (follow && view.z > 1.02) centerOnArrow();
+  });
+
+  window.addEventListener('resize', fit);
+
+  fetch('extracts.json', { cache: 'no-store' }).then(function (res) {
+    return res.ok ? res.json() : null;
+  }).then(function (data) {
+    exits = data;
+    poiSig = '';
+    if (curMap) renderPois(curMap);
+  }).catch(function () {});
+
+  try {
+    var savedLayers = JSON.parse(localStorage.getItem('miniLayers') || '{}');
+    if (typeof savedLayers.tasks === 'boolean') layers.tasks = savedLayers.tasks;
+    if (typeof savedLayers.loot === 'boolean') layers.loot = savedLayers.loot;
+  } catch (e) {}
+  syncLayerButtons();
+  if (layerTasksBtn) layerTasksBtn.addEventListener('click', function () {
+    layers.tasks = !layers.tasks;
+    syncLayerButtons();
+    saveLayers();
+    layerSig = '';
+    if (curMap) renderLayers(curMap);
+  });
+  if (layerLootBtn) layerLootBtn.addEventListener('click', function () {
+    layers.loot = !layers.loot;
+    syncLayerButtons();
+    saveLayers();
+    layerSig = '';
+    if (curMap) renderLayers(curMap);
+  });
+
+  function loadJson(name) {
+    return fetch(name, { cache: 'no-store' }).then(function (res) {
+      return res.ok ? res.json() : null;
+    }).catch(function () { return null; });
+  }
+
+  Promise.all([loadJson('tasks.json'), loadJson('tasks-selected'), loadJson('loot.json'), loadJson('caches.json')])
+    .then(function (res) {
+      tasks = (res[0] && res[0].tasks) || [];
+      sel = res[1] || { ids: [], done: [] };
+      loot = res[2] || {};
+      caches = res[3] || {};
+      layerSig = '';
+      if (curMap) renderLayers(curMap);
+    });
+
+  fit();
+  tick();
+})();
+</script>
+</body>
+</html>

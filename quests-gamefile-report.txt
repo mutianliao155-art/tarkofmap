@@ -1,0 +1,57 @@
+locale 任务 ID 总数: 1434
+tasks.json 任务数: 291
+档案 Quests 任务数(并集): 593
+游戏 locale 有 / tasks.json 没有: 1160
+tasks.json 有 / 游戏 locale 没有: 17
+
+-- tasks.json 缺的前 50 个（英文名）--
+  68dfdeb7958a19b62b0ae460  Going Light
+  61bb474dce7374453b45dfd2  Fairy Tale Showdown
+  68e9156369a053d132045c56  
+  68bc81f9b678be208509032d  
+  668bccf963acb16d63707043  What’s Your Evidence?
+  6613f307fca4f2f386029409  Drip-Out - Part 2
+  5b47876e86f7744d1c353205  The Blood of War - Part 2
+  690b65b50bb26b80c40db801  
+  6722c44c58871c73f3038bc7  Resilient Gladiator
+  65140bbec31fcb0e163577b9  King of the Sawmill
+  5d25e2a986f77409dd5cdf2a  The Survivalist Path - Combat Medic
+  67b892b6b4c09aae5309c275  
+  5e74aafac377f60fe17d6ede  
+  6842f121000d98ce33b9a60f  Prestige 4
+  6663149cfd5ca9577902e037  The Invisible Hand
+  68e38fc504f58848921d37fb  Savior's walls
+  68f76353c152253a5b01a612  Debtor (PVE ZONE)
+  5f75c578dfacb47e146a0062  
+  6513eec00dc723592b0f90cc  Grouse Hunting
+  65141032a3dd9b6aa7159ed3  Another Cold Case
+  67ced01bc23108bd9e031725  
+  67c827489564fee33208415d  
+  5e74a68870d454700576d1fe  
+  67229bcd5d63b6886a0ca02d  Bomb Squad
+  67bc8c817801bf5c41017b73  
+  67bca04f21692c74e700bc72  
+  5e74ac3f70d454700576d200  
+  68f0f55328dbd5787907a2b9  
+  5c0be13186f7746f016734aa  Psycho Sniper
+  5b47749f86f7746c5d6a5fd4  Gunsmith - Part 17
+  6651d6f4706b6b20d0055d56  
+  6864fcef9809a149400dd2ee  Breathing Room
+  6841ca25a3202eb499cdee19  Rat target
+  67c9a9c88bd3a7768406b4cb  
+  683070b4750aa5029d03d544  
+  668bcd253e2c5f65cc64d7da  Risks of Small Business
+  6895bf0872e2151e9e0a59fa  
+  68f4d9e4b112a9ecf00099f9  
+  67ced012152372f12708b7b6  
+  68caba2d7d1e2d4df2032efe  
+  66058cc9ae4719735349b9ea  To Great Heights! - Part 5 [PVP ZONE]
+  67583f3972ff2399ad03c470  Slot 4
+  67dd4a2293c5a2d9cf0576b8  Creator Inspiration - Part 1
+  68e317c245a31c09920fad69  
+  67584e135e4b1c209f06a5e0  Slot 1
+  67584cb933c4d178abb0d57a  Slot 1
+  67583f22e0efa071494fa0e0  Slot 2
+  6179ad74bca27a099552e03a  Communication Difficulties
+  67a0e57b972c11a3f50773b2  Dungeon Master
+  6915343638075d35a20d90dd  

@@ -1,0 +1,36 @@
+# 构建工具与产物（2.6GB，不进仓库）
+.build/
+.tools/
+
+# WebView2 运行时数据（每个实例几百 MB）
+webview2-data/
+webview2-mini-data/
+
+# 编译产物与历史备份
+*.exe
+*.exe~
+*.exe.prev
+*.exe.bak-*
+TarkovLocalMap
+
+# 进度与数据的滚动备份（每次自动写回都会产生一份）
+*.bak
+*.bak-*
+*.manual-*
+
+# 运行日志与临时文件
+app.log
+*.log
+*.tmp
+
+# 截图与素材（本机资料，不进仓库）
+dev/shots/
+dev/sources/
+dev/archive/
+dev/tmp/
+dev/reports/
+
+# 编辑器/系统
+Thumbs.db
+desktop.ini
+.vscode/

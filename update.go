@@ -1,0 +1,811 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// 数据更新：从 json.tarkov.dev 重新拉官方数据，按本程序的地图标定重新生成
+// doors/loot/caches/spawns/switches/transits/weapons/mapinfo/keys/tasks 这些文件，
+// 写进程序目录，页面刷新即可用。整个过程在后台跑，页面轮询 /update-status。
+const dataEndpoint = "https://json.tarkov.dev/regular/"
+const dataUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+var dataClient = &http.Client{Timeout: 150 * time.Second}
+
+type updateStatus struct {
+	Running bool     `json:"running"`
+	Done    bool     `json:"done"`
+	Step    string   `json:"step"`
+	Error   string   `json:"error"`
+	Updated string   `json:"updated"`
+	Msgs    []string `json:"msgs"`
+}
+
+var (
+	updateMu    sync.Mutex
+	updateState = updateStatus{}
+)
+
+func updateStatusSnapshot() updateStatus {
+	updateMu.Lock()
+	defer updateMu.Unlock()
+	return updateState
+}
+
+func setUpdateStep(step string) {
+	updateMu.Lock()
+	updateState.Step = step
+	updateMu.Unlock()
+}
+
+func addUpdateMsg(msg string) {
+	updateMu.Lock()
+	updateState.Msgs = append(updateState.Msgs, msg)
+	updateMu.Unlock()
+}
+
+func resetUpdateState() {
+	updateMu.Lock()
+	updateState = updateStatus{Running: true, Step: "准备中…"}
+	updateMu.Unlock()
+}
+
+func fetchData(kind string, v any) error {
+	req, err := http.NewRequest(http.MethodGet, dataEndpoint+kind, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", dataUA)
+	req.Header.Set("Accept", "application/json")
+	resp, err := dataClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("%s：%v", kind, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s：HTTP %d", kind, resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 96<<20))
+	if err != nil {
+		return fmt.Errorf("%s：%v", kind, err)
+	}
+	if err := json.Unmarshal(body, v); err != nil {
+		return fmt.Errorf("%s：%v", kind, err)
+	}
+	return nil
+}
+
+// ---- 官方数据（json.tarkov.dev）的结构 ----
+
+type srcPos struct {
+	X float64 `json:"x"`
+	Y float64 `json:"y"`
+	Z float64 `json:"z"`
+}
+
+type srcLock struct {
+	LockType string `json:"lockType"`
+	Key      string `json:"key"`
+	Position srcPos `json:"position"`
+}
+
+type srcContainer struct {
+	LootContainer string `json:"lootContainer"`
+	Position      srcPos `json:"position"`
+}
+
+type srcPoint struct {
+	Position srcPos `json:"position"`
+}
+
+type srcSpawn struct {
+	Position   srcPos   `json:"position"`
+	Sides      []string `json:"sides"`
+	Categories []string `json:"categories"`
+}
+
+type srcSwitch struct {
+	SwitchType string `json:"switchType"`
+	Position   srcPos `json:"position"`
+}
+
+type srcMap struct {
+	NormalizedName    string         `json:"normalizedName"`
+	Locks             []srcLock      `json:"locks"`
+	LootContainers    []srcContainer `json:"lootContainers"`
+	LootLoose         []srcPoint     `json:"lootLoose"`
+	Spawns            []srcSpawn     `json:"spawns"`
+	Switches          []srcSwitch    `json:"switches"`
+	Transits          []srcPoint     `json:"transits"`
+	StationaryWeapons []srcPoint     `json:"stationaryWeapons"`
+	RaidDuration      any            `json:"raidDuration"`
+	Players           any            `json:"players"`
+	Enemies           []any          `json:"enemies"`
+}
+
+type srcMapsPayload struct {
+	Data struct {
+		Maps map[string]srcMap `json:"maps"`
+	} `json:"data"`
+}
+
+type srcItemsZh struct {
+	Data map[string]string `json:"data"`
+}
+
+type srcTaskZone struct {
+	Map      string   `json:"map"`
+	Position srcPos   `json:"position"`
+	Outline  []srcPos `json:"outline"`
+	Top      any      `json:"top"`
+	Bottom   any      `json:"bottom"`
+}
+
+type srcObjective struct {
+	ID          string        `json:"id"`
+	Type        string        `json:"type"`
+	Description string        `json:"description"`
+	Optional    bool          `json:"optional"`
+	Zones       []srcTaskZone `json:"zones"`
+}
+
+type srcRequirement struct {
+	Task   string   `json:"task"`
+	Status []string `json:"status"`
+}
+
+type srcTask struct {
+	Name             string           `json:"name"`
+	NormalizedName   string           `json:"normalizedName"`
+	WikiLink         string           `json:"wikiLink"`
+	Trader           string           `json:"trader"`
+	Map              string           `json:"map"`
+	MinPlayerLevel   any              `json:"minPlayerLevel"`
+	TaskRequirements []srcRequirement `json:"taskRequirements"`
+	Objectives       []srcObjective  `json:"objectives"`
+}
+
+type srcTasksPayload struct {
+	Data struct {
+		Tasks map[string]srcTask `json:"tasks"`
+	} `json:"data"`
+}
+
+type srcTrader struct {
+	NormalizedName string `json:"normalizedName"`
+}
+
+type srcTradersPayload struct {
+	Data map[string]srcTrader `json:"data"`
+}
+
+// ---- 我们自己的输出结构 ----
+
+type doorPoint struct {
+	N string  `json:"n"`
+	U float64 `json:"u"`
+	V float64 `json:"v"`
+	F string  `json:"f"`
+}
+
+type lootPoint struct {
+	U float64 `json:"u"`
+	V float64 `json:"v"`
+	F string  `json:"f"`
+}
+
+type spawnPoint struct {
+	U float64 `json:"u"`
+	V float64 `json:"v"`
+	F string  `json:"f"`
+	T string  `json:"t"`
+}
+
+type namedPoint struct {
+	U float64 `json:"u"`
+	V float64 `json:"v"`
+	F string  `json:"f"`
+	N string  `json:"n"`
+}
+
+type mapInfo struct {
+	Duration any `json:"duration"`
+	Players  any `json:"players"`
+	Enemies  int `json:"enemies"`
+}
+
+type taskZoneOut struct {
+	Map    string       `json:"map"`
+	Image  string       `json:"image"`
+	Floor  string       `json:"floor,omitempty"`
+	Poly   [][2]float64 `json:"poly"`
+	C      [2]float64   `json:"c"`
+	Top    any          `json:"top"`
+	Bottom any          `json:"bottom"`
+}
+
+type taskObjOut struct {
+	Desc     string        `json:"desc"`
+	Type     string        `json:"type"`
+	Optional bool          `json:"optional"`
+	Zones    []taskZoneOut `json:"zones"`
+}
+
+type prereqOut struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+type taskOut struct {
+	ID         string       `json:"id"`
+	Name       string       `json:"name"`
+	Trader     string       `json:"trader"`
+	Wiki       string       `json:"wiki"`
+	Level      any          `json:"level"`
+	Maps       []string     `json:"maps"`
+	Objectives []taskObjOut `json:"objectives"`
+	Prereq     []prereqOut  `json:"prereq,omitempty"`
+}
+
+type tasksFile struct {
+	Updated string    `json:"updated"`
+	Tasks   []taskOut `json:"tasks"`
+}
+
+// 我们的地图 id 与官方 normalizedName 的对应；donor 是没有自己数据时借用的图。
+var dataAlias = map[string]string{
+	"factory4_day": "factory", "factory4_night": "night-factory", "bigmap": "customs",
+	"rezervbase": "reserve", "laboratory": "the-lab", "labyrinth": "the-labyrinth",
+	"tarkovstreets": "streets-of-tarkov", "sandbox": "ground-zero", "sandbox_high": "ground-zero-21",
+}
+
+var dataDonor = map[string]string{
+	"the-lab-dark": "the-lab", "infected-lab": "the-lab", "infected-factory": "factory",
+	"ground-zero-tutorial": "ground-zero", "the-labyrinth": "the-labyrinth",
+}
+
+// 官方地图 id -> 我们的地图 id（任务用）
+var officialToOurs = map[string]string{
+	"factory": "factory4_day", "night-factory": "factory4_night", "customs": "bigmap",
+	"reserve": "rezervbase", "the-lab": "laboratory", "the-lab-dark": "the-lab-dark",
+	"the-labyrinth": "labyrinth", "streets-of-tarkov": "tarkovstreets",
+	"ground-zero": "sandbox", "ground-zero-21": "sandbox_high", "ground-zero-tutorial": "sandbox",
+	"woods": "woods", "interchange": "interchange", "shoreline": "shoreline",
+	"lighthouse": "lighthouse", "terminal": "terminal", "icebreaker": "icebreaker",
+	"laboratory": "laboratory",
+}
+
+var traderNames = map[string]string{
+	"prapor": "普拉波", "therapist": "医生", "fence": "黑市商人 Fence", "skier": "滑雪者",
+	"peacekeeper": "和事佬", "mechanic": "技工", "ragman": "收破烂的", "jaeger": "猎人",
+	"lightkeeper": "灯塔看守人", "taran": "塔兰", "radio-station": "广播站",
+	"btr-driver": "BTR 司机", "ref": "Ref", "mr-kerman": "克曼先生", "voevoda": "沃耶沃达",
+}
+
+const containerBarrel = "5d6d2bb386f774785b07a77a"
+const containerBox = "5d6d2b5486f774785c2ba8ea"
+
+func mapProjection(m Map, x, z float64) (float64, float64) {
+	return m.A*x + m.B*z + m.C, m.D*x + m.E*z + m.F
+}
+
+func insideBase(u, v float64) bool {
+	return u >= -0.08 && u <= 1.08 && v >= -0.08 && v <= 1.08
+}
+
+// pickFloorImage 只取底图文件路径（任务区块用，不含工厂那种 #分组 后缀）。
+func pickFloorImage(m Map, y float64) string {
+	if len(m.Floors) == 0 {
+		return m.Image
+	}
+	for _, f := range m.Floors {
+		if f.Low == 0 && f.High == 0 {
+			continue
+		}
+		if f.Low <= y && y < f.High {
+			return f.Image
+		}
+	}
+	best := m.Floors[0]
+	bestDist := math.Inf(1)
+	for _, f := range m.Floors {
+		mid := (f.Low + f.High) / 2
+		if d := math.Abs(mid - y); d < bestDist {
+			best, bestDist = f, d
+		}
+	}
+	return best.Image
+}
+
+func pickFloorKey(m Map, y float64) string {
+	if len(m.Floors) == 0 {
+		return ""
+	}
+	for _, f := range m.Floors {
+		if f.Low == 0 && f.High == 0 {
+			continue
+		}
+		if f.Low <= y && y < f.High {
+			return floorKey(f)
+		}
+	}
+	best := m.Floors[0]
+	bestDist := math.Inf(1)
+	for _, f := range m.Floors {
+		mid := (f.Low + f.High) / 2
+		if d := math.Abs(mid - y); d < bestDist {
+			best, bestDist = f, d
+		}
+	}
+	return floorKey(best)
+}
+
+// roundTo 按十进制四舍六入五取偶（和 Python 的 round 一致），
+// 直接乘 10^n 再取整会受浮点误差影响，末尾 1 位会和旧数据对不上。
+func roundTo(v float64, digits int) float64 {
+	out, err := strconv.ParseFloat(strconv.FormatFloat(v, 'f', digits, 64), 64)
+	if err != nil {
+		return v
+	}
+	return out
+}
+
+// 按 key 排序输出 JSON，保证文件内容稳定（Go 的 map 迭代顺序是随机的）。
+func marshalByKey[T any](m map[string][]T) ([]byte, error) {
+	keys := make([]string, 0, len(m))
+	for k, v := range m {
+		if len(v) > 0 {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	b.WriteByte('{')
+	for i, k := range keys {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		kb, err := json.Marshal(k)
+		if err != nil {
+			return nil, err
+		}
+		b.Write(kb)
+		b.WriteByte(':')
+		vb, err := json.Marshal(m[k])
+		if err != nil {
+			return nil, err
+		}
+		b.Write(vb)
+	}
+	b.WriteByte('}')
+	return []byte(b.String()), nil
+}
+
+func writeDataFile(dir, name string, data []byte) error {
+	tmp := filepath.Join(dir, name+".tmp")
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(dir, name))
+}
+
+func readOurMaps(dir string) (map[string]Map, error) {
+	data, err := os.ReadFile(filepath.Join(dir, "maps.json"))
+	if err != nil {
+		data, err = assets.ReadFile("maps.json")
+	}
+	if err != nil {
+		return nil, err
+	}
+	var maps map[string]Map
+	if err := json.Unmarshal(data, &maps); err != nil {
+		return nil, err
+	}
+	return maps, nil
+}
+
+func prettifyTaskID(t srcTask, id string) string {
+	name := strings.TrimSpace(t.NormalizedName)
+	if name == "" {
+		wiki := strings.TrimRight(t.WikiLink, "/")
+		if idx := strings.LastIndex(wiki, "/"); idx >= 0 {
+			name = wiki[idx+1:]
+		}
+	}
+	if name == "" || name == id {
+		return id
+	}
+	small := map[string]bool{"of": true, "the": true, "and": true, "in": true, "on": true, "at": true, "to": true, "for": true, "a": true, "an": true, "with": true, "by": true, "part": true}
+	acr := map[string]string{"pvp": "PvP", "pve": "PvE", "btr": "BTR", "svd": "SVD", "usec": "USEC", "bear": "BEAR", "nato": "NATO", "ak": "AK", "m4a1": "M4A1", "lmg": "LMG", "hmg": "HMG", "smg": "SMG", "dmr": "DMR"}
+	words := strings.Fields(strings.NewReplacer("-", " ", "_", " ").Replace(name))
+	out := make([]string, 0, len(words))
+	for i, w := range words {
+		low := strings.ToLower(w)
+		switch {
+		case acr[low] != "":
+			out = append(out, acr[low])
+		case i > 0 && small[low]:
+			out = append(out, low)
+		case low == w:
+			out = append(out, strings.ToUpper(w[:1])+w[1:])
+		default:
+			out = append(out, w)
+		}
+	}
+	return strings.Join(out, " ")
+}
+
+// runDataUpdate 拉数据、重新生成全部图层文件。出错就返回错误，成功的文件已经落盘。
+func runDataUpdate(dir string) error {
+	setUpdateStep("下载地图数据（约 9 MB）…")
+	var mapsPayload srcMapsPayload
+	if err := fetchData("maps", &mapsPayload); err != nil {
+		return err
+	}
+	setUpdateStep("下载中文物品名…")
+	var itemsZh srcItemsZh
+	if err := fetchData("items_zh", &itemsZh); err != nil {
+		return err
+	}
+	setUpdateStep("下载任务数据…")
+	var tasksPayload srcTasksPayload
+	if err := fetchData("tasks", &tasksPayload); err != nil {
+		return err
+	}
+	var tasksZh srcItemsZh
+	if err := fetchData("tasks_zh", &tasksZh); err != nil {
+		return err
+	}
+	var tradersPayload srcTradersPayload
+	if err := fetchData("traders", &tradersPayload); err != nil {
+		return err
+	}
+	setUpdateStep("读取本程序的标定…")
+	ours, err := readOurMaps(dir)
+	if err != nil {
+		return err
+	}
+	byName := make(map[string]srcMap, len(mapsPayload.Data.Maps))
+	for _, m := range mapsPayload.Data.Maps {
+		byName[strings.ToLower(m.NormalizedName)] = m
+	}
+	setUpdateStep("重新计算点位…")
+
+	doors := map[string][]doorPoint{}
+	loot := map[string][]lootPoint{}
+	caches := map[string][]doorPoint{}
+	spawns := map[string][]spawnPoint{}
+	switches := map[string][]namedPoint{}
+	transits := map[string][]namedPoint{}
+	weapons := map[string][]namedPoint{}
+	infos := map[string]mapInfo{}
+	keyNames := map[string][]string{}
+
+	keyName := func(id string) string {
+		if name := itemsZh.Data[id+" Name"]; name != "" {
+			return name
+		}
+		return "未知钥匙"
+	}
+
+	for key, m := range ours {
+		norm := dataAlias[key]
+		if norm == "" {
+			norm = key
+		}
+		norm = strings.ToLower(norm)
+		src, ok := byName[norm]
+		if !ok {
+			if donor := dataDonor[norm]; donor != "" {
+				src, ok = byName[donor]
+			}
+		}
+		if !ok {
+			continue
+		}
+		infos[key] = mapInfo{Duration: src.RaidDuration, Players: src.Players, Enemies: len(src.Enemies)}
+		for _, l := range src.Locks {
+			if l.LockType != "door" || l.Key == "" {
+				continue
+			}
+			u, v := mapProjection(m, l.Position.X, l.Position.Z)
+			if !insideBase(u, v) {
+				continue
+			}
+			doors[key] = append(doors[key], doorPoint{N: keyName(l.Key), U: roundTo(u, 4), V: roundTo(v, 4), F: pickFloorKey(m, l.Position.Y)})
+		}
+		for _, c := range src.LootContainers {
+			u, v := mapProjection(m, c.Position.X, c.Position.Z)
+			if !insideBase(u, v) {
+				continue
+			}
+			if c.LootContainer == containerBarrel || c.LootContainer == containerBox {
+				name := "埋藏桶"
+				if c.LootContainer == containerBox {
+					name = "草盖埋藏点"
+				}
+				caches[key] = append(caches[key], doorPoint{N: name, U: roundTo(u, 4), V: roundTo(v, 4), F: pickFloorKey(m, c.Position.Y)})
+			}
+			loot[key] = append(loot[key], lootPoint{U: roundTo(u, 3), V: roundTo(v, 3), F: pickFloorKey(m, c.Position.Y)})
+		}
+		for _, s := range src.Spawns {
+			u, v := mapProjection(m, s.Position.X, s.Position.Z)
+			if !insideBase(u, v) {
+				continue
+			}
+			kind := "bot"
+			if hasString(s.Categories, "boss") {
+				kind = "boss"
+			} else if hasString(s.Sides, "pmc") || hasString(s.Categories, "botpmc") {
+				kind = "pmc"
+			} else if hasString(s.Sides, "scav") {
+				kind = "scav"
+			}
+			spawns[key] = append(spawns[key], spawnPoint{U: roundTo(u, 4), V: roundTo(v, 4), F: pickFloorKey(m, s.Position.Y), T: kind})
+		}
+		for _, sw := range src.Switches {
+			u, v := mapProjection(m, sw.Position.X, sw.Position.Z)
+			if !insideBase(u, v) {
+				continue
+			}
+			name := sw.SwitchType
+			if name == "" {
+				name = "开关"
+			}
+			switches[key] = append(switches[key], namedPoint{U: roundTo(u, 4), V: roundTo(v, 4), F: pickFloorKey(m, sw.Position.Y), N: name})
+		}
+		for _, tr := range src.Transits {
+			u, v := mapProjection(m, tr.Position.X, tr.Position.Z)
+			if !insideBase(u, v) {
+				continue
+			}
+			transits[key] = append(transits[key], namedPoint{U: roundTo(u, 4), V: roundTo(v, 4), F: pickFloorKey(m, tr.Position.Y), N: "转移点"})
+		}
+		for _, w := range src.StationaryWeapons {
+			u, v := mapProjection(m, w.Position.X, w.Position.Z)
+			if !insideBase(u, v) {
+				continue
+			}
+			weapons[key] = append(weapons[key], namedPoint{U: roundTo(u, 4), V: roundTo(v, 4), F: pickFloorKey(m, w.Position.Y), N: "固定武器"})
+		}
+
+		counts := map[string]int{}
+		var order []string
+		countLock := func(s srcMap) {
+			for _, l := range s.Locks {
+				if l.LockType != "door" || l.Key == "" {
+					continue
+				}
+				name := keyName(l.Key)
+				if counts[name] == 0 {
+					order = append(order, name)
+				}
+				counts[name]++
+			}
+		}
+		countLock(src)
+		// 变体图（黑暗实验室、疫区工厂）自己没有门锁数据时，沿用母图的清单。
+		if len(order) == 0 {
+			if donor := dataDonor[norm]; donor != "" {
+				countLock(byName[donor])
+			}
+		}
+		if len(order) > 0 {
+			sort.SliceStable(order, func(i, j int) bool { return counts[order[i]] > counts[order[j]] })
+			list := make([]string, 0, len(order))
+			for _, name := range order {
+				if counts[name] > 1 {
+					list = append(list, fmt.Sprintf("%s（%d 处）", name, counts[name]))
+				} else {
+					list = append(list, name)
+				}
+			}
+			keyNames[key] = list
+		}
+	}
+
+	// 资源点去重（同一位置同一楼层只留一个）
+	for key, rows := range loot {
+		seen := map[string]bool{}
+		out := rows[:0]
+		for _, row := range rows {
+			sig := fmt.Sprintf("%.3f|%.3f|%s", row.U, row.V, row.F)
+			if seen[sig] {
+				continue
+			}
+			seen[sig] = true
+			out = append(out, row)
+		}
+		loot[key] = out
+	}
+
+	setUpdateStep("重建任务与钥匙清单…")
+	officialName := make(map[string]string, len(mapsPayload.Data.Maps))
+	for id, m := range mapsPayload.Data.Maps {
+		officialName[id] = strings.ToLower(m.NormalizedName)
+	}
+	traderName := func(id string) string {
+		if t, ok := tradersPayload.Data[id]; ok {
+			nn := strings.ToLower(t.NormalizedName)
+			if zh := traderNames[nn]; zh != "" {
+				return zh
+			}
+			return nn
+		}
+		return ""
+	}
+	ourTaskName := map[string]string{}
+	tasks := make([]taskOut, 0, len(tasksPayload.Data.Tasks))
+	for id := range tasksPayload.Data.Tasks {
+		ourTaskName[id] = tasksZh.Data[id+" name"]
+	}
+
+	for id, t := range tasksPayload.Data.Tasks {
+		objectives := make([]taskObjOut, 0, len(t.Objectives))
+		mapSet := map[string]bool{}
+		if key := officialToOurs[officialName[t.Map]]; key != "" {
+			if _, ok := ours[key]; ok {
+				mapSet[key] = true
+			}
+		}
+		for _, o := range t.Objectives {
+			zones := make([]taskZoneOut, 0, len(o.Zones))
+			for _, z := range o.Zones {
+				key := officialToOurs[officialName[z.Map]]
+				m, ok := ours[key]
+				if !ok {
+					continue
+				}
+				if len(z.Outline) < 3 {
+					continue
+				}
+				poly := make([][2]float64, 0, len(z.Outline))
+				for _, p := range z.Outline {
+					u, v := mapProjection(m, p.X, p.Z)
+					poly = append(poly, [2]float64{roundTo(u, 4), roundTo(v, 4)})
+				}
+				cu, cv := mapProjection(m, z.Position.X, z.Position.Z)
+				if !insideBase(cu, cv) {
+					continue
+				}
+				image := pickFloorImage(m, z.Position.Y)
+				zones = append(zones, taskZoneOut{Map: key, Image: image, Floor: pickFloorKey(m, z.Position.Y), Poly: poly, C: [2]float64{roundTo(cu, 4), roundTo(cv, 4)}, Top: z.Top, Bottom: z.Bottom})
+				mapSet[key] = true
+			}
+			desc := tasksZh.Data[o.ID]
+			if desc == "" {
+				desc = o.Description
+			}
+			objectives = append(objectives, taskObjOut{Desc: desc, Type: o.Type, Optional: o.Optional, Zones: zones})
+		}
+		// 不再丢弃「没有地图点位」的任务：用户要看全量任务进度（接没接/完没完），
+		// 点位只是地图上的副产品。maps 为空的任务前端照常能勾选、能扫，只是地图上不画点。
+		maps := make([]string, 0, len(mapSet))
+		for k := range mapSet {
+			maps = append(maps, k)
+		}
+		sort.Strings(maps)
+		name := ourTaskName[id]
+		if name == "" {
+			name = t.Name
+		}
+		tasks = append(tasks, taskOut{
+			ID: id, Name: name, Trader: traderName(t.Trader), Wiki: t.WikiLink,
+			Level: t.MinPlayerLevel, Maps: maps, Objectives: objectives,
+		})
+	}
+	for i := range tasks {
+		t := tasksPayload.Data.Tasks[tasks[i].ID]
+		var pre []prereqOut
+		for _, r := range t.TaskRequirements {
+			if hasString(r.Status, "failed") {
+				continue
+			}
+			pname := ourTaskName[r.Task]
+			if pname == "" {
+				pname = prettifyTaskID(tasksPayload.Data.Tasks[r.Task], r.Task)
+			}
+			pre = append(pre, prereqOut{ID: r.Task, Name: pname})
+		}
+		tasks[i].Prereq = pre
+	}
+	sort.SliceStable(tasks, func(i, j int) bool {
+		a, b := tasks[i], tasks[j]
+		if a.Trader != b.Trader {
+			return a.Trader < b.Trader
+		}
+		ai, _ := numberOrZero(a.Level)
+		bi, _ := numberOrZero(b.Level)
+		if ai != bi {
+			return ai < bi
+		}
+		if a.Name != b.Name {
+			return a.Name < b.Name
+		}
+		return a.ID < b.ID
+	})
+
+	// ---- 落盘 ----
+	writers := []struct {
+		name  string
+		build func() ([]byte, error)
+	}{
+		{"doors.json", func() ([]byte, error) { return marshalByKey(doors) }},
+		{"loot.json", func() ([]byte, error) { return marshalByKey(loot) }},
+		{"caches.json", func() ([]byte, error) { return marshalByKey(caches) }},
+		{"spawns.json", func() ([]byte, error) { return marshalByKey(spawns) }},
+		{"switches.json", func() ([]byte, error) { return marshalByKey(switches) }},
+		{"transits.json", func() ([]byte, error) { return marshalByKey(transits) }},
+		{"weapons.json", func() ([]byte, error) { return marshalByKey(weapons) }},
+	}
+	for _, w := range writers {
+		data, err := w.build()
+		if err != nil {
+			return fmt.Errorf("%s：%v", w.name, err)
+		}
+		if err := writeDataFile(dir, w.name, data); err != nil {
+			return fmt.Errorf("%s：%v", w.name, err)
+		}
+	}
+	infoData, err := json.Marshal(infos)
+	if err != nil {
+		return err
+	}
+	if err := writeDataFile(dir, "mapinfo.json", infoData); err != nil {
+		return err
+	}
+	keysData, err := json.MarshalIndent(keyNames, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := writeDataFile(dir, "keys.json", keysData); err != nil {
+		return err
+	}
+	tasksData, err := json.Marshal(tasksFile{Updated: time.Now().Format("2006-01-02"), Tasks: tasks})
+	if err != nil {
+		return err
+	}
+	if err := writeDataFile(dir, "tasks.json", tasksData); err != nil {
+		return err
+	}
+
+	addUpdateMsg(fmt.Sprintf("钥匙门 %d 个 · 资源点 %d 个 · 彩蛋点 %d 个", sumLen(doors), sumLen(loot), sumLen(caches)))
+	addUpdateMsg(fmt.Sprintf("出生点 %d 个 · 开关 %d 个 · 转移点 %d 个 · 固定武器 %d 个", sumLen(spawns), sumLen(switches), sumLen(transits), sumLen(weapons)))
+	addUpdateMsg(fmt.Sprintf("钥匙清单 %d 张图 · 任务 %d 条", len(keyNames), len(tasks)))
+	return nil
+}
+
+func sumLen[T any](m map[string][]T) int {
+	total := 0
+	for _, v := range m {
+		total += len(v)
+	}
+	return total
+}
+
+func numberOrZero(v any) (float64, bool) {
+	if f, ok := v.(float64); ok {
+		return f, true
+	}
+	return 0, false
+}
+
+func hasString(list []string, want string) bool {
+	for _, s := range list {
+		if s == want {
+			return true
+		}
+	}
+	return false
+}

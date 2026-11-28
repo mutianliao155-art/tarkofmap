@@ -1,0 +1,951 @@
+//go:build windows
+
+package main
+
+// 这个文件把页面装进一个原生窗口：用系统的 WebView2 内核渲染，不再拉起浏览器。
+// 另外加一个托盘图标（右键菜单：打开窗口 / 退出），关窗口就退出程序。
+
+import (
+	"encoding/binary"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"runtime/debug"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unsafe"
+
+	webview "github.com/jchv/go-webview2"
+)
+
+const (
+	wmDestroy       = 0x0002
+	wmClose         = 0x0010
+	wmSetIcon       = 0x0080
+	wmNull          = 0x0000
+	wmSysCommand    = 0x0112
+	wmContextMenu   = 0x007B
+	wmLButtonDblClk = 0x0203
+	wmRButtonUp     = 0x0205
+	wmApp           = 0x8000
+	trayCallbackMsg = wmApp + 1
+
+	iconSmall = 0
+	iconBig   = 1
+
+	lrDefaultColor = 0x0000
+
+	nimAdd    = 0
+	nimDelete = 2
+
+	nifMessage = 0x00000001
+	nifIcon    = 0x00000002
+	nifTip     = 0x00000004
+
+	mfString    = 0x00000000
+	mfSeparator = 0x00000800
+
+	tpmRightButton = 0x0002
+	tpmBottomAlign = 0x0020
+	tpmReturnCmd   = 0x0100
+
+	swShow      = 5
+	swRestore   = 9
+	swShowNa    = 8
+	swpNoZOrder = 0x0004
+
+	smCXScreen = 0
+	smCYScreen = 1
+
+	eventModifyState = 0x0002
+
+	ninSelect = 0x0400
+
+	trayIDShow = 1
+	trayIDQuit = 2
+)
+
+var (
+	procRegisterClassExW         = user32.NewProc("RegisterClassExW")
+	procDefWindowProcW           = user32.NewProc("DefWindowProcW")
+	procDestroyWindow            = user32.NewProc("DestroyWindow")
+	procGetMessageW              = user32.NewProc("GetMessageW")
+	procTranslateMessage         = user32.NewProc("TranslateMessage")
+	procDispatchMessageW         = user32.NewProc("DispatchMessageW")
+	procPostQuitMessage          = user32.NewProc("PostQuitMessage")
+	procCreateWindowExW          = user32.NewProc("CreateWindowExW")
+	procLoadImageW               = user32.NewProc("LoadImageW")
+	procCreateIconFromResourceEx = user32.NewProc("CreateIconFromResourceEx")
+	procSendMessageW             = user32.NewProc("SendMessageW")
+	procShowWindow               = user32.NewProc("ShowWindow")
+	procSetForegroundWindow      = user32.NewProc("SetForegroundWindow")
+	procIsIconic                 = user32.NewProc("IsIconic")
+	procCreatePopupMenu          = user32.NewProc("CreatePopupMenu")
+	procAppendMenuW              = user32.NewProc("AppendMenuW")
+	procTrackPopupMenu           = user32.NewProc("TrackPopupMenu")
+	procPostMessageW             = user32.NewProc("PostMessageW")
+	procGetCursorPos             = user32.NewProc("GetCursorPos")
+	procSetWindowPos             = user32.NewProc("SetWindowPos")
+	procGetSystemMetrics         = user32.NewProc("GetSystemMetrics")
+	procDestroyMenu              = user32.NewProc("DestroyMenu")
+	procEnumWindows              = user32.NewProc("EnumWindows")
+	procGetWindowThreadProcessId = user32.NewProc("GetWindowThreadProcessId")
+	procGetClassNameW            = user32.NewProc("GetClassNameW")
+
+	procGetModuleHandleW    = kernel32.NewProc("GetModuleHandleW")
+	procCreateEventW        = kernel32.NewProc("CreateEventW")
+	procOpenEventW          = kernel32.NewProc("OpenEventW")
+	procSetEvent            = kernel32.NewProc("SetEvent")
+	procWaitForSingleObject = kernel32.NewProc("WaitForSingleObject")
+	procGetCurrentProcessId = kernel32.NewProc("GetCurrentProcessId")
+
+	shell32DLL           = syscall.NewLazyDLL("shell32.dll")
+	procShellNotifyIconW = shell32DLL.NewProc("Shell_NotifyIconW")
+	procShellExecuteW    = shell32DLL.NewProc("ShellExecuteW")
+)
+
+// openExternalURL 用系统默认程序打开一个链接（窗口模式下 <a> 链接不能把页面本身导航走）。
+func openExternalURL(url string) error {
+	target, err := syscall.UTF16PtrFromString(url)
+	if err != nil {
+		return err
+	}
+	verb, err := syscall.UTF16PtrFromString("open")
+	if err != nil {
+		return err
+	}
+	ret, _, callErr := procShellExecuteW.Call(0, uintptr(unsafe.Pointer(verb)), uintptr(unsafe.Pointer(target)), 0, 0, 1)
+	if ret <= 32 {
+		return fmt.Errorf("ShellExecuteW(%q) returned %d: %v", url, ret, callErr)
+	}
+	// ShellExecuteW 把链接交给已经在运行的浏览器时，浏览器只会在后台加一个标签页；
+	// 那个窗口如果最小化或落在别的窗口后面，用户看到的就是「点了没反应」。
+	// 所以打开之后把浏览器窗口还原并提到前面来。放到 goroutine 里做，不挡这个请求。
+	go focusBrowserWindow()
+	return nil
+}
+
+var (
+	procIsWindowVisible     = user32.NewProc("IsWindowVisible")
+	procGetWindowTextLengthW = user32.NewProc("GetWindowTextLengthW")
+)
+
+var (
+	browserWinMu       sync.Mutex
+	browserWinCallback uintptr
+	browserWinFound    uintptr
+)
+
+func initBrowserWinCallback() {
+	if browserWinCallback != 0 {
+		return
+	}
+	browserWinCallback = syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
+		if visible, _, _ := procIsWindowVisible.Call(hwnd); visible == 0 {
+			return 1
+		}
+		// 没有标题的是浏览器内部宿主窗口，不是用户能看见的那个。
+		if n, _, _ := procGetWindowTextLengthW.Call(hwnd); n == 0 {
+			return 1
+		}
+		var class [64]uint16
+		k, _, _ := procGetClassNameW.Call(hwnd, uintptr(unsafe.Pointer(&class[0])), uintptr(len(class)))
+		if k == 0 {
+			return 1
+		}
+		switch syscall.UTF16ToString(class[:k]) {
+		case "Chrome_WidgetWin_1", "MozillaWindowClass":
+			browserWinFound = hwnd
+			return 0 // 找到就停
+		}
+		return 1
+	})
+}
+
+// focusBrowserWindow 把浏览器的窗口还原并提到前台（新建窗口要一会儿才出现，所以重试到 1.5 秒）。
+func focusBrowserWindow() {
+	browserWinMu.Lock()
+	defer browserWinMu.Unlock()
+	initBrowserWinCallback()
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for {
+		browserWinFound = 0
+		procEnumWindows.Call(browserWinCallback, 0)
+		if browserWinFound != 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(120 * time.Millisecond)
+	}
+	hwnd := browserWinFound
+	if iconic, _, _ := procIsIconic.Call(hwnd); iconic != 0 {
+		procShowWindow.Call(hwnd, swRestore)
+	} else {
+		procShowWindow.Call(hwnd, swShow)
+	}
+	procSetForegroundWindow.Call(hwnd)
+}
+
+type wndClassExW struct {
+	CbSize        uint32
+	Style         uint32
+	LpfnWndProc   uintptr
+	CbClsExtra    int32
+	CbWndExtra    int32
+	HInstance     uintptr
+	HIcon         uintptr
+	HCursor       uintptr
+	HbrBackground uintptr
+	LpszMenuName  *uint16
+	LpszClassName *uint16
+	HIconSm       uintptr
+}
+
+type winMsg struct {
+	Hwnd     uintptr
+	Message  uint32
+	WParam   uintptr
+	LParam   uintptr
+	Time     uint32
+	Pt       point
+	LPrivate uint32
+}
+
+type point struct {
+	X, Y int32
+}
+
+type notifyIconDataW struct {
+	CbSize            uint32
+	HWnd              uintptr
+	UID               uint32
+	UFlags            uint32
+	UCallbackMessage  uint32
+	HIcon             uintptr
+	SzTip             [128]uint16
+	DwState           uint32
+	DwStateMask       uint32
+	SzInfo            [256]uint16
+	UTimeoutOrVersion uint32
+	SzInfoTitle       [64]uint16
+	DwInfoFlags       uint32
+	GuidItem          [16]byte
+	HBalloonIcon      uintptr
+}
+
+var desktop struct {
+	sync.Mutex
+	win      webview.WebView
+	hwnd     uintptr
+	trayHwnd uintptr
+	trayIcon uintptr
+	winIcon  uintptr
+	bigIcon  uintptr
+	topmost  bool
+}
+
+// windowMode 判断这次要不要用原生窗口。--browser / --no-window 走原来的浏览器方式。
+func windowMode() bool {
+	for _, arg := range os.Args[1:] {
+		switch arg {
+		case "--browser", "--no-window", "--browser-mode":
+			return false
+		}
+	}
+	return runtime.GOOS == "windows"
+}
+
+// copyUTF16 把 Go 字符串写进定长的 UTF-16 缓冲区。
+func copyUTF16(dst []uint16, text string) {
+	if len(dst) == 0 {
+		return
+	}
+	encoded, err := syscall.UTF16FromString(text)
+	if err != nil || len(encoded) > len(dst) {
+		return
+	}
+	copy(dst, encoded)
+}
+
+func moduleHandle() uintptr {
+	h, _, _ := procGetModuleHandleW.Call(0)
+	return h
+}
+
+// iconFromAssets 从内嵌的 ico 里直接取一帧图标，全程不落地文件。
+// 以前是先把 ico 写到临时目录再 LoadImage，但临时目录在受限环境里可能写不进去，
+// 图标就静默变成默认图标；改成从内存重建图标（PNG 压缩的 ico 帧也支持）。
+// WebView2 的窗口创建接口只认资源 ID，所以窗口图标要先建好窗口再用 WM_SETICON 换上。
+func iconFromAssets(size int) uintptr {
+	data, err := assets.ReadFile("TarkovLocalMap.ico")
+	if err != nil {
+		logEvent("icon: read embedded ico: %v", err)
+		return 0
+	}
+	if len(data) < 6 || binary.LittleEndian.Uint16(data[2:4]) != 1 {
+		logEvent("icon: embedded ico is not an icon file")
+		return 0
+	}
+	count := int(binary.LittleEndian.Uint16(data[4:6]))
+	best := -1
+	bestDelta := 1 << 30
+	for i := 0; i < count; i++ {
+		off := 6 + i*16
+		if off+16 > len(data) {
+			break
+		}
+		w, h := int(data[off]), int(data[off+1])
+		if w == 0 || h == 0 {
+			w, h = 256, 256
+		}
+		delta := w - size
+		if delta < 0 {
+			delta = -delta
+		}
+		if w >= size && delta < bestDelta {
+			best, bestDelta = i, delta
+		}
+	}
+	if best < 0 {
+		for i := 0; i < count; i++ {
+			off := 6 + i*16
+			if off+16 <= len(data) && binary.LittleEndian.Uint32(data[off+8:]) != 0 {
+				best = i
+			}
+		}
+	}
+	if best < 0 {
+		logEvent("icon: no usable frame in embedded ico")
+		return 0
+	}
+	off := 6 + best*16
+	blobSize := binary.LittleEndian.Uint32(data[off+8:])
+	blobStart := binary.LittleEndian.Uint32(data[off+12:])
+	if int(blobStart)+int(blobSize) > len(data) || blobSize == 0 {
+		logEvent("icon: ico frame %d out of range", best)
+		return 0
+	}
+	blob := data[blobStart : blobStart+blobSize]
+	icon, _, errno := procCreateIconFromResourceEx.Call(
+		uintptr(unsafe.Pointer(&blob[0])), uintptr(len(blob)), 1, 0x00030000,
+		uintptr(size), uintptr(size), lrDefaultColor)
+	if icon == 0 {
+		logEvent("icon: CreateIconFromResourceEx failed: %v", errno)
+	}
+	return icon
+}
+
+func showMainWindow() {
+	desktop.Lock()
+	hwnd := desktop.hwnd
+	desktop.Unlock()
+	if hwnd == 0 {
+		return
+	}
+	if iconic, _, _ := procIsIconic.Call(hwnd); iconic != 0 {
+		procShowWindow.Call(hwnd, swRestore)
+	} else {
+		procShowWindow.Call(hwnd, swShow)
+	}
+	procSetForegroundWindow.Call(hwnd)
+}
+
+// quitProgram 关掉原生窗口；窗口销毁后 Run 返回、进程退出。
+func quitProgram() {
+	desktop.Lock()
+	hwnd := desktop.hwnd
+	desktop.Unlock()
+	if hwnd != 0 {
+		procPostMessageW.Call(hwnd, wmClose, 0, 0)
+		return
+	}
+	killMiniProcess()
+	logEvent("quit via tray")
+	os.Exit(0)
+}
+
+func showTrayMenu() {
+	desktop.Lock()
+	trayHwnd := desktop.trayHwnd
+	desktop.Unlock()
+	if trayHwnd == 0 {
+		return
+	}
+	menu, _, _ := procCreatePopupMenu.Call()
+	if menu == 0 {
+		return
+	}
+	defer procDestroyMenu.Call(menu)
+
+	showText, _ := syscall.UTF16PtrFromString("打开地图窗口")
+	quitText, _ := syscall.UTF16PtrFromString("退出")
+	procAppendMenuW.Call(menu, mfString, trayIDShow, uintptr(unsafe.Pointer(showText)))
+	procAppendMenuW.Call(menu, mfSeparator, 0, 0)
+	procAppendMenuW.Call(menu, mfString, trayIDQuit, uintptr(unsafe.Pointer(quitText)))
+
+	var pt point
+	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+	procSetForegroundWindow.Call(trayHwnd)
+	cmd, _, _ := procTrackPopupMenu.Call(menu, tpmRightButton|tpmBottomAlign|tpmReturnCmd,
+		uintptr(pt.X), uintptr(pt.Y), 0, trayHwnd, 0)
+	// 没选菜单时也要把菜单关掉，否则点别处菜单不消失。
+	procPostMessageW.Call(trayHwnd, wmNull, 0, 0)
+	switch cmd {
+	case trayIDShow:
+		showMainWindow()
+	case trayIDQuit:
+		quitProgram()
+	}
+}
+
+func trayWndProc(hwnd, msg, wParam, lParam uintptr) uintptr {
+	switch msg {
+	case trayCallbackMsg:
+		// 不同版本的托盘协议把事件放在 lParam 的高/低位，取低 16 位都能对上；
+		// NIN_SELECT 是新版协议里「左键单击」的替代事件。
+		switch uint32(lParam) & 0xFFFF {
+		case wmRButtonUp, wmContextMenu:
+			showTrayMenu()
+		case wmLButtonDblClk, ninSelect:
+			showMainWindow()
+		}
+		return 0
+	case wmDestroy:
+		procPostQuitMessage.Call(0)
+		return 0
+	}
+	r, _, _ := procDefWindowProcW.Call(hwnd, msg, wParam, lParam)
+	return r
+}
+
+// startTray 在独立线程里建一个隐藏窗口接收托盘消息。
+func startTray(icon uintptr) {
+	if icon == 0 {
+		return
+	}
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		hinstance := moduleHandle()
+		className := "TarkovLocalMapTrayWindow"
+		classNamePtr, _ := syscall.UTF16PtrFromString(className)
+		wc := wndClassExW{
+			LpfnWndProc:   syscall.NewCallback(trayWndProc),
+			HInstance:     hinstance,
+			HIcon:         icon,
+			HIconSm:       icon,
+			LpszClassName: classNamePtr,
+		}
+		wc.CbSize = uint32(unsafe.Sizeof(wc))
+		procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+
+		titlePtr, _ := syscall.UTF16PtrFromString("TarkovLocalMapTray")
+		hwnd, _, _ := procCreateWindowExW.Call(0, uintptr(unsafe.Pointer(classNamePtr)),
+			uintptr(unsafe.Pointer(titlePtr)), 0, 0, 0, 0, 0, 0, 0, hinstance, 0)
+		if hwnd == 0 {
+			return
+		}
+		desktop.Lock()
+		desktop.trayHwnd = hwnd
+		desktop.Unlock()
+
+		data := notifyIconDataW{
+			HWnd:             hwnd,
+			UID:              1,
+			UFlags:           nifMessage | nifIcon | nifTip,
+			UCallbackMessage: trayCallbackMsg,
+			HIcon:            icon,
+		}
+		data.CbSize = uint32(unsafe.Sizeof(data))
+		copyUTF16(data.SzTip[:], "塔科夫本地地图：双击打开，右键退出")
+		added, _, addErr := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&data)))
+		if added == 0 {
+			logEvent("tray icon not added: %v", addErr)
+		} else {
+			logEvent("tray icon added hwnd=%d icon=%d", hwnd, icon)
+		}
+
+		for {
+			var msg winMsg
+			r, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
+			if int32(r) <= 0 {
+				break
+			}
+			procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
+			procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
+		}
+	}()
+}
+
+func stopTray() {
+	desktop.Lock()
+	hwnd := desktop.trayHwnd
+	icon := desktop.trayIcon
+	desktop.trayHwnd = 0
+	desktop.Unlock()
+	if hwnd == 0 {
+		return
+	}
+	iconData := notifyIconDataW{HWnd: hwnd, UID: 1}
+	iconData.CbSize = uint32(unsafe.Sizeof(iconData))
+	procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&iconData)))
+	procPostMessageW.Call(hwnd, wmClose, 0, 0)
+	_ = icon
+}
+
+// windowDataPaths 返回依次尝试的 WebView2 用户数据目录。
+// 正常情况用用户缓存目录；受限账户、安全软件拦截或只读环境写不进去时，退到 exe 同级目录，再退到临时目录。
+func windowDataPaths() []string {
+	paths := make([]string, 0, 3)
+	if dir, err := os.UserCacheDir(); err == nil {
+		paths = append(paths, filepath.Join(dir, "TarkovLocalMap", "webview2"))
+	}
+	if exe, err := os.Executable(); err == nil {
+		paths = append(paths, filepath.Join(filepath.Dir(exe), "webview2-data"))
+	}
+	paths = append(paths, filepath.Join(os.TempDir(), "TarkovLocalMap-webview2"))
+	return paths
+}
+
+// dataPathWritable 先试一下这个目录能不能写。
+// WebView2 对用户数据目录只写失败会以 COM 回调报错收场，库在那儿不判空就崩，
+// 所以宁可提前发现，直接跳到下一个候选目录，别去建注定失败的窗口。
+func dataPathWritable(path string) bool {
+	if err := os.MkdirAll(path, 0o755); err != nil {
+		return false
+	}
+	probe := filepath.Join(path, ".write-probe")
+	if err := os.WriteFile(probe, []byte("ok"), 0o644); err != nil {
+		return false
+	}
+	_ = os.Remove(probe)
+	return true
+}
+
+// createWebview 建一次 WebView2 窗口。
+// 内核组件出问题时库会在 COM 回调里空指针 panic，这里兜住并转成 error，让调用方换一个数据目录重试。
+func createWebview(dataPath string, width, height int) (win webview.WebView, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("webview2 初始化失败: %v", r)
+		}
+	}()
+	win = webview.NewWithOptions(webview.WebViewOptions{
+		AutoFocus: true,
+		DataPath:  dataPath,
+		WindowOptions: webview.WindowOptions{
+			Title:  "塔科夫本地地图",
+			Width:  uint(width),
+			Height: uint(height),
+			Center: true,
+		},
+	})
+	if win == nil {
+		return nil, fmt.Errorf("webview2 初始化失败，用户数据目录不可用: %s", dataPath)
+	}
+	return win, nil
+}
+
+var enumWindowsCallback uintptr
+
+// destroyOrphanWindows 收拾上一次失败尝试留下的空窗口：
+// 库是先建窗口再嵌入内核的，嵌入失败时那个窗口没人管，会留一个白框在桌面上。
+func destroyOrphanWindows() {
+	pid, _, _ := procGetCurrentProcessId.Call()
+	var orphans []uintptr
+	enumWindowsCallback = syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
+		var owner uint32
+		procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&owner)))
+		if uintptr(owner) != pid {
+			return 1
+		}
+		var class [64]uint16
+		n, _, _ := procGetClassNameW.Call(hwnd, uintptr(unsafe.Pointer(&class[0])), uintptr(len(class)))
+		if n > 0 && syscall.UTF16ToString(class[:n]) == "webview" {
+			orphans = append(orphans, hwnd)
+		}
+		return 1
+	})
+	procEnumWindows.Call(enumWindowsCallback, 0)
+	enumWindowsCallback = 0
+	// 枚举结束后再销毁：DestroyWindow 会泵消息，在回调里调用会把
+	// 别处挂着的 COM 完成回调提前放出来，撞上未初始化完的 Chromium。
+	for _, hwnd := range orphans {
+		procDestroyWindow.Call(hwnd)
+	}
+}
+
+// defaultWindowSize 按屏幕大小收一下默认窗口，避免小屏上窗口比桌面还大。
+func defaultWindowSize() (int, int) {
+	width := 1500
+	height := 950
+	w, _, _ := procGetSystemMetrics.Call(smCXScreen)
+	h, _, _ := procGetSystemMetrics.Call(smCYScreen)
+	if int(w) > 0 && width > int(w)*9/10 {
+		width = int(w) * 9 / 10
+	}
+	if int(h) > 0 && height > int(h)*9/10 {
+		height = int(h) * 9 / 10
+	}
+	if width < 900 {
+		width = 900
+	}
+	if height < 600 {
+		height = 600
+	}
+	return width, height
+}
+
+// runWindowUI 创建原生窗口并进入消息循环；返回 true 表示正常退出。
+// 创建失败时返回 false，由调用方回退到浏览器方式。
+
+// logWindowFailure 把窗口创建失败写进程序目录下的 webview-error.log。
+// windowsgui 版本没有控制台，双击启动时 stderr 谁也看不见；留一行文件至少下次能查原因。
+func logWindowFailure(reason any) {
+	exe, err := os.Executable()
+	if err != nil {
+		return
+	}
+	path := filepath.Join(filepath.Dir(exe), "webview-error.log")
+	line := time.Now().Format("2006-01-02 15:04:05") + " " + fmt.Sprint(reason) + " (回退到浏览器打开)" + "\n"
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.WriteString(line)
+}
+
+func runWindowUI(url string) (ok bool) {
+	// WebView2 初始化是在 COM 回调里跑的，环境坏掉（内核组件更新、用户数据目录被锁）时会直接空指针 panic。
+	// windowsgui 版本没有控制台，崩了就等于程序消失，所以这里兜住：失败就当没窗口，回退到浏览器打开。
+	defer func() {
+		if r := recover(); r != nil {
+			trace := fmt.Sprintf("%v\n%s", r, debug.Stack())
+			fmt.Fprintln(os.Stderr, "native window failed:", trace)
+			logWindowFailure(trace)
+			ok = false
+		}
+	}()
+	width, height := defaultWindowSize()
+	var win webview.WebView
+	// 上一次失败尝试留下的空窗口只在这里清一次：此时还没有任何待回调的
+	// WebView2 COM 请求，DestroyWindow 不会把半初始化的完成回调泵出来。
+	destroyOrphanWindows()
+	var lastErr error
+	usedPath := ""
+	for _, dataPath := range windowDataPaths() {
+		if !dataPathWritable(dataPath) {
+			lastErr = fmt.Errorf("用户数据目录不可写: %s", dataPath)
+			fmt.Fprintln(os.Stderr, "native window attempt skipped:", lastErr)
+			continue
+		}
+		win, lastErr = createWebview(dataPath, width, height)
+		if win != nil {
+			usedPath = dataPath
+			break
+		}
+		fmt.Fprintln(os.Stderr, "native window attempt failed:", dataPath, lastErr)
+	}
+	if win == nil {
+		logWindowFailure(lastErr)
+		messageBox("原生窗口创建失败：WebView2 内核没能启动。\n这次改用浏览器打开，可以先把 Edge/WebView2 运行库升级后重试。", "塔科夫本地地图")
+		return false
+	}
+
+	hwnd := uintptr(win.Window())
+	logEvent("native window hwnd=%d size=%dx%d data=%s", hwnd, width, height, usedPath)
+	desktop.Lock()
+	desktop.win = win
+	desktop.hwnd = hwnd
+	desktop.Unlock()
+
+	bigIcon := iconFromAssets(32)
+	smallIcon := iconFromAssets(16)
+	if bigIcon != 0 {
+		procSendMessageW.Call(hwnd, wmSetIcon, iconBig, bigIcon)
+	}
+	if smallIcon != 0 {
+		procSendMessageW.Call(hwnd, wmSetIcon, iconSmall, smallIcon)
+	}
+
+	trayIcon := iconFromAssets(16)
+	desktop.Lock()
+	desktop.trayIcon = trayIcon
+	desktop.Unlock()
+	startTray(trayIcon)
+
+	// 第二份 exe 被双击时，第一个实例收到事件把窗口叫到前面来。
+	startActivationListener()
+
+	// 带上 app=window，页面据此把「小地图」按钮切成原生置顶小窗（Document PiP 只在浏览器里有）。
+	win.Navigate(url + "?app=window")
+	win.Run()
+	killMiniProcess()
+
+	desktop.Lock()
+	desktop.hwnd = 0
+	desktop.win = nil
+	desktop.Unlock()
+	stopTray()
+	return true
+}
+
+const activationEventName = "Local\\TarkovLocalMap.Activate"
+
+// activationHandle 是第一个实例创建的命名事件；后来的实例只负责点它一下。
+var activationHandle uintptr
+
+func ensureActivationEvent() {
+	name, err := syscall.UTF16PtrFromString(activationEventName)
+	if err != nil {
+		return
+	}
+	h, _, _ := procCreateEventW.Call(0, 0, 0, uintptr(unsafe.Pointer(name)))
+	activationHandle = h
+}
+
+func startActivationListener() {
+	ensureActivationEvent()
+	handle := activationHandle
+	if handle == 0 {
+		return
+	}
+	go func() {
+		runtime.LockOSThread()
+		for {
+			if r, _, _ := procWaitForSingleObject.Call(handle, 0xFFFFFFFF); r != 0 {
+				return
+			}
+			showMainWindow()
+		}
+	}()
+}
+
+// activateRunningInstance 在已经有一份在跑时叫它把窗口显示出来。
+func activateRunningInstance() bool {
+	name, err := syscall.UTF16PtrFromString(activationEventName)
+	if err != nil {
+		return false
+	}
+	h, _, _ := procOpenEventW.Call(eventModifyState, 0, uintptr(unsafe.Pointer(name)))
+	if h == 0 {
+		return false
+	}
+	defer procCloseHandle.Call(h)
+	if r, _, _ := procSetEvent.Call(h); r == 0 {
+		return false
+	}
+	return true
+}
+
+// mainTopmost 让主窗口置顶 / 取消置顶，返回当前状态。
+// 浏览器模式（--browser）没有 native 窗口，hwnd 是 0，这里直接报「不支持」。
+func mainTopmost(on bool) (bool, error) {
+	desktop.Lock()
+	hwnd := desktop.hwnd
+	desktop.Unlock()
+	if hwnd == 0 {
+		return false, fmt.Errorf("当前不是窗口模式，置顶要在 exe 窗口里用")
+	}
+	// HWND_NOTOPMOST = -2：取消置顶后回到普通窗口层级，不会压在游戏上面。
+	target := ^uintptr(1)
+	if on {
+		target = hwndTopmost
+	}
+	procSetWindowPos.Call(hwnd, target, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
+	desktop.Lock()
+	desktop.topmost = on
+	desktop.Unlock()
+	logEvent("main window topmost=%v hwnd=%d", on, hwnd)
+	return on, nil
+}
+
+func mainTopmostState() bool {
+	desktop.Lock()
+	defer desktop.Unlock()
+	return desktop.topmost
+}
+
+// ===== 小地图置顶窗口 =====
+// 浏览器里用 Document PiP 的小窗是天生置顶的；窗口模式（WebView2）里没有这套机制，
+// 所以小地图改成第二个进程开一个置顶（WS_EX_TOPMOST）窗口：主进程点「小地图」时拉起
+// 本程序 --mini <主进程地址>，再点一次就把它关掉。
+// 第二个进程使用自己的 WebView2 数据目录，避免两个进程抢同一个用户数据目录。
+const (
+	swpNoSize      = 0x0001
+	swpNoMove      = 0x0002
+	swpNoActivate  = 0x0010
+	swpShowWindow  = 0x0040
+	hwndTopmost    = ^uintptr(0) // (HWND)-1
+	createNoWindow = 0x08000000
+)
+
+func miniDataPaths() []string {
+	paths := make([]string, 0, 3)
+	if dir, err := os.UserCacheDir(); err == nil {
+		paths = append(paths, filepath.Join(dir, "TarkovLocalMap", "webview2-mini"))
+	}
+	if exe, err := os.Executable(); err == nil {
+		paths = append(paths, filepath.Join(filepath.Dir(exe), "webview2-mini-data"))
+	}
+	paths = append(paths, filepath.Join(os.TempDir(), "TarkovLocalMap-webview2-mini"))
+	return paths
+}
+
+func createMiniWebview(dataPath string) (win webview.WebView, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("webview2 初始化失败: %v", r)
+		}
+	}()
+	win = webview.NewWithOptions(webview.WebViewOptions{
+		AutoFocus: true,
+		DataPath:  dataPath,
+		WindowOptions: webview.WindowOptions{
+			Title:  "塔科夫小地图",
+			Width:  420,
+			Height: 500,
+			Center: true,
+		},
+	})
+	if win == nil {
+		return nil, fmt.Errorf("webview2 初始化失败，用户数据目录不可用: %s", dataPath)
+	}
+	return win, nil
+}
+
+// runMiniWindow 是小地图窗口进程的入口：开一个置顶窗口加载 /mini，主进程没了就自己退出。
+func runMiniWindow(base string) (ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			trace := fmt.Sprintf("%v\n%s", r, debug.Stack())
+			logEvent("mini window failed: %s", trace)
+			ok = false
+		}
+	}()
+	base = strings.TrimRight(base, "/")
+	if base == "" {
+		return false
+	}
+	destroyOrphanWindows()
+	var win webview.WebView
+	var lastErr error
+	usedPath := ""
+	for _, dataPath := range miniDataPaths() {
+		if !dataPathWritable(dataPath) {
+			lastErr = fmt.Errorf("用户数据目录不可写: %s", dataPath)
+			continue
+		}
+		win, lastErr = createMiniWebview(dataPath)
+		if win != nil {
+			usedPath = dataPath
+			break
+		}
+	}
+	if win == nil {
+		logEvent("mini window not created: %v", lastErr)
+		return false
+	}
+
+	hwnd := uintptr(win.Window())
+	if icon := iconFromAssets(32); icon != 0 {
+		procSendMessageW.Call(hwnd, wmSetIcon, iconBig, icon)
+	}
+	if icon := iconFromAssets(16); icon != 0 {
+		procSendMessageW.Call(hwnd, wmSetIcon, iconSmall, icon)
+	}
+	// 置顶：盖在游戏（无边框/窗口化）上面；独占全屏时任何窗口都盖不上去。
+	procSetWindowPos.Call(hwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpShowWindow|swpNoActivate)
+	logEvent("mini window hwnd=%d data=%s", hwnd, usedPath)
+
+	win.Navigate(base + "/mini")
+	go watchMainServer(base, win)
+	win.Run()
+	return true
+}
+
+// watchMainServer 让置顶小窗跟着主程序走：主进程退出后自己关掉，不留孤儿窗口。
+func watchMainServer(base string, win webview.WebView) {
+	client := &http.Client{Timeout: 2 * time.Second}
+	fails := 0
+	for {
+		time.Sleep(3 * time.Second)
+		res, err := client.Get(base + "/route")
+		if err != nil {
+			fails++
+			if fails >= 3 {
+				logEvent("mini window: main server gone, closing")
+				win.Terminate()
+				return
+			}
+			continue
+		}
+		_ = res.Body.Close()
+		fails = 0
+	}
+}
+
+var (
+	miniProcMu sync.Mutex
+	miniProc   *os.Process
+)
+
+// toggleMiniWindow 起/停置顶小窗进程，返回切换后「是否打开」。
+// killMiniProcess 在主程序退出时顺手杀掉小地图进程，省得它等探测超时才自己关。
+func killMiniProcess() {
+	miniProcMu.Lock()
+	proc := miniProc
+	miniProc = nil
+	miniProcMu.Unlock()
+	if proc != nil {
+		if err := proc.Kill(); err == nil {
+			logEvent("mini window killed on exit pid=%d", proc.Pid)
+		}
+	}
+}
+
+func toggleMiniWindow(base string) (bool, error) {
+	miniProcMu.Lock()
+	defer miniProcMu.Unlock()
+	if miniProc != nil {
+		proc := miniProc
+		miniProc = nil
+		if err := proc.Kill(); err != nil {
+			return false, err
+		}
+		logEvent("mini window process killed pid=%d", proc.Pid)
+		return false, nil
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return false, err
+	}
+	cmd := exec.Command(exe, "--mini", base)
+	// 不能用 SysProcAttr.HideWindow：STARTF_USESHOWWINDOW 会让子进程第一次 ShowWindow 被
+	// 强制成 SW_HIDE，WebView2 控件创建在隐藏窗口上，之后即使强行显示也一直是白屏。
+	// 本程序是 windowsgui，不设它也不会弹控制台窗口。
+	if err := cmd.Start(); err != nil {
+		return false, err
+	}
+	proc := cmd.Process
+	miniProc = proc
+	logEvent("mini window process started pid=%d", proc.Pid)
+	go func() {
+		_, _ = proc.Wait()
+		miniProcMu.Lock()
+		if miniProc == proc {
+			miniProc = nil
+		}
+		miniProcMu.Unlock()
+	}()
+	return true, nil
+}

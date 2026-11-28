@@ -1,0 +1,39 @@
+
+/* ===== 三栏布局（参照 eftarkov 的侧栏 + 地图 + 任务面板） ===== */
+#app{display:grid;grid-template-columns:250px minmax(0,1fr) 330px;gap:14px;max-width:1720px;margin:auto;padding:14px;align-items:start}
+#app>header{grid-column:1/-1;padding:0 2px}
+#side,#taskside{position:sticky;top:14px;max-height:calc(100vh - 28px);overflow:auto;background:#0d171c;border:1px solid #24363d;border-radius:10px;padding:10px 12px}
+#stage{min-width:0}
+@media(max-width:1180px){#app{grid-template-columns:1fr;padding:10px}#side,#taskside{position:static;max-height:none}}
+#side p{margin:8px 0;font-size:12.5px}
+#raidsum{display:flex;gap:12px;align-items:center;font-size:13px;color:#cfe0e4;padding:6px 0;border-bottom:1px solid #1d2c33;margin-bottom:6px}
+#raidsum b{color:#8fd8ff;font-weight:600}
+#map-choice{display:flex;flex-direction:column;gap:4px;font-size:12.5px;color:#9db3b8;margin:0 0 4px}
+#manual{background:#15222a;color:#e8f0f0;border:1px solid #35505a;border-radius:6px;padding:7px 8px;font:14px system-ui,sans-serif}
+#layers{margin-top:8px}#layers .lhead{display:flex;align-items:center;justify-content:space-between;font-size:12px;color:#8fd8ff;letter-spacing:.06em;margin-bottom:6px}
+#layers .lhead button{font-size:11px;padding:2px 8px;border-radius:6px;background:#16262e;border:1px solid #35505a;color:#bfd0d3}
+#layerbox{display:flex;flex-direction:column;gap:3px;font-size:13px;color:#c6d8dc}
+#layerbox .lg{font-size:11px;color:#7e9498;letter-spacing:.08em;margin:6px 0 1px}
+#layerbox label{display:flex;align-items:center;gap:7px;border:1px solid transparent;border-radius:6px;padding:4px 6px;cursor:pointer}
+#layerbox label:hover{background:#15222a}
+#layerbox label:has(input:checked){background:#10262f;border-color:#2c5c6b}
+#layerbox input{margin:0;accent-color:#5cc9f5;flex:none}
+#layerbox span{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#layerbox .cnt{font-size:11.5px;color:#7f979c;font-weight:400}
+#layerbox label:has(input:checked) .cnt{color:#9fe4ff}
+#legends{display:flex;flex-wrap:wrap;gap:9px;font-size:11.5px;color:#bfd0d3;margin:6px 0 0}
+#legends span{display:inline-flex;align-items:center;gap:5px}
+#legends .dot.pmc{background:#5aa9ff;box-shadow:0 0 5px #5aa9ff}
+#legends .dot.scav2{background:#ffd166;box-shadow:0 0 5px #ffd166}
+#legends .dot.boss{background:#ff5d5d;box-shadow:0 0 5px #ff5d5d}
+#toolbar{display:flex;gap:8px;margin:0 0 8px;flex-wrap:wrap;align-items:center}
+#toolbar button{font-size:13px;padding:6px 12px;border-radius:7px;border:1px solid #35505a;background:#13242c;color:#dff2f6}
+#toolbar button:hover{background:#1c3a46}
+#tasksearch{width:100%;margin:6px 0;padding:7px 9px;border-radius:7px;border:1px solid #35505a;background:#15222a;color:#e8f0f0;font:13px system-ui,sans-serif}
+#stage #screen{margin:0 auto}
+#spawns circle{stroke:#0b1013;stroke-width:.12;opacity:.85}
+#spawns circle.pmc{fill:#5aa9ff}#spawns circle.scav{fill:#ffd166}#spawns circle.boss{fill:#ff5d5d}#spawns circle.bot{fill:#9aa7ad}
+#switches circle{fill:#7bd3ff;stroke:#06222e;stroke-width:.12;opacity:.9}
+#weapons circle{fill:#c9a227;stroke:#221a06;stroke-width:.12;opacity:.9}
+#transits circle{fill:#58c8e0;stroke:#062a33;stroke-width:.14;opacity:.9}
+#spawns,#switches,#weapons,#transits{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:1}

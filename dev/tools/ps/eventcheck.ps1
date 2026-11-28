@@ -1,0 +1,2 @@
+$out = Get-WinEvent -FilterHashtable @{LogName='Application'; StartTime=(Get-Date).AddHours(-2)} -ErrorAction SilentlyContinue | Where-Object { $_.Message -match 'TarkovLocalMap' } | Select-Object -First 5 TimeCreated,Id,ProviderName,Message
+$out | Format-List | Out-String -Width 300

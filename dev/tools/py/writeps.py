@@ -1,0 +1,4 @@
+import io
+body = "$ErrorActionPreference = 'Stop'\nGet-Process TarkovLocalMap -ErrorAction SilentlyContinue | Stop-Process -Force\nStart-Sleep -Milliseconds 600\nCopy-Item -LiteralPath 'C:/Users/XOS/Documents/deepseek-harness/default-workspace/.build/TarkovLocalMap.exe' -Destination 'C:/Users/XOS/Desktop/自定义/塔科夫地图/TarkovLocalMap.exe' -Force\nStart-Process -FilePath 'C:/Users/XOS/Desktop/自定义/塔科夫地图/TarkovLocalMap.exe' -WorkingDirectory 'C:/Users/XOS/Desktop/自定义/塔科夫地图'\nStart-Sleep -Seconds 2\nforeach ($x in Get-Process TarkovLocalMap) {\n  $c = Get-NetTCPConnection -State Listen -OwningProcess $x.Id -ErrorAction SilentlyContinue\n  $addrs = @()\n  foreach ($k in $c) { $addrs += ($k.LocalAddress.ToString() + ':' + $k.LocalPort) }\n  Write-Output ($x.Id.ToString() + ' => ' + ($addrs -join ' '))\n}"
+io.open(r"C:/Users/XOS/Documents/deepseek-harness/default-workspace/deploy.ps1", "w", encoding="utf-8-sig", newline="\r\n").write(body)
+print("ok")
