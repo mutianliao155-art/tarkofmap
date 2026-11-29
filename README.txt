@@ -1156,3 +1156,91 @@ tooltip 原文如「投石问路 / 第 1 步：在灯塔找到峭壁通路的第
       勾上 -> 16 / 32；再 reload -> 勾仍是开、16 / 32（持久化生效）；
       关回去 -> 7 / 13。
       全开/全关点两下，showdonepoi 始终保持原值，按钮文字正常在「全开/全关」之间切。
+
+【v1.0.0 定版与版本控制（2026-11-29）】
+
+一、版本号只有一个来源：version.go
+  const (
+      appName      = "塔科夫本地地图"
+      appCopyright = "本地自用"
+  )
+  var (
+      appVersion = "1.0.0"   // 必须是 var，const 会被 -ldflags -X 忽略
+      buildStamp = "dev"
+  )
+  func versionLine() string   // "v1.0.0 (2026-11-29T16:39)"；buildStamp 还是 dev 时只返回 "v1.0.0"
+
+  规则：改版本不要手改单个文件，跑 build.ps1 -Bump patch|minor|major，
+  它会把 version.go 和 versioninfo.json（FixedFileInfo + StringFileInfo 四处）一起改掉。
+
+二、版本号出现的三个地方
+  1. 页面右上角 <b id="ver">（index.html:12，在「置顶」按钮左边）。
+     内容由 /app-version 拉取，不再写死在 HTML 里；点一下复制到剪贴板。
+     app.js 的 loadVersion() 失败时静默保留 HTML 里的占位文本，不影响使用。
+  2. 窗口标题与进程 MainWindowTitle：appName + " v" + appVersion。
+  3. exe 文件属性（右键属性-详细信息）：FileVersion / ProductVersion / 文件说明 / 版权 / 原始文件名，
+     来自 versioninfo.json，编译期打进资源。
+
+  另有 GET /app-version 返回 {"name","version","build","line"}，带 Cache-Control: no-store。
+  启动时 app.log 会记一行 version v1.0.0 (2026-11-29T16:39)。
+
+三、资源文件的硬约束：只能有一个 .rsrc 段
+  Go 链接器不接受两个带 .rsrc 段的 syso。曾经试过「保留原来的图标 syso，
+  再让 goversioninfo 另外生成一个版本 syso」，直接编译失败：
+      # tarkovmap
+      too many .rsrc sections
+  正确做法是让 goversioninfo 一次产出「图标 + 版本」合一的 rsrc_windows_amd64.syso：
+      .build\gopath\bin\goversioninfo.exe -icon TarkovLocalMap.ico ^
+          -o rsrc_windows_amd64.syso versioninfo.json
+  这个命令已经写进 build.ps1，不需要单独跑。原来的纯图标版 syso 在
+  backup\rsrc_windows_amd64.syso.<时间戳> 留了一份。
+
+四、一键构建：build.ps1
+  参数：
+    -Version 1.2.3        指定版本号
+    -Bump patch|minor|major   在当前版本上递增并写回源码
+    -SkipTests            跳过 go vet / go test
+    -SkipDeploy           只编译不部署（产物留在 .build\TarkovLocalMap.check.exe）
+  默认全流程：读版本 -> 生成 syso -> go vet + go test -> 编译
+    -> 自检 PE Subsystem 必须=2、FileVersion 必须等于目标版本
+    -> 停旧进程 -> 备份 backup\TarkovLocalMap.exe.<时间戳> -> 覆盖 -> 启动 -> 打印 pid 和窗口标题
+  任何一步失败都直接抛错退出，不会出现「编了一半就部署」的情况。
+
+  调用方式（PowerShell 默认禁止运行脚本，必须带 -ExecutionPolicy Bypass）：
+      powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1
+      powershell -NoProfile -ExecutionPolicy Bypass -File build.ps1 -Bump patch
+  注意 build.ps1 文件本身必须带 UTF-8 BOM。没有 BOM 时 PowerShell 5.1 按 ANSI 码页读，
+  中文注释变乱码，整个脚本语法报错（会看到「goversioninfo 澶辫触」这种莫名其妙的提示）。
+
+五、手动构建时仍然要记住的两条
+  1. 必须写 -H windowsgui（理由见前面「构建参数的坑」那节，不写就是控制台程序、双击挂黑框）。
+  2. 资源是全 embed 进 exe 的（main.go 的 //go:embed），改 app.js / app.css / index.html
+     之后不重新编译，页面上什么都不会变。别去改磁盘上的副本。
+
+六、仓库现状（v1.0.0 这一刻）
+  提交：
+      317e7b0  v1.0.0: 定版并引入版本控制        <- tag v1.0.0
+      f7a6ed2  refactor: 拆 handler 与前端单文件，补 UTF-8 安全截断与单元测试
+      36e7280  初始提交：地图 + 任务同步 + 攻略，作为后续重构的基线
+  git 是便携版，不在 PATH 里：.build\git\cmd\git.exe（MinGit 2.56.1）。
+  仓库打包后 .git 只有 6.5 MB / 380 个对象。
+
+  .gitignore 排除的东西（附理由，别随手放开）：
+      .build/            工具链、缓存、临时脚本，一千多 MB
+      backup/            历史 exe，一个 21~24 MB，累计 1 GB+
+      item-icons/        4992 个 webp / 42 MB，可由 tools\convert-yx-items.py 重建
+      guide-images/      2084 个 webp / 24 MB，可由 tools\fetch-eftarkov-guides.py 重建
+      webview2-data/ 等  WebView2 运行时缓存
+      *.exe *.bak *.log  构建产物与运行日志
+      dev/shots/ dev/sources/ dev/archive/   开发期素材
+
+  仍然入库的运行态文件：last-map.json（上次看的图）、layers.json（图层开关）、
+  tasks-selected.json（任务进度）。这三个是用户的真实配置和进度，需要有版本历史。
+  只有纯机器状态不入库：mini-window.json（小地图位置）、gamma-state.json。
+
+七、以后改版本的动作顺序
+  1. 改代码，跑 build.ps1（确认 go test 绿、Subsystem=2）
+  2. 在 CHANGELOG.md 顶部加一节，写清改了什么、为什么
+  3. git add -A && git commit（提交信息第一行写 "v1.0.1: 一句话"）
+  4. git tag -a v1.0.1 -m "…"
+  只改版本号不动内容的时候不用打 tag。
