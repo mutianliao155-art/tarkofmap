@@ -1,0 +1,25 @@
+# 只对这里点名的文件做属性处理，不写全局 `* text=auto` ——
+# 那会让仓库里所有文件因为换行归一化一次性全变「已修改」，制造一个毫无意义的巨大 diff。
+# 现状是 core.autocrlf=false，文件原样存盘，保持这样即可。
+
+# 构建脚本必须带 BOM 且用 CRLF：Windows PowerShell 5.1 按 ANSI 码页读 .ps1，
+# 没有 BOM 的中文注释会让整个脚本语法报错（build.ps1 就是这么挂掉的）。
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 二进制：别让 git 去猜编码、别做换行转换。
+*.exe binary
+*.ico binary
+*.syso binary
+*.png binary
+*.webp binary
+*.jpg binary
+*.zip binary
+
+# 体积大的生成文件：标记成不可 diff，省得 git 逐行比对。
+items.json       -diff linguist-generated
+yx-tasks.json    -diff linguist-generated
+task-guides.json -diff linguist-generated
+tasks.json       -diff linguist-generated
+maps/*.svg       -diff

@@ -14,17 +14,18 @@ html,body{margin:0;height:100%;background:#0b1418;overflow:hidden;font:12px/1.4 
 #inner{position:absolute;left:0;top:0;transform-origin:0 0}
 #inner svg{display:block;width:100%;height:100%}
 #hint{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);font-size:12.5px;color:#7e959b;text-align:center;pointer-events:none;max-width:86%;line-height:1.6}
-#bar{position:absolute;left:0;right:0;bottom:0;height:27px;box-sizing:border-box;display:flex;align-items:center;gap:5px;padding:0 6px;background:#081014e6;backdrop-filter:blur(3px)}
+#bar{position:absolute;left:0;right:0;bottom:0;height:27px;box-sizing:border-box;display:flex;align-items:center;gap:4px;padding:0 5px;overflow:hidden;background:#081014e6;backdrop-filter:blur(3px)}
 #label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;color:#cfe2e6}
-#bar button{font:11.5px system-ui,sans-serif;line-height:1;padding:3px 7px;border-radius:5px;border:1px solid #33505a;background:#122229;color:#cfe2e6;cursor:pointer}
+#bar button{font:11px system-ui,sans-serif;line-height:1;padding:2px 5px;flex:0 0 auto;border-radius:5px;border:1px solid #33505a;background:#122229;color:#cfe2e6;cursor:pointer}
 #bar button:hover{background:#1b323b}
 #bar button.on{background:#2b5f34;border-color:#46a05a;color:#e8ffec}
+#bar input[type=range]{width:46px;height:14px;flex:0 0 auto;accent-color:#46a05a;cursor:pointer}
 </style>
 </head>
 <body>
 <div id="wrap"><div id="inner"><svg id="mini" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" preserveAspectRatio="none"></svg></div></div>
 <p id="hint">等待战局…</p>
-<div id="bar"><span id="label"></span><button type="button" id="layertasks" class="on" title="任务点（只显示「进行中」的任务）">任务</button><button type="button" id="layerloot" class="on" title="物资点（资源箱、藏匿桶与草盖）">物资</button><button type="button" id="zin" title="放大">＋</button><button type="button" id="zout" title="缩小">－</button><button type="button" id="zreset" title="复位（双击地图同样可以）">复位</button><button type="button" id="follow" class="on" title="放大时把红色箭头留在画面中央">跟随</button><button type="button" id="routebtn" title="让主页面算一条到任务点/最近撤离点的路线，小地图上画出这条线">连线</button></div>
+<div id="bar"><span id="label"></span><button type="button" id="layertasks" class="on" title="任务点（只显示「进行中」的任务）">任务</button><button type="button" id="layerloot" class="on" title="物资点（资源箱、藏匿桶与草盖）">物资</button><button type="button" id="pierce" class="on" title="鼠标穿透：开着时这扇小窗把鼠标漏给游戏。要操作它：鼠标移到窗口底部这一排按钮上就能点，移到顶部标题栏就能拖走，回到地图区继续穿透。快捷键 Ctrl+Alt+M 切换">穿透</button><input type="range" id="opacity" min="25" max="100" step="1" value="92" title="小地图不透明度，往左更透"><button type="button" id="zin" title="放大">＋</button><button type="button" id="zout" title="缩小">－</button><button type="button" id="zreset" title="复位（双击地图同样可以）">复位</button><button type="button" id="resetpos" title="把小地图窗口摆回主屏右上角（拖丢了或跑到副屏时用）">位置</button><button type="button" id="follow" class="on" title="放大时把红色箭头留在画面中央">跟随</button><button type="button" id="routebtn" title="让主页面算一条到任务点/最近撤离点的路线，小地图上画出这条线">连线</button></div>
 <script>
 (function () {
   'use strict';
@@ -550,6 +551,11 @@ html,body{margin:0;height:100%;background:#0b1418;overflow:hidden;font:12px/1.4 
     followBtn.classList.add('on');
     fit();
   });
+  var resetPosBtn = document.querySelector('#resetpos');
+  if (resetPosBtn) resetPosBtn.addEventListener('click', function () {
+    // 拖丢了 / 跑到副屏去了：请主进程把小窗摆回主屏右上角，顺带写进状态文件。
+    fetch('mini-window/reset-position', {method: 'POST', cache: 'no-store'}).catch(function () {});
+  });
   followBtn.addEventListener('click', function () {
     follow = !follow;
     followBtn.classList.toggle('on', follow);
@@ -586,6 +592,62 @@ html,body{margin:0;height:100%;background:#0b1418;overflow:hidden;font:12px/1.4 
     layerSig = '';
     if (curMap) renderLayers(curMap);
   });
+
+  // 不透明度与鼠标穿透：真正改窗口的是 Go 那一侧（WS_EX_LAYERED + WS_EX_TRANSPARENT），
+  // 主进程是唯一写者，这里只负责把用户的选择 POST 过去。穿透开着时这扇窗收不到鼠标，
+  // 所以留了 Ctrl+Alt+M 这条键盘出口（Go 侧轮询，见 mini_window.go）。
+  var pierceBtn = document.querySelector('#pierce');
+  var opacityInput = document.querySelector('#opacity');
+  var winState = { opacity: 0.92, clickThrough: true };
+
+  function paintWinState() {
+    if (pierceBtn) {
+      pierceBtn.classList.toggle('on', winState.clickThrough);
+      pierceBtn.textContent = winState.clickThrough ? '穿透' : '可点';
+    }
+    if (opacityInput && document.activeElement !== opacityInput) {
+      opacityInput.value = String(Math.round(winState.opacity * 100));
+    }
+  }
+
+  function takeWinState(st) {
+    if (st && typeof st.opacity === 'number') {
+      winState = { opacity: st.opacity, clickThrough: !!st.clickThrough };
+      paintWinState();
+    }
+  }
+
+  function postWinState(patch) {
+    fetch('mini/state', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch)
+    }).then(function (res) { return res.ok ? res.json() : null; })
+      .then(takeWinState)
+      .catch(function () {});
+  }
+
+  function loadWinState() {
+    fetch('mini/state', { cache: 'no-store' })
+      .then(function (res) { return res.ok ? res.json() : null; })
+      .then(takeWinState)
+      .catch(function () {});
+  }
+
+  if (pierceBtn) pierceBtn.addEventListener('click', function () {
+    postWinState({ clickThrough: !winState.clickThrough });
+  });
+  if (opacityInput) {
+    opacityInput.addEventListener('input', function () {
+      winState.opacity = Number(opacityInput.value) / 100;
+      paintWinState();
+    });
+    opacityInput.addEventListener('change', function () {
+      postWinState({ opacity: Number(opacityInput.value) / 100 });
+    });
+  }
+  loadWinState();
+  setInterval(loadWinState, 4000);
 
   function loadJson(name) {
     return fetch(name, { cache: 'no-store' }).then(function (res) {

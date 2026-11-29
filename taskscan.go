@@ -91,8 +91,11 @@ func runOcr(path string, timeout time.Duration, scale float64) (string, error) {
 }
 
 // forceKillTree 异步把 powershell 和它拉起的子进程一起打掉，绝不阻塞调用方。
+// taskkill 自己也是控制台程序，不加 CREATE_NO_WINDOW 会在 OCR 超时那一刻闪一个黑框出来。
 func forceKillTree(pid int) {
-	_ = exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(pid)).Run()
+	cmd := exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(pid))
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
+	_ = cmd.Run()
 }
 
 // ocrLines 对一张图跑 Windows OCR，返回按行拆开的识别结果（已去掉首尾空白）。

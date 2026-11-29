@@ -91,6 +91,7 @@ var (
 	procPostMessageW             = user32.NewProc("PostMessageW")
 	procGetCursorPos             = user32.NewProc("GetCursorPos")
 	procSetWindowPos             = user32.NewProc("SetWindowPos")
+	procFindWindowW              = user32.NewProc("FindWindowW")
 	procGetSystemMetrics         = user32.NewProc("GetSystemMetrics")
 	procDestroyMenu              = user32.NewProc("DestroyMenu")
 	procEnumWindows              = user32.NewProc("EnumWindows")
@@ -502,14 +503,16 @@ func stopTray() {
 }
 
 // windowDataPaths 返回依次尝试的 WebView2 用户数据目录。
-// 正常情况用用户缓存目录；受限账户、安全软件拦截或只读环境写不进去时，退到 exe 同级目录，再退到临时目录。
+// 优先级：程序自己目录（便携，跟着程序走、卸载即干净）→ 系统缓存目录 → 临时目录。
+// 程序目录排第一是有原因的：这台机器上有安全软件（sysdiag 过滤驱动）会拦掉
+// C:\Users\<user>\AppData\Local 下的写操作，缓存目录必然失败，先试它只是白跑一趟。
 func windowDataPaths() []string {
 	paths := make([]string, 0, 3)
-	if dir, err := os.UserCacheDir(); err == nil {
-		paths = append(paths, filepath.Join(dir, "TarkovLocalMap", "webview2"))
-	}
 	if exe, err := os.Executable(); err == nil {
 		paths = append(paths, filepath.Join(filepath.Dir(exe), "webview2-data"))
+	}
+	if dir, err := os.UserCacheDir(); err == nil {
+		paths = append(paths, filepath.Join(dir, "TarkovLocalMap", "webview2"))
 	}
 	paths = append(paths, filepath.Join(os.TempDir(), "TarkovLocalMap-webview2"))
 	return paths
@@ -542,7 +545,7 @@ func createWebview(dataPath string, width, height int) (win webview.WebView, err
 		AutoFocus: true,
 		DataPath:  dataPath,
 		WindowOptions: webview.WindowOptions{
-			Title:  "塔科夫本地地图",
+			Title:  appName + " v" + appVersion,
 			Width:  uint(width),
 			Height: uint(height),
 			Center: true,
@@ -630,7 +633,6 @@ func runWindowUI(url string) (ok bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			trace := fmt.Sprintf("%v\n%s", r, debug.Stack())
-			fmt.Fprintln(os.Stderr, "native window failed:", trace)
 			logWindowFailure(trace)
 			ok = false
 		}
@@ -645,7 +647,7 @@ func runWindowUI(url string) (ok bool) {
 	for _, dataPath := range windowDataPaths() {
 		if !dataPathWritable(dataPath) {
 			lastErr = fmt.Errorf("用户数据目录不可写: %s", dataPath)
-			fmt.Fprintln(os.Stderr, "native window attempt skipped:", lastErr)
+			logEvent("native window data dir skipped: %s", dataPath)
 			continue
 		}
 		win, lastErr = createWebview(dataPath, width, height)
@@ -653,7 +655,7 @@ func runWindowUI(url string) (ok bool) {
 			usedPath = dataPath
 			break
 		}
-		fmt.Fprintln(os.Stderr, "native window attempt failed:", dataPath, lastErr)
+		logEvent("native window data dir failed: %s (%v)", dataPath, lastErr)
 	}
 	if win == nil {
 		logWindowFailure(lastErr)
@@ -791,11 +793,11 @@ const (
 
 func miniDataPaths() []string {
 	paths := make([]string, 0, 3)
-	if dir, err := os.UserCacheDir(); err == nil {
-		paths = append(paths, filepath.Join(dir, "TarkovLocalMap", "webview2-mini"))
-	}
 	if exe, err := os.Executable(); err == nil {
 		paths = append(paths, filepath.Join(filepath.Dir(exe), "webview2-mini-data"))
+	}
+	if dir, err := os.UserCacheDir(); err == nil {
+		paths = append(paths, filepath.Join(dir, "TarkovLocalMap", "webview2-mini"))
 	}
 	paths = append(paths, filepath.Join(os.TempDir(), "TarkovLocalMap-webview2-mini"))
 	return paths
@@ -864,11 +866,19 @@ func runMiniWindow(base string) (ok bool) {
 		procSendMessageW.Call(hwnd, wmSetIcon, iconSmall, icon)
 	}
 	// 置顶：盖在游戏（无边框/窗口化）上面；独占全屏时任何窗口都盖不上去。
-	procSetWindowPos.Call(hwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpShowWindow|swpNoActivate)
+	// 位置：上次拖到哪儿就开在哪儿（mini-window.json 没记过位置就保持居中）。
+	if st := loadMiniWindowState(); hasMiniPosition(st) {
+		x, y := clampMiniPosition(st)
+		procSetWindowPos.Call(hwnd, hwndTopmost, uintptr(x), uintptr(y), 0, 0, swpNoSize|swpShowWindow|swpNoActivate)
+	} else {
+		procSetWindowPos.Call(hwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpShowWindow|swpNoActivate)
+	}
 	logEvent("mini window hwnd=%d data=%s", hwnd, usedPath)
 
 	win.Navigate(base + "/mini")
 	go watchMainServer(base, win)
+	// 透明度/穿透跟着主进程的状态走（主进程是唯一写者），顺带挂 Ctrl+Alt+M。
+	go loopMiniWindowState(base, hwnd)
 	win.Run()
 	return true
 }

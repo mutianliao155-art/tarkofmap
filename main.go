@@ -18,10 +18,10 @@ import (
 	"time"
 )
 
-//go:embed maps/*.svg maps/*.png maps.json extracts.json index.html app.css app.js mini.html qr.js keys.json tasks.json taskgear.json story.json TarkovLocalMap.ico
+//go:embed maps/*.svg maps/*.png maps.json extracts.json index.html app.css app.js items-ui.js task-tree.js ui-shell.js mini.html qr.js keys.json tasks.json taskgear.json story.json TarkovLocalMap.ico
 var assets embed.FS
 
-//go:embed doors.json loot.json caches.json spawns.json switches.json transits.json weapons.json mapinfo.json extracts.json
+//go:embed doors.json loot.json caches.json spawns.json switches.json transits.json weapons.json mapinfo.json extracts.json yx-markers.json yx-taskpoints.json items.json yx-tree.json yx-tasks.json task-steps.json
 var layerAssets embed.FS
 
 //go:embed keys.json
@@ -106,6 +106,12 @@ func loadLayerFile(dir, name string) []byte {
 var layerDefaults = map[string]bool{
 	"extracts": true, "doors": true, "quests": true, "loot": false, "caches": true,
 	"spawns": false, "switches": false, "transits": true, "weapons": false, "track": true,
+	"yxpoi": false, "yxtask": true, "tasksteps": true, "yx_mark": true, "yx_key": true, "yx_doc": true, "yx_boss": true,
+	"yx_side": true, "yx_misc": true,
+	// 已完成任务的点位：默认不画（用户 m04995：做完的任务一直留在图上）。
+	// 这个键必须在这里登记，否则 /layers 的 POST 只遍历 layerDefaults，
+	// 前端勾了也存不下来，刷新就丢。
+	"showdonepoi": false,
 }
 
 // 上一局识别到的地图存在 last-map.json：还没进战局时先把那张图铺上，进局自动切换。
@@ -258,7 +264,7 @@ func loadTaskState() taskState {
 	return state
 }
 
-const defaultFolder = `C:\Users\XOS\Documents\Escape from Tarkov\Screenshots`
+const defaultFolder = `D:\TarkovScreenshots`
 const number = `([+-]?\d+(?:\.\d+)?)`
 
 var filename = regexp.MustCompile(`(?i)^\d{4}-\d{2}-\d{2}\[\d{2}-\d{2}\]_` + strings.Repeat(number+`,\s*`, 2) + number + "_" + strings.Repeat(number+`,\s*`, 3) + number + `_[^_]+?(?:\.png)?$`)
@@ -343,6 +349,7 @@ func handler(folder, logs string, logConfigErr error, mobile bool) http.Handler 
 	registerSystemRoutes(mux, env)
 	registerMapRoutes(mux, env)
 	registerTaskRoutes(mux, env)
+	registerItemRoutes(mux, env)
 	mux.Handle("/", http.FileServer(http.FS(assets)))
 	return mux
 }
@@ -377,6 +384,7 @@ func main() {
 	}
 
 	logEvent("start args=%q", os.Args)
+	logEvent("version %s", versionLine())
 	startHeartbeat()
 	defer logEvent("main returned")
 
@@ -437,6 +445,11 @@ func main() {
 	startShotCleaner(folder)
 	// 截图目录里的任务界面会自动 OCR 并写回进度，不需要切窗口。
 	startTaskSync(folder, exeFolder)
+	// 显示器伽马：先把上次异常退出没还原的还原掉，再挂热键（Ctrl+Alt+0~7）。
+	// defer 放在这里，窗口关掉、回退浏览器这两条正常退出路径都会执行还原。
+	recoverGammaOnStart()
+	defer gammaShutdown()
+	startGammaHotkeys()
 	app := handler(folder, logs, logErr, false)
 	desktop := http.NewServeMux()
 	desktop.Handle("/", app)
@@ -458,6 +471,58 @@ func main() {
 			return
 		}
 		json.NewEncoder(w).Encode(map[string]bool{"open": open})
+	})
+	// 小地图「还原位置」：拖丢了、移到副屏找不回来时，一键摆回主屏右上角。
+	desktop.HandleFunc("/mini-window/reset-position", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", 405)
+			return
+		}
+		if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host {
+			http.Error(w, "Invalid origin", 403)
+			return
+		}
+		x, y, ok := resetMiniPosition()
+		json.NewEncoder(w).Encode(map[string]interface{}{"ok": ok, "x": x, "y": y})
+	})
+	// 小地图的透明度 / 鼠标穿透：页面和 Ctrl+Alt+M 热键都写到这儿，
+	// 小地图进程每 300ms 读一次再应用到窗口上（主进程是唯一写者）。
+	desktop.HandleFunc("/mini/state", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		switch r.Method {
+		case http.MethodGet:
+			json.NewEncoder(w).Encode(loadMiniWindowState())
+		case http.MethodPost:
+			if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host {
+				http.Error(w, "Invalid origin", 403)
+				return
+			}
+			// 用指针区分"没给这个字段"和"给了 0"：否则只改穿透会把透明度拉到底。
+			// x/y 是小地图窗口拖完自己报上来的位置，缺省表示这次不涉及位置。
+			var body struct {
+				Opacity      *float64 `json:"opacity"`
+				ClickThrough *bool    `json:"clickThrough"`
+				X            *int     `json:"x"`
+				Y            *int     `json:"y"`
+			}
+			decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12))
+			if err := decoder.Decode(&body); err != nil {
+				http.Error(w, "Invalid body", 400)
+				return
+			}
+			current := mergeMiniWindowState(loadMiniWindowState(), body.Opacity, body.ClickThrough, body.X, body.Y)
+			saved, err := saveMiniWindowState(current)
+			if err != nil {
+				http.Error(w, "Cannot save", 500)
+				return
+			}
+			json.NewEncoder(w).Encode(saved)
+		default:
+			http.Error(w, "Method not allowed", 405)
+		}
 	})
 	var phoneURLs, phoneHosts []string
 	if mobile {

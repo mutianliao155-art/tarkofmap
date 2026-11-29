@@ -22,7 +22,7 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Write(loadTasks(exeFolder))
 	})
-	for _, name := range []string{"doors.json", "loot.json", "caches.json", "spawns.json", "switches.json", "transits.json", "weapons.json", "mapinfo.json", "extracts.json", "task-guides.json", "quest-locale.json"} {
+	for _, name := range []string{"doors.json", "loot.json", "caches.json", "spawns.json", "switches.json", "transits.json", "weapons.json", "mapinfo.json", "extracts.json", "task-guides.json", "quest-locale.json", "yx-markers.json", "yx-taskpoints.json", "items.json", "yx-tree.json", "yx-tasks.json", "task-steps.json"} {
 		name := name
 		mux.HandleFunc("/"+name, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")

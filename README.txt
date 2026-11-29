@@ -10,8 +10,12 @@
 重复双击不会开第二个实例；只想电脑本机用时，命令行加 --desktop。
 
 若页面提示无法读取日志，在 exe 同目录新建 logs-folder.txt，写入游戏实际 Logs 目录的完整路径（单行，无引号），然后重启。此目录应包含游戏按启动时间创建的日志子目录。
-截图目录默认为 C:\Users\XOS\Documents\Escape from Tarkov\Screenshots。
-如需改截图目录，同样在 exe 旁用 screenshots-folder.txt 写入实际路径。
+截图目录默认是 D:\TarkovScreenshots。
+游戏自己固定往 C:\Users\XOS\Documents\Escape from Tarkov\Screenshots 写截图，
+那个位置现在是一个目录联接（junction），指向 D:\TarkovScreenshots —— 所以游戏照旧
+截图、程序照旧读，文件实际都落在 D 盘，C 盘不再增长。
+如需改截图目录，同样在 exe 旁用 screenshots-folder.txt 写入实际路径（也要照上面那样
+把游戏的原路径接过去，否则游戏会继续往 C 盘写）。
 当前战局只显示其加载事件之后生成的截图。日志、截图文件名和地图均在本机处理。
 
 底图（海关、工厂、中心区、立交桥、海岸线、森林、储备站、灯塔、街区、破冰船）来自 EFTarkov 互动地图，已按本程序的标定做坐标变换后内嵌。
@@ -513,3 +517,642 @@ go vet / go test / go build 全绿；exe 15,992,832 字节（PID 35312）；重�
 /tasks.json 200(356KB)、/task-guides.json 200(883KB)、/quest-locale.json 200(138KB)、
 /keys.json 200。无头 Chrome dump-dom：页面 255 个任务行、212 处「地点未标注」、30 个撤离点
 元素；小地图的连线按钮与图层都在。窗口正常创建（hwnd 非 0、1500x950），没有白屏。
+
+============================================================
+2026-11-29 新增：gamma 提亮、小地图透明穿透、滢汐点位
+============================================================
+
+【gamma 提亮】
+夜图/森林图暗，游戏内亮度调到头也不够。现在可以在「显示与工具 → gamma 提亮」里
+选 7 个预设之一（原始 / 轻度提亮 / 森林林地 / 夜战 / 去灰 / 冷色清晰 / 暖色护眼），
+也能自己拖 4 个滑块：gamma（暗部亮度）、亮度、对比度、色温。
+实现方式只有一个：调 Windows 的显示器查找表（gdi32 SetDeviceGammaRamp），
+跟显卡面板调亮度是一回事，不改游戏文件、不进游戏内存、不改游戏设置。
+- 退出程序会还原；被任务管理器强杀留下的滤镜，下次启动会自动清掉。
+- 全局热键 Ctrl+Alt+0 还原、Ctrl+Alt+1..7 切预设（不用切出游戏）。
+- 手机端接口一律拒绝，避免床上误触把电脑屏幕调花。
+
+【小地图透明与鼠标穿透】
+原来置顶小地图是个实心方块，盖哪挡哪。现在它是分层半透明窗口：
+- 透明度 25%–100%，默认 92%，小地图顶部滑块直接拖。
+- 鼠标穿透默认开启：点地图上的东西会直接点到游戏里，不会点在小地图上。
+- 左上角「穿透」按钮或游戏内 Ctrl+Alt+M 切换穿透/可操作；
+  穿透状态下页面收不到鼠标，所以热键是唯一的出口。
+- 状态存在程序目录 mini-window.json，主进程是唯一写者，小地图进程每 300ms 同步，
+  两个进程不会互相覆盖。
+
+【滢汐点位图层】
+新增「滢汐点位」图层（默认关闭），共 1733 个：地图标注 525、钥匙与刷点 341、
+文件档案 356、BOSS 与守卫 76、PMC / Scav 刷新 356、其它 79，覆盖 12 张图。
+按 6 个分组开关单独显示；点位的世界坐标由对岸程序的 locator 反解、再用本程序的
+标定正解，落到同一套 0..1 图上坐标（海关 283 个点全部落图内，工厂旋转标定同样对齐）。
+「任务地点」那 721 个没有搬——本程序自己的任务点图层已经覆盖，重复画会盖住原有标记。
+
+【数据来源与署名】
+本程序底图与地图数据来自 EFTarkov 与 the-hideout/tarkov-dev-svg-maps（CC BY-NC-SA 4.0）。
+「滢汐点位」图层的点位与分类整理自「塔科夫滢汐助手」（作者 滢汐，B 站 3493293147031929），
+该软件为公益免费、禁止倒卖与二次分发；本程序同样免费，点位仅作本地标注参考。
+转换脚本在 tools/convert-yx-markers.py，改了源数据可以重跑。
+
+【改完的验证】
+go vet / go build 全绿；exe 16,230,912 字节。
+gamma：POST /gamma/apply {preset:"night"} 后读显示器查找表中灰 R 通道
+32896 → 46127（+13231），POST /gamma/reset 精确回到 32896；自定义色温 0.8 时
+R128=36042 > B128=30275（暖色方向正确）。
+小地图：窗口 EXSTYLE=0x80128（WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST），
+GetLayeredWindowAttributes 读回 alpha=235（0.92×255）；改成 0.5 后读回 128；
+模拟 Ctrl+Alt+M 穿透位在 True/False 之间翻两次都对。
+点位：/yx-markers.json 200（175,727 字节、12 张图）；页面勾选后海关 174 个（169 圆点
++5 区域）、工厂 93 个，坐标全落在 0..100 之间；分组开关只隐藏自己那组
+（关掉「文件档案」后 g-doc 计算样式 display:none，g-key 仍显示）。
+
+【小地图：穿透下也能挪位置（2026-11-29 补）】
+穿透开着时整扇窗收不到鼠标，原来连自己都拖不动。现在两条路都能挪：
+- 把鼠标甩到窗口顶部标题栏那一条：小地图进程每 40ms 用 GetCursorPos 问一次光标在哪，
+  落在标题栏带内就临时去掉 WS_EX_TRANSPARENT（能拖、能点标题栏），光标一离开就自动恢复穿透。
+  这个判断不依赖窗口收到鼠标消息，所以穿透状态下照样成立。
+- Ctrl+Alt+M 仍可整体切「可操作」，切回来再按一次。
+位置会记住：拖完静默 700ms 把 X/Y 写回 mini-window.json，重开小地图按存的位置开；
+没存过位置就居中，换过分辨率会收回到屏幕内（clampMiniPosition）。
+实测：光标移到标题栏 EXSTYLE 0x80128 → 0x80108（TRANSPARENT 位消失），移回地图 → 0x80128；
+SetWindowPos 移到 500,300 后 1.6s 内 mini-window.json 变 x=500 y=300；
+关掉再开，窗口正好开在 500,300。
+
+【滢汐任务点位图层（2026-11-29 补）】
+上一版「滢汐点位」故意跳过了她那 721 个「任务地点」（怕和本程序的任务点重复）。这次把她的
+任务模块正式接进来：新增独立图层「任务点位（滢汐）」，默认开启，817 个点，覆盖 12 张图——
+海关 118、塔科夫街区 150、海岸线 105、灯塔 88、森林 84、储备站 62、工厂 56、立交桥 51、
+中心区 32、实验室 30、迷宫 21、破冰船 20。
+- 每个点都挂着她那边的 taskId，分类照她的写法：任务地点 720、剧情地点 101、钥匙地点 2。
+- 区域型目标（海关 3 个，例如「掠地攻城」要求「在指定 Scav 营地内击杀 12 名 PMC」）画成
+  虚线多边形，不是圆点。
+- 鼠标停在点上就能看到任务名 + 目标说明 + 类别，例如
+  「两害相权（PVP）／找到并获取竞技场裁判的黑料／任务地点」——这就是她那套任务数据
+  落到本程序地图上的样子。
+- 坐标同样归一化到 0..1：她的底图是 2400x1200，marker 的 x/y 除以宽高即得，与本程序
+  yx-markers.json 的 u/v 同一套；转换脚本 tools/convert-yx-taskpoints.py，换了源数据重跑即可。
+- 视觉上与程序自带的「任务点」区分开：菱形虚线描边、橙（任务）/ 粉（剧情）/ 蓝（钥匙）
+  三色，在「显示图层」里可以单独关掉，不想要时不影响原有任务标记。
+
+【这一版改完的验证】
+/yx-taskpoints.json 返回 200、142,687 字节、12 张图 817 点；
+页面勾选后中心区 32 个圆点、海关 115 圆点 + 3 区域（计数角标 118），坐标全落在 0..100；
+tooltip 带任务名与目标说明；三层分类 class（t-quest / t-story / t-key）都在。
+go vet / go build / go test ./... 全绿，exe 19,701,248 字节。
+
+【物品库（2026-11-29 补）】
+工具栏「物品库」按钮（快捷键 I）打开一个覆盖层：左边 4993 件物品的列表，右边详情。
+数据同样是她的，`tools/convert-yx-items.py` 从 `D:\dsh-work\yx-helper\app\data\items.json`
+转成精简格式（9.5MB → 4.29MB），字段压到 n/e/s/c/ic/w/sl/d/q/ct + 两套价格。
+- 列表：图标 + 名称 + 分类·重量·占格 + 价格和每格价值；可按跳蚤价 / 每格价值 /
+  商人收价 / 重量 / 名称排序，可按 47 个分类筛，搜索框同时匹配中文名、英文名和简称。
+- 详情：价格七项（跳蚤最低、24h 均价/最低/最高、基础价、每格价值、挂单数）、
+  商人收购（按价格从高到低）、商人出售（带 LL 和库存）、兑换（材料逐项列价 + 成本 +
+  卖回利润）、制造（工作站 · 等级 · 耗时 + 材料 + 利润）、藏身处产出（每小时）、
+  需要它的任务（含可选标记与数量）、可能刷出的容器。
+- PVP / PVE 两套价格用右上角复选框切，默认 PVP。
+- 她原始数据里同一件兑换/制造被重复写了好几遍（一条配方出现 2~20 次），落库前按
+  「reward + 数量 + 商人/工作站 + 材料清单 + 成本 + 卖价」去重：兑换 2130 → 1137 条，
+  制造 840 → 191 条。不去重的话详情里同一配方会重复显示。
+
+图标 4992 张（41.7MB webp）放在程序目录 `item-icons\`，不打进 exe——一张图换了不用重编，
+程序从 `/item-icons/<文件名>` 直接读，路由里校验后缀、拦 `..` 路径。items.json 本身
+走内嵌 + 程序目录覆盖（跟其它图层数据一样，改完放回目录就生效）。
+
+实测：`/items.json` 200 / 4,500,479 字节；`/item-icons/62a0a0bb…-base-image.webp`
+200 / 20,086 字节 / `image/webp` / `max-age=604800`；`/item-icons/..%2f..%2fmain.go`
+与不存在的文件都是 404。页面上：面板显示「4993 / 4993 件 · PVP 价格」、首屏 60 行、
+分类下拉 48 项；搜「圆嘴钳」1 件、搜「弹药箱」1 件；分类切「钥匙」260 件；
+按每格价值排序前四是 C-3 舱室钥匙卡 3000 万、T7 热成像目镜 700 万/格、
+Kerman 先生的全息猫 200 万/格、TerraGroup 仓库钥匙卡 200 万/格；
+圆嘴钳的制造段只显示一条（工作台 LV1 · 15 分 · 成本 18,999 ₽ · 钳子 ×1 · 挣 11,001），
+去重生效；PVE 切换后同一件价格从 27,777 变 18,999（跳蚤最低价）。
+exe 24,237,056 字节（比上一版大 4.5MB ≈ items.json）。
+【任务树 + 任务详情窗（2026-11-29 补）】
+
+数据来自她的 app/data：tree-custom.default.pvp.json（848 个 taskPositions、117 条 links、
+34 个 junction、23 个商人/剧情框）、tasks.json（873 条）、task-overrides.json（287 条补充）、
+task-guides.json（691 条攻略）、stories.json（10 条剧情线）。
+转换脚本 tools/convert-yx-tasks.py，三个产物：
+
+  yx-tree.json    132,617 字节  画布结构（卡片坐标/连线/区块框/标题/隐藏项）
+  yx-tasks.json   1,148,324 字节 任务正文（补充说明、攻略步骤、上交需求、相关物品、对白…）
+  guide-images\   2071 张 / 24.1MB 攻略配图（1,920x1,080 原图压到宽 640 webp q72，
+                  转换脚本跑了 132 秒；她的原图目录是 2145 张 / 180MB）
+
+交互：
+  工具栏「任务树」按钮或快捷键 T 打开；搜索框同时匹配中文名和英文名；
+  商人 / 地图两个下拉筛选，右上角实时显示「命中 / 848」；
+  「适应」= 全图缩略（缩到 0.023，卡片自动切成纯色块，看得出整片分布）；
+  「看清」= 0.8 倍并把选中卡片居中；滚轮以鼠标位置为锚缩放（0.03~2.4）；空白处拖动平移。
+  点卡片右侧出详情：名称/英文/商人·地图·等级·分类·每日/剧情标签、剧情线、注意事项、
+  说明、目标、其他条件、上交需求（带 pre/post 说明）、击杀目标、地点、相关物品、
+  攻略步骤（每步带图）、任务图、需要的钥匙、交任务对白、提示、视频外链、前置任务（可点击跳转）。
+
+坐标：她的画布 x 109..30721、y -3715..10442，卡片 260x150、间距 372x294，
+我们原样搬，负坐标靠 translate 处理，只有隐藏项（36 条线 / 1 个区块 / 7 个 junction）被剔除。
+
+实测：卡片 848 张、连线 112 条、区块框 23 个、区块标题 22 个、分区 53 个，
+848 个坐标零重复；搜索「背景」1/848、「Preserve」1/848、商人 Prapor 76/848、
+Prapor+海关 14/848；滚轮 1→1.14→1 锚点正确；拖拽 +120/+60 与鼠标位移一致；
+详情「背景调查」6 张图全部加载且 naturalWidth=640；
+接口 /yx-tree.json 200/132,617、/yx-tasks.json 200/1,148,324、/guide-images/*.webp 200。
+exe 25,549,824 字节（比上一版大 1.3MB ≈ 两个 json）。
+
+【界面改版：左侧页签 + 单栏地图（2026-11-29 补）】
+
+改之前：左栏 250px 里从上到下堆了 12 个折叠块（地图选择、状态、阵营、路线、撤离、
+图层、钥匙、数据更新、自动截图、截图清理、伽马、手机），右栏 330px 又是整块任务列表，
+最下面还有一整段底图署名 —— 一屏塞了四五件事，看着乱，地图只剩 1100px 宽。
+
+改之后：三栏变两栏，左栏 300px 换成页签（地图 / 任务 / 截图 / 画面 / 数据），
+一次只显示一组；任务列表从右栏搬进「任务」页签；右下角那段署名收进「数据 → 底图与数据来源」。
+
+  地图  —— 地图选择、本局状态、本局阵营、路线、最近的撤离点、这张图需要的钥匙、显示图层
+  任务  —— 刷新进度 / 扫任务 / 全扫任务 + 当前地图任务列表 + 本图要带什么 + 任务卡片
+  截图  —— 自动截图定位（开着，最常用）、截图清理
+  画面  —— 显示器提亮（伽马）7 个预设 + 4 个滑杆 + 热键
+  数据  —— 数据更新、手机连接、底图与数据来源
+
+顺带的布局收益：
+  #app 最大宽度 1720 → 2240px，地图列从 1378 涨到 1898px（海关这种 2:1 横图能整幅铺开）；
+  底部 footer 收进侧栏后少了约 45px，地图高度上限从 (100vh - 195px) 提到 (100vh - 150px)；
+  ≤1180px 仍然自动变单列（地图在上、侧栏在下），900px 下实测单列 849px，无横向滚动。
+
+页签选择记在 localStorage 的 tarkovmap.pane，下次打开还停在上次那一组；
+切页签会把侧栏滚回顶部。程序内部也可以用 window.tarkovPane('task') 直接跳转。
+
+实测：左栏 300 + 地图 1898；海关 1898x956（改前 1378）；竖图 835x1169；五个页签互斥、
+刷新后停在「截图」页签；物品库（60 行）和任务树（848 卡）两个覆盖层在新结构里照常打开。
+
+文件改动：index.html 重写侧栏结构（所有 id 保持原样，只是包进 .pane 容器）、
+新增 ui-shell.js（页签逻辑，纯 DOM，不依赖 app.js）、app.css 布局段换成两栏 + 页签样式、
+main.go embed 加 ui-shell.js。
+
+事故记录：中途一条 PowerShell「Get-Content | -replace | Set-Content -NoNewline」把
+app.css 和 app.js 的换行全吞了（-NoNewline 对数组是「不加任何分隔符」）。两个文件已从
+.build\TarkovLocalMap.check.exe 里内嵌的原始字节恢复（含换行），只重做了 195→150 的替换。
+exe 25,553,920 字节。
+
+【1.0.7 版本对照（2026-11-29 补）】
+
+滢汐助手 1.0.7（D:\Users\XOS\Downloads\塔科夫滢汐助手-正式版-1.0.7.zip，891,895,655 字节）更新说明里
+和我们相关的四条：
+  1) 任务物品字段大改：区分「需要携带」和「需要上交」，同一个任务在不同地图的携带数量也分开记；
+     任务地点里出现的物品、需要携带的物品都能点进物品详情。
+  2) 实时定位旁边加了「打开截图目录」按钮。
+  3) 小地图加了快捷键开关和「还原位置」按钮。
+  4) 任务详情新增奖励、解锁条件、补充攻略。
+
+数据差异（同样是 tarkov.dev 源）：
+  tasks.json 873 条的 id 一个没变；任务树 taskPositions 仍是 848，连线 117 -> 121；
+  task-overrides.json 298KB -> 1,016KB（覆盖任务 287 -> 403），新增 guide / rewards / block /
+  unlockConditions / maps / locationTexts / needHidden 七个字段，其中 locationTexts 每段的 carry
+  就是新加的「需要携带」清单；
+  地图 markers 只多了 2 个任务点（reserve +1、shoreline +1）；images/task 是新目录（2324 张 / 242MB）；
+  items.json 只动了 84 字节。
+
+四个转换脚本都改成能直接读安装包 zip（自动挑 Downloads 里最新的 1.0.7/1.0.8），重跑结果：
+  yx-tree.json        848 卡 / 121 连线 / 23 框   132,991 字节
+  yx-tasks.json       873 任务 / 10 剧情          1,347,459 字节
+                      （字段覆盖 go 282 / og 172 / rw 200 / rt 142 / mm 41 / uc 1）
+  yx-taskpoints.json  818 点（+1）                143,146 字节
+  guide-images        2084 张 / 24.3MB（宽 640 q72，缺 0）
+  items.json          4,500,553 字节（4993 件 / 兑换 1137 / 制造 191）
+
+程序侧跟着改了四处：
+  1) 任务详情窗新增几段：任务物品（内联物品图标，点一下直接开物品库并定位到它）、
+     需要携带（金色一行）、奖励（经验/卢布/声望/物品）、补充攻略（她的 guide.objectives），
+     外加解锁条件与「多图」标签。block 字段只 29 条有真值，暂不参与显隐。
+  2) 截图页签加「打开截图目录」按钮 -> POST /open-screenshots，用资源管理器打开截图文件夹。
+  3) 小地图工具栏加「位置」按钮 -> POST /mini-window/reset-position：主进程 FindWindow 找到小窗，
+     摆回主屏右上角（屏幕宽 - 窗口宽 - 24, y=24）并写进 mini-window.json。
+  4) 小地图工具栏收紧：gap 5->4、按钮 padding 3/7->2/5、滑杆 54->46、加 overflow:hidden。
+     10 个控件在 420px 宽里放得下（实测最后一个按钮右边界 3403 < 窗口右 3416）。
+
+没跟的：
+  - 左右边栏单独关闭：我们的侧栏已经是五个页签，一次只显示一组，不需要再折叠。
+  - 藏身处低等级级联、赛季时区、4K 小地图、未解锁商人识别：我们对应模块没有这些问题。
+  - task-limits.json（34KB，按阵营/版本记任务限制）：我们的任务卡没做阵营/版本分支。
+
+验证：
+  /yx-tasks.json 200 / 1,347,459；/items.json 200 / 4,500,553。
+  任务「将飞行记录仪留在指定交货位置」详情：剧情 / 任务物品 / 目标 / 视频 / 前置任务，
+  携带行「需要携带：坠毁飞机的飞行记录仪 X 1」，点内联物品后物品库列表 1 行、高亮 1 行、搜索框填名字。
+  「斩草除根」奖励段「经验 30,000 · 450,000 RUB」+ SICC 收纳包×1 / 实体比特币×2。
+  「顺利搬迁」段：任务物品 3 段 / 攻略 3 步 / 补充攻略 3 步。
+  POST /open-screenshots -> 204，app.log 记一条 open screenshots。
+  POST /mini-window/reset-position -> {"ok":true,"x":2996,"y":24}；UIA 点工具栏那枚按钮后
+  app.log 又记一条 mini position reset，说明按钮真接到了后端。
+  exe 25,765,376 字节，go vet / go build / go test ./... 全绿。
+
+【黑框与任务树倍率（2026-11-29 补）】
+
+用户反馈两条：启动/使用时有 cmd 黑框；任务树缩放太小。
+
+一、黑框
+先确认 exe 本身：读 PE 头，当前 TarkovLocalMap.exe 的 Subsystem = 3（WINDOWS_GUI），
+双击和「启动地图.vbs」都不会带控制台。再把程序里所有 exec.Command 调出（7 处）逐个查：
+  main.go:584 / urlfile.go:58  rundll32   已 hideWindow
+  raid.go:392                 reg.exe     已 hideWindow
+  routes_system.go:65         explorer    已 hideWindow
+  taskscan.go:61              powershell  CREATE_NO_WINDOW（只能用这个，HideWindow 会让 WinRT OCR 卡死）
+  ui_windows.go:941           小地图子进程（同 exe，GUI 子系统，不分配控制台）
+  taskscan.go:95              taskkill    ← 唯一漏的，没加 CREATE_NO_WINDOW
+就是它：OCR 超时（或取消扫描）那一刻会闪一个黑框。已改成
+  cmd := exec.Command("taskkill", "/T", "/F", "/PID", ...)
+  cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
+
+实测：重启程序后每 40ms 枚举可见 ConsoleWindowClass 窗口，连续 6.4 秒一个都没出现；
+再触发一次 /scan-tasks（OCR 跑 1,186ms），同样 0 个。
+
+构建参数的坑（重要，2026-11-29 实测纠正）：-H windowsgui 必须写，子系统的判定只看 PE 头。
+2026-11-29 之前这里写的是反的（说「别加 -H windowsgui」），照着编出来的 exe 全是控制台程序，
+双击会挂一个永远不刷新的黑框，那行 `native window attempt skipped: ...` 就是从这个黑框里看到的。
+正确读法：PE 头 e_lfanew 在 0x3C，Subsystem 在 e_lfanew+0x5C（PE32+ 与 PE32 同偏移）。
+编号含义用系统程序对照过：explorer.exe / notepad.exe = 2（WINDOWS_GUI），
+cmd.exe / powershell.exe = 3（CONSOLE）。2 才是 GUI，3 是控制台。
+实测三种写法：
+  -ldflags "-s -w"                 -> Subsystem 3 CONSOLE      ✗ 会挂黑框
+  -ldflags "-H windowsgui -s -w"   -> Subsystem 2 WINDOWS_GUI  ✓
+  -ldflags "-H=windowsgui"         -> Subsystem 2 WINDOWS_GUI  ✓
+根目录的 rsrc_windows_amd64.syso 只管图标和版本信息，不决定子系统，靠它没用。
+以后统一用：
+  go build -trimpath -ldflags "-H windowsgui -s -w" -o TarkovLocalMap.exe .
+已有 backup\ 里 43 个历史 exe 都是 Subsystem 3（错的那批），只有最早 3 个是 2。
+
+二、任务树倍率
+原来打开时落在 0.72，卡片 187px、标题 8.6px；「适应」按钮是全图 0.023，卡片只有 6px 宽，
+一片色块。改了三处：
+  1) OPEN_SCALE = 0.95：打开时卡片 247x143，标题 15px 原样。
+  2) MIN_READABLE = 0.32：滚轮、+/- 键、缩小按钮都缩不到 0.32 以下；但从全图（0.023）
+     往回滚是平滑的（下限取 min(当前, 0.32)，不阻塞放大）。0.32 时可见 69 张卡，不触发
+     只显示色块的 zoom-out（那个阈值是 0.14）。
+  3) 「适应」改名「全图」并加 title 说明「字会小到认不出，滚轮往回滚就放大」；
+     「看清」从 80% 提到 105%。
+另外打开逻辑从「只第一次 focusArea」改成「第一次、或者上次倍率已经小于 0.32 时都重新
+落到 Prapor 区」，所以点过全图再关掉重开，会自己回到 0.95。
+
+验证：开任务树 transform matrix(0.95,...) 卡片 247x143 字号 15px；
+点全图 0.0230 且 zoom-out 生效；关掉重开回到 0.95；滚轮连缩 40 次停在 0.32（可见 69 张）；
+从 0.023 放大 3 次到 0.0341（1.14^3=1.48，平滑没被底线卡住）。
+
+exe 22,437,376 字节，go vet / build / test ./... 全绿；pid 30580。
+
+【底图换成滢汐那一版（2026-11-29 补）】
+
+她那边（1.0.7 安装包 / D:\dsh-work\yx-helper）的地图是按楼层拆成一张张 svg：
+  app/data/maps/svg/customs-1.svg / customs-2.svg / customs-3.svg / customs--1.svg ...
+每张都是 viewBox="1000 1000 宽 高"（内容坐标带 +1000 偏移），层与层之间坐标空间一致。
+我们这边是一张图一个 viewBox="0 0 W H"，W/H 与 maps.json 的 Width/Height 完全相等——
+这两个数还参与游戏坐标到像素的投影（X0/Z0/X1/Z1 + A..F），所以不能直接换成她的尺寸。
+
+做法：不换坐标系，只换画。把她的 svg 外层 viewBox 改写成我们的 0 0 W H，
+原有内容整体包进 <g transform="matrix(sx,0,0,sy,-vx*sx,-vy*sy)">：
+  sx = 我们的W / 她的宽   sy = 我们的高 / 她的高
+她的内容坐标 (1000,1000) 正好落到我们的 (0,0)，右下角落到 (W,H)。
+缩放比在 x/y 上差不到 1%，肉眼看不出来，但好处是：
+  * maps.json 一个字节没动，游戏坐标投影（撤离点/门/物资/出生点）位置不变
+  * 我们自己的 yx 点位、任务点位是 u/v 归一化的，跟着底图一起缩放，仍然完全对齐
+脚本 .build/remap-basemap.py（幂等，可重复跑；原文备份在 backup/maps-before-yx/）。
+
+换了 12 张（她的主楼层 -1 层）：
+  Customs.svg        ← customs-1.svg      我们 1062.4827x535.174   她的 2400x1200    sx=0.44270 sy=0.44598
+  Shoreline.svg      ← shoreline-1.svg    我们 1559.5717x1032.4935 她的 1700x1100    sx=0.91740 sy=0.93863
+  Reserve.svg        ← reserve-1.svg      我们  827.28742x761.16437 她的 1200x1000   sx=0.68941 sy=0.76116
+  StreetsOfTarkov.svg← streets-1.svg      我们  605.32395x831.57753 她的 1260x1700.4 sx=0.48042 sy=0.48916
+  GroundZero.svg     ← ground-zero-1.svg  我们  348.92543x488.44792 她的 800x1100     sx=0.43616 sy=0.44404
+  Woods.svg          ← woods-1.svg        我们 1401.8693x1420.5972  她的 2800x2800    sx=0.50067 sy=0.50736
+  Factory.svg        ← factory-1.svg      我们  130.81831x141.23242 她的 1600x1600    sx=0.08176 sy=0.08827
+  Lighthouse.svg     ← lighthouse-1.svg   我们 1059.3752x1722.9499  她的 1100x1700    sx=0.96307 sy=1.01350
+  Interchange.svg    ← interchange-1.svg  我们 1127.6852x947.02582  她的 2000x1900    sx=0.56384 sy=0.49843
+  Terminal.svg       ← terminal-1.svg     我们  887.70096x1043.9554 她的 1850x2150    sx=0.47984 sy=0.48556
+  Lab-First.svg      ← labs-1.svg         我们  654x477             她的 2460x2070    sx=0.26585 sy=0.23043
+  Labyrinth.svg      ← labyrinth-1.svg    我们  957x889             她的 1300x1200    sx=0.73615 sy=0.74083
+
+没换的：
+  Icebreaker.svg —— maps.json 里冰船的 Image 是 maps/floor-15.png（位图），这张 svg 根本没被用；
+                   她那边冰船是 10 层 3000x5400 的 svg，要换得连楼层一起接，这次不动。
+  Lab-Second / Lab-Underground —— maps.json 里实验室用的是 floor-18.png，这两张也没被用。
+
+体积变化（能看出她的图画得更细）：
+  Terminal    27,357 → 91,324（3.3 倍，她多了内部隔断和门）
+  GroundZero  96,942 → 95,265
+  Shoreline   1,349,482 → 1,343,713
+  Customs     191,822 → 191,758（几乎一样，同源同批数据）
+  其余 ±1KB 级别
+
+坑：改写脚本第一版用 out.index('>') 找 <svg> 开标签的结尾，结果命中的是
+    <?xml version="1.0" ...?> 的 '>'，<g> 被插到 xml 声明后面，7 张图变成
+    <g><svg>...</g></svg> 的错结构（ElementTree 报 mismatched tag）。
+    要写成 re.search(r'<svg\b[^>]*>', out).end()。
+
+【这一版改完的验证】
+  /maps/*.svg 12 张全部 200，viewBox 与 maps.json 的 Width/Height 逐个相等，matrix 都在。
+  页面上 #mapsvg 里内嵌的 <svg class="svg-map map_customs"> 就是她的图（我们原来的没有这个 class）。
+  容器与点位 overlay 同尺寸（说明比例没被拉伸）：海关 1898x956、海岸线 1766x1169、
+  储备站 1271x1169、立交桥 1392x1169、森林 1154x1169、灯塔 719x1169、码头 994x1169。
+  任务点位数量与角标一一对上：海关 115+3 多边形=118、海岸线 101+5=106、储备站 59+4=63、
+  立交桥 48+2=50、灯塔 81+7=88、森林 82+2=84；码头 0（她那边码头本来就没有任务点）。
+  构建：go vet / go build -trimpath -ldflags "-s -w"（22,473,728 字节），go test ./... ok。
+  回滚：把 backup/maps-before-yx/ 里同名文件拷回 maps/ 再重编译即可。
+
+待定（用户没要求，先没做）：
+  * 接她的多楼层（customs 4 层 / reserve 6 层 / streets 6 层 / icebreaker 10 层），
+    需要给 maps.json 补 Floors 并让底图和点位按楼层过滤；
+  * 码头（terminal）她那边 49 个点位但 taskId 0 个，所以任务点位图层在码头是空的。
+
+【任务步骤点位图层（2026-11-29 补）】
+用户要求：参照滢汐的点位，做「每一步都有点位、鼠标悬停能看到这一步说明」的图层（例如去哪里拿钥匙）。
+
+数据来源是我们自己的 tasks.json（tarkov.dev 抓的），不是她的标记：
+- 503 任务 / 1416 个目标，其中 431 个目标带 zones，共 595 块区域
+- 每个 zone 的 poly（4 个角）和 c（中心）本来就是归一化图像坐标 0..1，和 yx 点位同一套坐标系，
+  所以换任何一版底图都不用重新折算
+
+tools/gen-task-steps.py → task-steps.json（160,056 字节）
+结构 {tasks:{任务id:任务名}, maps:{地图id:[{t任务名,i第几步,d这一步说明,ty动作,o是否可选,u,v,p多边形,h竖屏提示}]}}
+分布：海关 116 / 海岸线 89 / 街区 85 / 森林 58 / 灯塔 48 / 储备站 47 / 工厂白天 38 / 工厂夜间 33 /
+      立交桥 31 / 中心区高楼 17 / 中心区 16 / 实验室 9 / 迷宫 8
+
+图层行为：
+- 图层列表里「任务步骤（每一步）」，默认开
+- 橙色实心点 = 必需步骤，灰蓝点 = 可选步骤；每块区域另外画出橙色虚线多边形
+- 悬停三行：任务名 / 第 N 步：这一步做什么 / 可选 · 动作类型（放置、标记、交付…）
+- 缩放时点随倍数变化（和别的点位一样按 dataset.base 缩）
+
+实测（海关 / 储备站 / 灯塔）：116 / 47 / 48 个点位，与 task-steps.json 一一对上，
+tooltip 原文如「投石问路 / 第 1 步：在灯塔找到峭壁通路的第一段，并使用 MS2000 指示器标记 / 标记」。
+
+【底图回滚（同一天）】
+上一条「底图换成滢汐那一版」已经回滚：现在 10 张底图又换回我们原来的那一版。
+原因：用户看过效果后要求改回来，但保留这次新做的「每一步都有点位」图层。
+教训：remap 脚本每次都是先 copy 当前文件到 backup/maps-before-yx 再写新文件，所以第二次运行时
+      backup 被自己的输出覆盖了，原始底图反而只剩上一版 exe 里 go:embed 的那份。
+      判别原始 / remap 的可靠特征：原始文件以 <svg 开头、svg 后面紧跟 12 位精度的 matrix；
+      remap 版以 <?xml 开头、6 位精度的 matrix 写在 svg 之前。
+      提取脚本 .build/restore-orig-maps7.py（对 exe 做嵌套深度扫描，按字符数唯一匹配到文件名）。
+
+【点位坐标系重做 + 悬停攻略图（2026-11-29 补）】
+用户反馈：点位在地图上显示太丑、有点糊，而且鼠标放上去没显示这一步的攻略图。
+
+一、为什么丑、为什么糊
+   所有点位图层（loot/caches/spawns/switches/weapons/transits/yxpoi/yxtask/tasksteps/quests/
+   overlay/routesvg 共 12 个 svg）原来都是 viewBox="0 0 100 100" preserveAspectRatio="none"，
+   而底图 svg 的 viewBox 是 0 0 W H（海关 1062.4827 x 535.174）。
+   none 会把 100x100 非等比拉满容器，所以：
+     - 圆被拉成椭圆（海关实测 32.5 x 16.3 像素）
+     - 线宽按 100 单位算，落到屏幕上只有 1 像素上下，边缘发毛
+   改法：让 12 个点位 svg 全部跟底图用同一个 viewBox，并去掉 preserveAspectRatio（默认
+   xMidYMid meet），这样点位和底图是同一套映射，圆就是圆。
+   代价是点位坐标不能再用 0..1 直接乘 100，全部换成乘 poiW / poiH —— app.js 里 7 处
+   （zone.poly、measure 的 pts、routesvg 的 x1/x2/y1/y2 两处、cx/cy 两处）都已改。
+
+二、尺寸怎么算才不随缩放变
+   poiPer() = poiW / mapEl.clientWidth。注意两个坑：
+     - 必须用 clientWidth（布局宽度），不能用 getBoundingClientRect()：后者已经把 view.z 的
+       transform 算进去了，再除一次 view.z 会让点随缩放忽大忽小（实测 1x 时 37.6px、1.5x 时 14.4px）
+     - 必须用地图元素自己的宽度，不能用 #screen 的宽度：竖图时 #map 只有 1279 宽而 #screen 是
+       1898 宽，用 #screen 算会让储备站的点放大到 26px
+
+三、换图时点位要重铺
+   每个点的 cx/cy/r 都是按当时的 poiW/poiH 烘进 DOM 的，换地图时 viewBox 变了但坐标还是旧的
+   （曾出现 cy=1555 而新 viewBox 高度只有 535，点全飞到画面外）。
+   现在 syncPoiBox() 发现 viewBox 变化就置 poiDirty，applyView() 开头检查到就把所有图层重铺一遍，
+   并挂了一个 ResizeObserver 监听地图尺寸变化。
+
+四、同位置的步骤合并
+   595 块区域里有很多落在同一格（同一步的多个 zone、或不同步骤在同一处）。现在按 u/v 保留 3 位
+   小数分桶，一个桶画一个点：
+     海关 116 步 -> 79 个标记（19 个是聚合点，最多一格 12 步）
+     海岸线 89 -> 56，森林 58 -> 47，储备站 47 -> 36，街区 85 -> 74
+   聚合点的圆外面套一圈光环，点里写 "2+" 这样的步号；图层角标仍然显示真实步数（116）。
+   单个步骤不套光环、点小一号（6.2 对 7.2 屏幕像素），画面更干净。
+   区域多边形只在屏幕上超过 16 像素才画 —— 大多数 zone 只有几像素大，画出来就是一团脏点。
+
+五、悬停卡片（新做）
+   鼠标移到点上弹出卡片：任务名 / 第 N 步：这一步做什么 / 可选 · 动作类型 / 攻略实拍图。
+   聚合点会列出该位置的每一步（最多 4 步），图按来源去重最多贴 2 张，多出来的写
+   「另有 N 张攻略图（任务树里能看全）」。
+   图从 guide-images/ 出（2084 张，宽 640 webp）。
+
+六、攻略图的匹配
+   tools/gen-task-steps.py 里 pick_img() 三级兜底：
+     1) 去掉标点后逐字相同，或前 10 字相同
+     2) 前 16 字相同
+     3) 整个任务的步骤数和她的一致时按序号直接取（她的 go[] 顺序就是任务顺序）
+   覆盖 497 / 595 块区域（83.5%），文件全部存在（缺 0）。
+   剩下 98 块没图的原因：她的攻略里没这个任务（25 块）、这个任务没有分步攻略（9 块）、
+   任务步骤数对不上且文字也不同（其余）。task-steps.json 现在 174,966 字节。
+
+七、验证
+   12 个点位 svg 的 viewBox 全部等于底图 viewBox，preserveAspectRatio 全部为空。
+   步骤点在海关/海岸线/森林/储备站/灯塔都是 14.4 像素的圆，yx 点位 6.8 像素；
+   缩放 1 -> 1.5 -> 2.25 -> 1 时两者都恒定不变。
+   悬停「无主货物」聚合点：显示 2 步 + 1 张图（guide-images/202609112326335975.webp，已加载）。
+   exe 22,622,720 字节；go vet / go build / go test ./... 全绿。
+
+【重叠目标的悬停修复（2026-11-29 补）】
+用户反馈：多个任务目标重叠时，悬停会有点问题。
+
+一、原来为什么会坏
+   原来靠 DOM 命中：在 #tasksteps 上挂 pointerover/pointerout，用 e.target.closest('g.s-step')
+   找当前是哪个点。重叠时一个问题会连出三个毛病：
+     1) 几个 <g> 层层叠在一起，指针稍微一动就在两个 g 之间跳 —— pointerout 立刻把卡片收掉、
+        pointerover 又立刻重建，看起来就是卡片闪、内容来回换
+     2) 一次只显示「命中的那一个 <g>」里的步骤，压在上面的那个 g 赢，下面的任务永远看不到
+     3) #tasksteps 是 pointer-events:none（鼠标要漏给底图拖动），只有 g 上开了 auto，
+        所以指针一离开那个 g 的精确形状（圆之外的透明区域）就触发 pointerleave
+
+二、改成「按屏幕距离就近命中」
+   渲染时把每个标记记进 stepMarkers（{u, v, steps, node}）。鼠标移动时：
+     - 用 svg.getScreenCTM().inverse() 把鼠标坐标换成 svg 内部坐标，再除以 poiW/poiH 得到 u/v
+     - 命中半径 13 屏幕像素，横竖分别折算（图不是正方形）
+     - 落在半径内的**所有**标记都收集起来，把它们的步骤摊平、按 (任务id, 步号, u, v) 去重
+   pointermove 挂在 document 上（不是 svg），用 requestAnimationFrame 节流；
+   指针移出窗口、窗口失焦、换图换楼层都会把卡片收掉。
+   卡片内容用 sig = 各步骤的「任务:步号」串起来，没变就只挪位置、不重建 —— 这是不闪的关键。
+
+三、重叠时怎么显示
+   按任务分组，每组一个小标题（加粗 + 上边框分隔）：
+     3 个任务重叠
+     出于好奇 · 大客户 · 化学品 - 4
+     ── 出于好奇
+     第 1 步：在海关找到装有化学品的载具
+     前往
+     第 2 步：使用MS2000指示器标记载具
+     标记
+     ── 大客户
+     ...
+   最多列 6 步，超出的写「这里还有 N 步（放大地图再指一次能看全）」。
+   攻略图仍然按来源去重、最多贴 2 张。
+
+四、实测（海关，那个 12 步 3 任务的聚合点）
+   - 卡片标题「3 个任务重叠」，副标题列出「出于好奇 · 大客户 · 化学品 - 4」，
+     三组各自带小标题（font-weight 700、border-top 1px），共列 6 步、1 张图，卡片 330x602
+   - 单步的点「风火轮」正常：1 步、无分组标题、无图
+   - 空白处不弹卡片；移开后卡片收起；换到森林（47 个标记）后卡片自动收起
+   - 缩放 1 -> 3 -> 1 时命中半径跟着走，放大后能逐个点选
+   - 放大到 2.5x 后拖地图：transform 从 -238.523,-741 变到 -118.523,-661（位移 +120,+80 与鼠标一致），
+     拖拽不受卡片影响
+   exe 22,626,816 字节；go vet / go build / go test ./... 全绿。
+
+【任务步骤点：首字标签 + 悬停连线 + 箭头定序（2026-11-29）】
+
+一、圈里改写成任务首字
+   以前点里写步号（1、2、3），看不出这是哪个任务；现在写任务名首字：
+     稳定信号 -> 稳；武+ 表示「武」字开头的任务有两个，加 + 提示是聚合点。
+   分桶规则（renderDots 里 heads）：
+     1) 一个任务 -> 1 个字
+     2) 同一位置有多个任务、首字撞了 -> 这些任务统一升到 2 个字
+     3) 2 个字还撞 -> 退回 1 个字（靠圆点颜色 + 悬停卡片区分）
+   为什么不上 3~4 个字：单字圆 16.4 屏幕像素，两个字要 21.6，三个字就塞不进 19px
+   的圆了，笔画糊成一团不如给颜色。
+   字号两档：单字 13.0、双字 9.6（poi 单位）；圆半径 8.2 / 9.4（聚合点）/ 10.8（双字）。
+
+二、字号为什么不再除 view.z（踩过的坑）
+   原来是 font-size = fsBase * per / view.z，靠字号反向缩小来恒定屏幕大小。
+   z=4 时字号掉到 3.924 个 poi 单位（屏幕上只有约 2px），Chrome 会给这么小的字号
+   做 hinting 取整，取整后的字再被 viewBox 放大回 20px —— 结果圈里的字比圈还宽
+   （实测 txtW 从 14.1 涨到 19.9，z=8 时 26.5）。
+   单独加 text-rendering:geometricPrecision 只能救一点（19.9 -> 仍溢出）。
+   最终改成：字号写死 fsBase * per（不除 z），屏幕大小靠
+     transform="translate(cx cy) scale(1/z) translate(-cx -cy)"
+   抵消，applyView 里同步这条 transform。
+   实测 z = 1 / 2 / 4 / 8 四档：font-size 恒 15.697、圆 16.4px、笔画宽 14.1px、
+   字宽/圆径比恒 0.86 —— 完全不再随缩放变化。
+
+三、连线平时不显示，悬停才显示
+   #tasksteps line.s-route / polygon.s-arrow 默认 stroke-opacity:0、fill-opacity:0；
+   指到某个步骤点时 applyStepLight 给同任务的线、箭头、点加 .hi，整条路线才浮出来
+   （同一卡片的 <4 个任务时 also .lit 让别的点降到 0.32 不抢视线）。
+   点击锁定（stepPinned）同样走这条路径，锁住后不用一直悬停。
+
+四、箭头表示顺序
+   placeArrow(arw, per) 每段画一个三角，位置不在中点而在 **62%** 处（中点会被前一个
+   点的圆盖住），尖指向下一步：
+     长度 = 20 屏幕像素，半宽 6.4，描边 1.8
+   端点坐标烘在 dataset.ax/ay/bx/by 上，applyView 时按 per/view.z 重算，
+   所以放大缩小时箭头大小恒定。
+   第一版是 9.4 长 / 5.0 半宽 / 放中点，截图证明糊在线上根本看不见，才放大的。
+
+五、悬停链要从底图里挑得出来
+   底图上本来就有成片橙色细线（巡逻路线、区域边界），悬停出来的线一开始和它们撞色，
+   看不出哪条是刚亮的。方案：每条路线先铺一条深色衬线（line.s-route-case，
+   #050d12，线宽 4.8 屏幕像素，opacity .82），任务色的线压在它上面（2.2，opacity 1），
+   看起来就是「深色描边的亮线」。
+   试过 filter: drop-shadow 当描边——在 SVG 里对 1px 细线几乎看不出效果，已撤掉。
+
+六、实测
+   海关：79 点 / 28 任务 / 64 条连线 + 64 个箭头；26 种不同首字，撞字的只剩 2 组。
+        未悬停 lineOp=0、arrowOp=0；悬停「风火轮」-> lit=true、hiLines=18、
+        hiArrows=18、routeOp=1、caseOp=0.82；移开全部归零。
+        箭头朝向 18/18 顶点离 b 更近，屏幕宽约 20.6~20.9px。
+   森林：47 点 / 30 任务 / 22 连线 + 22 箭头；悬停「稳定信号」-> 4 线 4 箭头
+        （5 个点连 4 段，对）。
+   截图见 D:\TarkovMapShots\（原 .build/shots，已搬到 D 盘，C 盘留目录联接）：
+   A-off / B-on（森林原尺度）、D-on / E-mid（衬线细节）、F-z2 / G-z2-on（2 倍放大）、
+   H-full-off / I-full-on（整屏对比）、z-x4 / z4-two（字号）。
+   exe 22,630,912 字节；go vet / go build / go test ./... 全绿。
+
+【已完成的任务不再占地图（2026-11-29 补）】
+
+起因：用户说「我好多任务都完成了，为什么还显示，例如新手上路，救援行动，打靶训练」。
+
+一、先说结论：进度是记着的，漏的是两个图层
+    这三个任务在 tasks-selected.json 里确实都在 done 里
+    （新手上路 657315ddab5a49b71f098853、救援行动 657315e4a6af4ab4b50f3459、
+     打靶训练 657315df034d76585f032e01；done 共 28 个、ids 62 个，tasks.json 503 条）。
+    真正不看完成状态的是两层，它们按「全部任务」铺点：
+      tasksteps —— 我们自己的任务步骤点，每个点带 t = 任务 id
+      yxtask    —— 滢汐的任务点，每个点带 task = 任务 id
+    其余图层本来就没这问题：
+      quests（地图上的任务 pin）只画 selectedTasks，天然不含已完成；
+      yx-markers（全部点位）不带任务 id，和完成状态无关。
+    sandbox 中心区实测：tasksteps 原始 16 点里有 9 个属于已完成任务；
+    yxtask 原始 32 点里有 19 个属于已完成任务，那 7 个已完成任务正好就是
+    危机四伏塔科夫 / 奢靡人生 / 影子雇员 / 快车初体验 / 打靶训练 / 救援行动 / 新手上路
+    —— 用户举例的三个全在里面。
+
+二、默认不画，想看再打开
+    index.html 在 tasksteps 那行后面加了一个开关：
+      <input type="checkbox" data-layer="showdonepoi"> 显示已完成任务的点位
+    app.js 里 layerOn() 原本「没配置 = 开」，新开关必须默认关，所以加了
+      const LAYER_DEFAULT_OFF = new Set(['showdonepoi']);
+      function layerOn(name) {
+        if (LAYER_DEFAULT_OFF.has(name)) return layerState[name] === true;
+        return layerState[name] !== false;
+      }
+    renderDots 里 rows 改成 let，其后按开关过滤：
+      tasksteps 用 p.t、yxtask 用 p.task 去 doneTasks 里查。
+    注意 doneTasks 声明在脚本靠后（约 1042 行），这里引用不算 TDZ ——
+    renderDots 的所有调用点都在 fetch 回调和事件处理里，那时整段脚本已经跑完。
+
+三、切开关要能立刻看到变化（两个坑）
+    1) renderDots 开头有缓存：key = mapID + '|' + floorKey，开关状态不在 key 里，
+       切开关时 key 没变就直接 return，图不动。改成
+       key = mapID + '|' + floorKey + (layerOn('showdonepoi') ? '|d' : '')。
+    2) 左侧计数是 countLayer(name) 单独算的，如果它不筛，就会出现
+       左边写 16 个、图上画 7 个，看着像漏画。countLayer 也按同一规则筛。
+
+四、改完进度后地图要跟着变
+    新增 refreshPoiLayers()：只重画 tasksteps 和 yxtask 两层
+    （先把 renderedDots[name] 置 undefined 再 renderDots(name)，末尾 updateCounts）。
+    不重画 loot/spawns 那几百个点。两个入口调它：
+      commitTasks() 末尾            —— 任务面板里勾/取消勾
+      applyTaskState() 末尾（try 包住）—— 截图自动同步、手机端改的进度
+
+五、实测
+    部署后 exe 22,633,472 字节，Subsystem=2，pid 23180，go vet/build/test 全绿。
+    sandbox 中心区默认（开关关）：计数 tasksteps=7、yxtask=13，
+      图上 #tasksteps circle=7、#yxtask circle=13，两个数完全一致；
+      扫所有圆点 title，已完成任务名泄漏 0 个。
+    开关打开：16 / 32；关回去：7 / 13 —— 双向都对。
+    单任务验证：取未完成的「声东击西 - 1（PVP）」66058cbd9f59e625462acc8e 标完成，
+      立刻 7→6、13→12，撤销后回到 7/13。
+    跨图（raw 点数 / 其中属于已完成 / 实际画出来）：
+      海关 95/31 -> 57；滢汐 118/34 -> 82
+      森林 53/5  -> 48；滢汐  84/5  -> 77
+      海岸线 67/0 -> 66；滢汐 106/0 -> 101
+      街区 84/0  -> 83；滢汐 150/0 -> 150
+    画出来比计数少 1~7 个，是 renderDots 里同坐标 buckets 合并多点为一点，既有设计。
+    截图 D:\TarkovMapShots\C-map-on.png（开）、D-map-off.png（关，只剩 7 个步骤点
+    和 13 个滢汐点，新/救/打/奢/影/危 全消失）、done-hidden-bigmap.png（整屏）。
+
+六、验证时踩的雷（以后别再踩）
+    为了看「标完成后点消失」，我在控制台直接 doneTasks.add(tid) + commitTasks()，
+    这会 POST 到 /tasks-selected，走 routes_task.go:100 的 closePrereqs ——
+    服务端把该任务的前置链整串补进 done 并永久写盘，done 从 28 涨到 33。
+    多出的 5 个都是「声东击西 - 1（PVP）」的前置：惊喜、赚点快钱 - 1、赚点快钱 - 2、
+    平衡之力 - 1、平衡之力 - 2。已用 .build\restore_state.py 精确还原
+    （先备份 tasks-selected.json.manual-restore-<时间戳>.bak，只从 done 里删这 5 个，
+    ids 不动），done 回到 28。
+    以后验证「完成->消失」只在内存里改，然后手动调 refreshPoiLayers()，
+    不要走 commitTasks()。
+
+七、两个后补的坑（同一天补记）
+    1) 开关勾了、刷新就丢 —— 服务端不认识这个键。
+       /layers 的 POST（routes_system.go:112-117）只遍历 main.go 的 layerDefaults，
+       不在表里的字段直接丢掉，所以前端 checked=true、写回 layers.json 却没有 showdonepoi。
+       在 main.go:106 的 layerDefaults 里补一行：
+         // 已完成任务的点位：默认不画（用户 m04995：做完的任务一直留在图上）。
+         "showdonepoi": false,
+       补完 POST {"showdonepoi":true} -> GET 回来 true，layers.json 里也有这个键了。
+    2) 「全开/全关」会把新开关一起拨。
+       那颗按钮原来对 #layerbox 里所有 checkbox 一刀切，showdonepoi 被卷进去：
+       默认关的时候 allOn 永远算不出 true，按钮文字卡在「全关」。
+       改成先 filter 掉它：
+         const allBoxes = layerBoxes.filter(b => b.dataset.layer !== 'showdonepoi');
+         const allOn = allBoxes.every(b => b.checked);
+         for (const box of allBoxes) { box.checked = !allOn; layerState[box.dataset.layer] = !allOn; }
+       它管的是「要不要回看已做完的任务」，和各图层的开合不是一个维度。
+    3) 勾这个开关只重画两层。
+       onchange 分支加了
+         else if (box.dataset.layer === 'showdonepoi') refreshPoiLayers();
+       否则会走 renderAllLayers() 把 loot 465 点、spawns 193 点也重算一遍，白卡一下。
+
+    补记后的验证：
+      默认 showdonepoi=false，reload 后 checkbox 仍关，tasksteps 7 / yxtask 13；
+      勾上 -> 16 / 32；再 reload -> 勾仍是开、16 / 32（持久化生效）；
+      关回去 -> 7 / 13。
+      全开/全关点两下，showdonepoi 始终保持原值，按钮文字正常在「全开/全关」之间切。

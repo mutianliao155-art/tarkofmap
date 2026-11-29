@@ -22,6 +22,11 @@ TarkovLocalMap
 app.log
 *.log
 *.tmp
+nohup.out
+
+# 纯运行态：窗口位置、gamma 亮度，每次开程序都可能变，没必要进版本
+mini-window.json
+gamma-state.json
 
 # 截图与素材（本机资料，不进仓库）
 dev/shots/
@@ -29,6 +34,15 @@ dev/sources/
 dev/archive/
 dev/tmp/
 dev/reports/
+
+# 体积大的素材目录：可由 tools/ 下的脚本从原始数据重建，不跟着版本走
+#   item-icons/     ← tools/convert-yx-items.py 从 yx-helper 的 webp 转出来（4992 张 42MB）
+#   guide-images/   ← tools/fetch-eftarkov-guides.py 抓的攻略图（2084 张 24MB）
+item-icons/
+guide-images/
+
+# 历史 exe 备份（1GB 以上，每个 22MB）
+backup/
 
 # 编辑器/系统
 Thumbs.db

@@ -1,6 +1,43 @@
 const statusLine = document.querySelector('#status');
 const detail = document.querySelector('#detail');
 const extracts = document.querySelector('#extracts');
+const verEl = document.querySelector('#ver');
+
+// ===== 版本号：从 /app-version 取，不写死在页面里 =====
+// 页面是 embed 进 exe 的，但同一个 exe 可能被换成不同版本；写死就会出现「exe 是 1.0.1、
+// 页脚还写 1.0.0」。exe 里 -X 注入的版本才是唯一真相，这里只负责显示。
+async function loadVersion() {
+  if (!verEl) return;
+  try {
+    const r = await fetch('app-version', {cache: 'no-store'});
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const v = await r.json();
+    verEl.textContent = v.line || ('v' + v.version);
+    verEl.title = (v.name || '塔科夫本地地图') + ' ' + (v.line || '') + '\n点一下复制版本号';
+  } catch (_) {
+    // 取不到就保留 HTML 里的占位，不弹错——版本号显示失败不该挡住地图。
+  }
+}
+// 点一下复制版本号。不用 await 等 clipboard：WebView2 里剪贴板写有可能一直不 resolve
+// （焦点/权限），await 就把后面的提示卡死了。先给提示，复制在后台完成。
+verEl?.addEventListener('click', () => {
+  const text = verEl.textContent.trim();
+  verEl.title = '已复制：' + text;
+  try {
+    navigator.clipboard.writeText(text).catch(() => {});
+  } catch (_) {
+    // 老内核没有 clipboard API：用隐藏 textarea + execCommand 兜底。
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.cssText = 'position:fixed;left:-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); } catch (_) {}
+    ta.remove();
+  }
+});
+loadVersion();
+
 let extractData = {};
 let mapID = '';
 let lastPosition = null;
@@ -116,15 +153,87 @@ fetch('extracts.json').then(r => r.json()).then(data => {
   renderedKey = undefined;
   renderExtracts();
 }).catch(() => {});
-const layerState = {extracts: true, transits: true, doors: true, quests: true, track: true, loot: false, caches: true, switches: false, weapons: false, spawns: false};
+const layerState = {extracts: true, transits: true, doors: true, quests: true, track: true, loot: false, caches: true, switches: false, weapons: false, spawns: false, yxpoi: false, yxtask: true, tasksteps: true, yx_mark: true, yx_key: true, yx_doc: true, yx_boss: true, yx_side: true, yx_misc: true};
 const doorsBox = document.querySelector('#doors');
-const poiFiles = {loot: 'loot.json', caches: 'caches.json', spawns: 'spawns.json', switches: 'switches.json', weapons: 'weapons.json', transits: 'transits.json'};
+const poiFiles = {loot: 'loot.json', caches: 'caches.json', spawns: 'spawns.json', switches: 'switches.json', weapons: 'weapons.json', transits: 'transits.json', yxpoi: 'yx-markers.json', yxtask: 'yx-taskpoints.json', tasksteps: 'task-steps.json'};
 const poiSvg = {};
 for (const name of Object.keys(poiFiles)) poiSvg[name] = document.querySelector('#' + name);
 let doorData = {}, poiData = {}, mapInfo = {};
+let stepNames = {};
+let poiW = 100, poiH = 100;   // 点位 svg 现在跟底图同一个 viewBox（0 0 W H），不再用 0 0 100 100 硬拉
+let poiBox = '0 0 100 100';
+let poiDirty = false;
+let stepMarkers = [];        // 任务步骤的每个标记：{u,v,steps,node}，悬停时按距离就近命中
+let stepHoverSig = '';       // 当前卡片对应哪几个标记，没变就不重画（否则鼠标一动卡片就闪）
+let stepTipEl = null;        // 悬停卡片容器（#stepTip），在 bindStepTip 里取
+let litTasks = '';
+// 悬停时把同一任务的整条路线亮起来：路线默认半透，指到哪个任务就只留那个任务的线和点是亮的。
+function applyStepLight(tids) {
+  const sig = tids.slice().sort().join(',');
+  if (sig === litTasks) return;
+  litTasks = sig;
+  const set = new Set(tids);
+  const svg = poiSvg.tasksteps;
+  if (!svg) return;
+  const on = set.size > 0 && set.size <= 4;
+  svg.classList.toggle('lit', on);
+  for (const ln of svg.querySelectorAll('line.s-route, line.s-route-case')) ln.classList.toggle('hi', on && set.has(ln.dataset.t));
+  for (const aw of svg.querySelectorAll('polygon.s-arrow')) aw.classList.toggle('hi', on && set.has(aw.dataset.t));
+  for (const m of stepMarkers) {
+    const hit = on && (m.steps || []).some(x => set.has(x.t));
+    if (m.node) m.node.classList.toggle('hi', hit);
+  }
+}
+let stepPinned = new Set();    // 点击锁定的任务：锁住后不需要一直悬停，路线一直亮着
+let stepColors = new Map();    // 当前图上每个任务分到的颜色
+function stepColorOf(tid) {
+  return stepColors.get(tid) || stepTaskColor(0);
+}
+
+// 圈里放任务的首字（不是步号）：一眼就能认出是哪个任务。
+// 同一张图上两个任务首字相同时各取前两个字（stepLabels 在 renderDots 里算好）。
+let stepLabels = new Map();
+function stepLabelOf(tid) {
+  const lb = stepLabels.get(tid);
+  if (lb) return lb;
+  const nm = (stepNames[tid] || '?').trim();
+  return nm.slice(0, 1) || '?';
+}
+let stepRoutes = [];         // 同一任务的点连成的路线段：{t,a:[u,v],b:[u,v]}
+let stepRouteInfo = new Map(); // 任务 id -> 这张图上按顺序排好的步骤
+
 let renderedDoorKey, renderedDots = {};
 let layerSave, layerLoads = {};
+const POI_BOX_IDS = ['loot', 'caches', 'spawns', 'switches', 'weapons', 'transits', 'yxpoi', 'yxtask', 'tasksteps', 'quests', 'overlay', 'routesvg'];
+function syncPoiBox() {
+  const base = mapsvg.firstElementChild;
+  const vb = base && base.getAttribute ? base.getAttribute('viewBox') : null;
+  if (vb) {
+    const n = vb.trim().split(/[\s,]+/).map(Number);
+    if (n.length === 4 && n[2] > 0 && n[3] > 0) { poiW = n[2]; poiH = n[3]; }
+  }
+  const box = '0 0 ' + poiW + ' ' + poiH;
+  if (box !== poiBox) { poiBox = box; poiDirty = true; }
+  for (const id of POI_BOX_IDS) {
+    const s = document.getElementById(id);
+    if (!s) continue;
+    if (s.getAttribute('viewBox') !== box) s.setAttribute('viewBox', box);
+    s.removeAttribute('preserveAspectRatio');   // 默认 xMidYMid meet：和底图完全同一套映射，圆才是圆
+  }
+}
+function poiPer() {
+  // 用地图元素自己的宽度，不是 #screen 的：竖图/长宽比不一时 #map 比 #screen 窄，
+  // 用 #screen 算出来的点会随比例变大变小（储备站曾放大到 26px）。
+  // 用布局宽度（clientWidth），不能用 getBoundingClientRect：后者已经把 view.z 的 transform 算进去了，
+  // 再除一次 view.z 会让点随缩放倍数忽大忽小。
+  const mw = mapEl.clientWidth || screenEl.clientWidth || 1;
+  return poiW / mw;        // 1 屏幕像素 = 多少 viewBox 单位（view.z=1 时）
+}
+// 图层默认是开的（layerState 里没记录就当开）。少数几个例外记在这里：
+// showdonepoi 是「回看用」的开关，默认必须是关的，否则已完成任务照样占地图。
+const LAYER_DEFAULT_OFF = new Set(['showdonepoi']);
 function layerOn(name) {
+  if (LAYER_DEFAULT_OFF.has(name)) return layerState[name] === true;
   return layerState[name] !== false;
 }
 function ensureLoaded(name) {
@@ -133,7 +242,9 @@ function ensureLoaded(name) {
   if (!file) return Promise.resolve();
   layerLoads[name] = fetch(file).then(r => r.ok ? r.json() : null).then(d => {
     if (!d) return;
-    if (name === 'doors') doorData = d; else poiData[name] = d;
+    if (name === 'doors') doorData = d;
+    else if (name === 'tasksteps') { stepNames = d.tasks || {}; poiData.tasksteps = d.maps || {}; }
+    else poiData[name] = d;
     renderedDoorKey = undefined;
     renderedDots[name] = undefined;
     renderDoors();
@@ -162,42 +273,337 @@ function renderDoors() {
     return badge;
   }));
 }
-const POI_R = {loot: 0.38, caches: 0.68, spawns: 0.5, switches: 0.46, weapons: 0.46, transits: 0.58};
+const POI_R = {loot: 3.2, caches: 5.0, spawns: 4.0, switches: 3.6, weapons: 3.6, transits: 4.4, yxpoi: 3.4, yxtask: 4.4, tasksteps: 6.4};   // 单位：屏幕像素（applyView 里按 poiPer() 换算成 viewBox 单位）
+const YX_GROUPS = ['mark', 'key', 'doc', 'boss', 'side', 'misc'];
+function yxGroupOn(g) { return layerState['yx_' + g] !== false; }
+function applyYxGroups() {
+  const svg = poiSvg.yxpoi;
+  if (!svg) return;
+  for (const g of YX_GROUPS) svg.classList.toggle('hide-' + g, !yxGroupOn(g));
+}
+function yxNode(p, ns) {
+  const g = (p.g && YX_GROUPS.includes(p.g)) ? p.g : 'misc';
+  const per = poiPer();
+  if (p.t === 'a' && p.p && p.p.length > 2) {
+    const poly = document.createElementNS(ns, 'polygon');
+    poly.setAttribute('points', p.p.map(pt => (pt[0] * poiW).toFixed(1) + ',' + (pt[1] * poiH).toFixed(1)).join(' '));
+    poly.setAttribute('class', 'g-' + g);
+    poly.setAttribute('stroke-width', (1.4 * per / view.z).toFixed(3));
+    const tip = document.createElementNS(ns, 'title');
+    tip.textContent = (p.n || '区域') + (p.c ? '（' + p.c + '）' : '');
+    poly.append(tip);
+    return poly;
+  }
+  const dot = document.createElementNS(ns, 'circle');
+  dot.setAttribute('cx', (p.u * poiW).toFixed(1));
+  dot.setAttribute('cy', (p.v * poiH).toFixed(1));
+  dot.setAttribute('class', 'g-' + g);
+  const baseR = POI_R.yxpoi;
+  dot.dataset.base = String(baseR);
+  dot.setAttribute('r', (baseR * per / view.z).toFixed(3));
+  dot.setAttribute('stroke-width', (1.2 * per / view.z).toFixed(3));
+  const tip = document.createElementNS(ns, 'title');
+  tip.textContent = (p.n || '未命名') + (p.c ? '（' + p.c + '）' : '') + (p.d ? '\n' + p.d : '');
+  dot.append(tip);
+  return dot;
+}
 const POI_LABEL = {spawns: t => ({pmc: 'PMC 出生点', scav: 'Scav 出生点', boss: 'BOSS / 守卫', bot: 'Bot'})[t] || '出生点',
   switches: t => '开关', weapons: t => '固定武器', transits: t => '转移点', loot: t => '', caches: t => ''};
+// 滢汐任务模块的任务目标点：每个点挂着她那边的 taskId，鼠标停上去直接看任务名和目标说明。
+function taskNode(p, ns) {
+  const cat = p.k || '';
+  const g = cat.indexOf('剧情') >= 0 ? 'story' : cat.indexOf('钥匙') >= 0 ? 'key' : 'quest';
+  const per = poiPer();
+  const tipText = (p.n || '任务目标') + (p.d ? '\n' + p.d : '') + (cat ? '\n' + cat : '');
+  if (p.p && p.p.length > 2) {
+    const poly = document.createElementNS(ns, 'polygon');
+    poly.setAttribute('points', p.p.map(pt => (pt[0] * poiW).toFixed(1) + ',' + (pt[1] * poiH).toFixed(1)).join(' '));
+    poly.setAttribute('class', 't-' + g);
+    poly.setAttribute('stroke-width', (1.4 * per / view.z).toFixed(3));
+    const tip = document.createElementNS(ns, 'title');
+    tip.textContent = tipText;
+    poly.append(tip);
+    return poly;
+  }
+  const dot = document.createElementNS(ns, 'circle');
+  dot.setAttribute('cx', (p.u * poiW).toFixed(1));
+  dot.setAttribute('cy', (p.v * poiH).toFixed(1));
+  dot.setAttribute('class', 't-' + g);
+  const baseR = POI_R.yxtask;
+  dot.dataset.base = String(baseR);
+  dot.setAttribute('r', (baseR * per / view.z).toFixed(3));
+  dot.setAttribute('stroke-width', (1.2 * per / view.z).toFixed(3));
+  const tip = document.createElementNS(ns, 'title');
+  tip.textContent = tipText;
+  dot.append(tip);
+  return dot;
+}
+// 任务步骤点位（我们自己的 tasks.json：每条 objective 的 zone 是一块区域，c 是它的中心点）。
+// 鼠标停上去：任务名 / 第几步：这一步要做什么 / 可选标记 + 动作类型。
+const STEP_TY = {visit: '前往', shoot: '射击', findItem: '找物品', giveItem: '交付', plantItem: '放置', findQuestItem: '找任务物品', giveQuestItem: '交付任务物品', extract: '撤离', mark: '标记', buildWeapon: '改装', sellItem: '出售', skill: '技能', useItem: '使用', traderLevel: '商人等级', dogtags: '狗牌', killBot: '击杀'};
+function stepTip(p) {
+  const lines = [];
+  const name = stepNames[p.t];
+  if (name) lines.push(name);
+  lines.push('第 ' + p.i + ' 步' + (p.d ? '：' + p.d : ''));
+  const extra = [];
+  if (p.o) extra.push('可选');
+  if (STEP_TY[p.ty]) extra.push(STEP_TY[p.ty]);
+  if (extra.length) lines.push(extra.join(' · '));
+  return lines.join('\n');
+}
+// 同一个任务在地图上用同一个颜色：点、连线、外环都是这个色，一眼能认出哪几个点是同一个任务。
+// 色相由任务 id 算出来（同一任务永远同一色，不随刷新变），明度再按 hash 微调，降低两个任务撞色的概率。
+// 不能用 hash 取色：同一张图上三十多个任务，hash 撞色概率很高（实测 31 个任务只分出 27 色，有两个黄几乎一样）。
+// 改成按任务在这张图上的出现顺序取色相：固定步长 137°（与 360 互质，前 31 个一定不重复），
+// 亮度再按下标跳一档，即使色相靠近也能分开。
+function stepTaskColor(idx) {
+  const hue = (idx * 137 + 18) % 360;
+  const light = 60 + (idx % 3) * 7;
+  return 'hsl(' + hue + ' 78% ' + light + '%)';
+}
+// 把箭头三角形摆到线段中点，三角尺寸按屏幕像素算（放大缩小都一样大）
+function placeArrow(arw, per) {
+  const ax = +arw.dataset.ax, ay = +arw.dataset.ay, bx = +arw.dataset.bx, by = +arw.dataset.by;
+  const dx = bx - ax, dy = by - ay, len = Math.hypot(dx, dy) || 1;
+  const ux = dx / len, uy = dy / len;
+  // 屏幕像素 → poi 单位就是 per / view.z，所以下面这两个字面量直接等于「屏幕多少像素」。
+  // 9.4 太小时三角糊在线上看不见，抬到长 20 / 半宽 6.4。
+  const L = 20 * per / view.z, Wd = 6.4 * per / view.z;
+  // 放在 62% 处而不是正中：正中容易和上一个点（半径 8~11px）抢位置
+  const mx = ax + dx * 0.62, my = ay + dy * 0.62;
+  const p1 = (mx + ux * L / 2).toFixed(2) + ',' + (my + uy * L / 2).toFixed(2);
+  const p2 = (mx - ux * L / 2 - uy * Wd).toFixed(2) + ',' + (my - uy * L / 2 + ux * Wd).toFixed(2);
+  const p3 = (mx - ux * L / 2 + uy * Wd).toFixed(2) + ',' + (my - uy * L / 2 - ux * Wd).toFixed(2);
+  arw.setAttribute('points', p1 + ' ' + p2 + ' ' + p3);
+  arw.setAttribute('stroke-width', (1.8 * per / view.z).toFixed(3));
+}
+
+function stepNode(group, ns, colorByTask) {
+  const per = poiPer();
+  const p = group[0];
+  const opt = group.every(x => x.o);
+  const g = document.createElementNS(ns, 'g');
+  g.setAttribute('class', opt ? 's-step s-opt' : 's-step');
+  g.__steps = group;
+  const cx = (p.u * poiW).toFixed(1), cy = (p.v * poiH).toFixed(1);
+  if (p.p && p.p.length > 2) {
+    // 区域框只在屏幕上有一定面积时才画：绝大多数 zone 只有几像素大，画出来就是一团脏点
+    const xs = p.p.map(q => q[0] * poiW), ys = p.p.map(q => q[1] * poiH);
+    const bw = (Math.max.apply(null, xs) - Math.min.apply(null, xs)) / per;
+    const bh = (Math.max.apply(null, ys) - Math.min.apply(null, ys)) / per;
+    if (bw > 16 || bh > 16) {
+      const poly = document.createElementNS(ns, 'polygon');
+      poly.setAttribute('points', p.p.map(pt => (pt[0] * poiW).toFixed(1) + ',' + (pt[1] * poiH).toFixed(1)).join(' '));
+      poly.setAttribute('class', 's-area');
+      poly.setAttribute('stroke-width', (1.4 * per / view.z).toFixed(3));
+      g.append(poly);
+    }
+  }
+  if (group.length > 1) {   // 只有一个步骤时不套外环，画面干净些
+    const halo = document.createElementNS(ns, 'circle');
+    halo.setAttribute('cx', cx); halo.setAttribute('cy', cy);
+    halo.setAttribute('class', 's-halo');
+    halo.dataset.base = '10.5';
+    halo.setAttribute('r', (10.5 * per / view.z).toFixed(3));
+    halo.setAttribute('stroke-width', (1.5 * per / view.z).toFixed(3));
+    if (colorByTask && new Set(group.map(x => x.t)).size === 1) {
+      const col = colorByTask.get(group[0].t);
+      if (col) halo.style.stroke = col;
+    }
+    g.append(halo);
+  }
+  const dot = document.createElementNS(ns, 'circle');
+  dot.setAttribute('cx', cx); dot.setAttribute('cy', cy);
+  dot.setAttribute('class', 's-dot');
+  if (colorByTask && new Set(group.map(x => x.t)).size === 1) {
+    const col = colorByTask.get(group[0].t);
+    if (col) { dot.style.fill = col; dot.style.stroke = '#0b141a'; }
+  }
+  // 圈里放任务首字：单任务一个字，重叠的多任务用「首字+」。
+  // 圆点半径跟着字数走 —— 两个字（猎虎 / 出+）得给到 10.8 屏幕像素才装得下。
+  const tids = [];
+  for (const x of group) if (tids.indexOf(x.t) < 0) tids.push(x.t);
+  const label = tids.length === 1 ? stepLabelOf(tids[0]) : stepLabelOf(tids[0]).slice(0, 1) + '+';
+  const two = label.length > 1;
+  const dr = two ? 10.8 : (group.length > 1 ? 9.4 : 8.2);
+  dot.dataset.base = String(dr);
+  dot.setAttribute('r', (dr * per / view.z).toFixed(3));
+  dot.setAttribute('stroke-width', (1.4 * per / view.z).toFixed(3));
+  g.append(dot);
+  const num = document.createElementNS(ns, 'text');
+  num.setAttribute('x', cx); num.setAttribute('y', cy);
+  num.setAttribute('class', 's-num');
+  num.setAttribute('text-anchor', 'middle');
+  num.setAttribute('dominant-baseline', 'central');
+  const fsBase = two ? 9.6 : 13.0;
+  num.dataset.base = String(fsBase);
+  // 字号写死成 poi 单位（不除 view.z），屏幕大小靠 scale(1/z) 抵消 ——
+  // 之前直接写 fsBase*per/z，放大到 4 倍时字号只剩 3.9 个 poi 单位（≈2px），
+  // Chrome 会给这么小的字做 hinting 取整，再被 viewBox 放大回屏幕，圈里的字就溢出来了。
+  num.setAttribute('font-size', (fsBase * per).toFixed(3));
+  num.setAttribute('transform', 'translate(' + cx + ' ' + cy + ') scale(' + (1 / view.z).toFixed(4) + ') translate(' + (-cx) + ' ' + (-cy) + ')');
+  num.textContent = label;
+  g.append(num);
+  return g;
+}
+
 function renderDots(name) {
   const svg = poiSvg[name];
   if (!svg) return;
+  syncPoiBox();
   if (!layerOn(name)) { svg.replaceChildren(); renderedDots[name] = undefined; return; }
   ensureLoaded(name);
-  const key = mapID + '|' + floorKey;
+  // key 里带上「显示已完成任务」的状态：切换那个开关时点位要整层重画，
+  // 否则 key 没变会直接 return，界面上看不到任何变化。
+  const key = mapID + '|' + floorKey + (layerOn('showdonepoi') ? '|d' : '');
   if (key === renderedDots[name]) return;
   renderedDots[name] = key;
-  const rows = ((poiData[name] || {})[mapID] || []).filter(floorMatch);
+  let rows = ((poiData[name] || {})[mapID] || []).filter(floorMatch);
+  // 已完成的任务不再画点：这两层（任务步骤 / 滢汐任务点）是按「全部任务」生成的，
+  // 不筛的话做完的任务会一直留在图上，看着像没做。需要回看时勾「显示已完成任务的点位」。
+  // doneTasks 声明在下面（1042 行附近），但 renderDots 的所有调用点都在 fetch 回调和
+  // 事件处理里 —— 那时整段脚本已经执行完，取到的是初始化好的 Set，不会踩 TDZ。
+  if (!layerOn('showdonepoi')) {
+    if (name === 'tasksteps') rows = rows.filter(p => !doneTasks.has(p.t));
+    else if (name === 'yxtask') rows = rows.filter(p => !doneTasks.has(p.task));
+  }
   const ns = 'http://www.w3.org/2000/svg';
   const frag = document.createDocumentFragment();
   for (const p of rows) {
+    if (name === 'yxpoi') { frag.append(yxNode(p, ns)); continue; }
+    if (name === 'yxtask') { frag.append(taskNode(p, ns)); continue; }
+    if (name === 'tasksteps') { continue; }   // 单独走下面合并逻辑
     const dot = document.createElementNS(ns, 'circle');
-    dot.setAttribute('cx', (p.u * 100).toFixed(2));
-    dot.setAttribute('cy', (p.v * 100).toFixed(2));
+    dot.setAttribute('cx', (p.u * poiW).toFixed(1));
+    dot.setAttribute('cy', (p.v * poiH).toFixed(1));
     if (name === 'spawns') dot.setAttribute('class', p.t || 'bot');
-    const baseR = POI_R[name] || 0.4;
+    const baseR = POI_R[name] || 3.4;
     dot.dataset.base = String(baseR);
-    dot.setAttribute('r', (baseR / view.z).toFixed(3));
-    dot.setAttribute('stroke-width', (0.1 / view.z).toFixed(3));
+    dot.setAttribute('r', (baseR * poiPer() / view.z).toFixed(3));
+    dot.setAttribute('stroke-width', (1.2 * poiPer() / view.z).toFixed(3));
     const tip = document.createElementNS(ns, 'title');
     tip.textContent = (POI_LABEL[name] || (() => ''))(p.t);
     dot.append(tip);
     frag.append(dot);
   }
+  if (name === 'tasksteps') {
+    // 同一步在同一块区域的多个 zone、以及不同步骤落在同一格，都合成一个点，避免叠成一坨
+    const buckets = new Map();
+    for (const p of rows) {
+      const k = p.u.toFixed(3) + ',' + p.v.toFixed(3);
+      if (!buckets.has(k)) buckets.set(k, []);
+      buckets.get(k).push(p);
+    }
+    // 同一任务在这张图上的点按 k 排序，相邻两点连一段线（k 是 gen-task-steps.py 排好的图内顺序）
+    const byTask = new Map();
+    for (const p of rows) {
+      if (!byTask.has(p.t)) byTask.set(p.t, []);
+      byTask.get(p.t).push(p);
+    }
+    // 圈里放任务首字。首字撞了才升到两个字；两个字还撞（如「化学品 - 4 / 化学品 - 5」）
+    // 就退回单字，靠颜色和悬停卡片区分 —— 三四个字塞不进 19px 的圆。
+    const heads = new Map();
+    for (const tid of byTask.keys()) {
+      const lb = ((stepNames[tid] || '?').trim().slice(0, 1)) || '?';
+      if (!heads.has(lb)) heads.set(lb, []);
+      heads.get(lb).push(tid);
+    }
+    stepLabels = new Map();
+    for (const arr0 of heads.values()) {
+      if (arr0.length === 1) { stepLabels.set(arr0[0], ((stepNames[arr0[0]] || '?').trim().slice(0, 1)) || '?'); continue; }
+      const two = new Map();
+      for (const tid of arr0) {
+        const k2 = (stepNames[tid] || '?').trim().slice(0, 2);
+        if (!two.has(k2)) two.set(k2, []);
+        two.get(k2).push(tid);
+      }
+      for (const [k2, ids] of two) {
+        for (const tid of ids) {
+          stepLabels.set(tid, ids.length === 1 ? k2 : k2.slice(0, 1));
+        }
+      }
+    }
+    const colors = new Map();
+    stepColors = new Map();
+    stepRoutes = [];
+    stepRouteInfo = new Map();
+    let ci = 0;
+    for (const [tid, arr] of byTask) {
+      arr.sort((a, b) => (a.k || 0) - (b.k || 0) || a.i - b.i);
+      colors.set(tid, stepTaskColor(ci++));
+      stepColors.set(tid, colors.get(tid));
+      stepRouteInfo.set(tid, arr);
+      if (arr.length < 2) continue;
+      for (let n = 1; n < arr.length; n++) {
+        const a = arr[n - 1], b = arr[n];
+        stepRoutes.push({t: tid, a: [a.u, a.v], b: [b.u, b.v]});
+      }
+    }
+    // 先画线，再画点：点压在线上面，序号才看得清
+    for (const r of stepRoutes) {
+      const ln = document.createElementNS(ns, 'line');
+      ln.setAttribute('x1', (r.a[0] * poiW).toFixed(1));
+      ln.setAttribute('y1', (r.a[1] * poiH).toFixed(1));
+      ln.setAttribute('x2', (r.b[0] * poiW).toFixed(1));
+      ln.setAttribute('y2', (r.b[1] * poiH).toFixed(1));
+      // 底图上本来就有成片的橙色细线（巡逻路线 / 区域边界），单靠颜色分不出哪条是悬停出来的。
+      // 每条路线先铺一条深色衬线，再把任务色压在上面 —— 悬停时就是「深色描边的亮线」。
+      const cs = document.createElementNS(ns, 'line');
+      cs.setAttribute('x1', (r.a[0] * poiW).toFixed(1));
+      cs.setAttribute('y1', (r.a[1] * poiH).toFixed(1));
+      cs.setAttribute('x2', (r.b[0] * poiW).toFixed(1));
+      cs.setAttribute('y2', (r.b[1] * poiH).toFixed(1));
+      cs.setAttribute('class', 's-route-case');
+      cs.dataset.t = r.t;
+      cs.setAttribute('stroke-width', (2.2 * poiPer() / view.z).toFixed(3));
+      frag.append(cs);
+      ln.setAttribute('class', 's-route');
+      ln.dataset.t = r.t;
+      ln.style.stroke = colors.get(r.t);
+      ln.setAttribute('stroke-width', (2.2 * poiPer() / view.z).toFixed(3));
+      frag.append(ln);
+      // 箭头放在每段的中点，指向下一步 —— 顺序靠它读
+      const arw = document.createElementNS(ns, 'polygon');
+      arw.setAttribute('class', 's-arrow');
+      arw.dataset.t = r.t;
+      arw.dataset.ax = (r.a[0] * poiW).toFixed(2);
+      arw.dataset.ay = (r.a[1] * poiH).toFixed(2);
+      arw.dataset.bx = (r.b[0] * poiW).toFixed(2);
+      arw.dataset.by = (r.b[1] * poiH).toFixed(2);
+      arw.style.fill = colors.get(r.t);
+      placeArrow(arw, poiPer());
+      frag.append(arw);
+    }
+    stepMarkers = [];
+    for (const group of buckets.values()) {
+      const node = stepNode(group, ns, colors);
+      stepMarkers.push({ u: group[0].u, v: group[0].v, steps: group, node });
+      frag.append(node);
+    }
+    stepHoverSig = '';
+    stepPinned = new Set();
+    litTasks = ' ';
+    applyStepLight([]);
+    if (stepTipEl) stepTipEl.hidden = true;
+  }
   svg.replaceChildren(frag);
+  if (name === 'yxpoi') applyYxGroups();
+  applyView();   // 刚铺完的点是按「当前地图宽度」算的，重算一次保证屏幕像素一致
 }
 function countLayer(name) {
   if (name === 'extracts') return (extractData[mapID] || []).filter(pin => pin.image === floorImage).length;
   if (name === 'quests') return document.querySelectorAll('#questPins .qpin').length;
   if (name === 'doors') return (doorData[mapID] || []).filter(floorMatch).length;
   if (name === 'track') return track.filter(p => p.f === floorKey).length;
-  return (poiData[name] && poiData[name][mapID] || []).filter(floorMatch).length;
+  let rows = (poiData[name] && poiData[name][mapID] || []).filter(floorMatch);
+  // 数字必须跟图上画出来的一致：这两层默认剔掉已完成任务，计数就得剔。
+  // 否则左边写 16 个、图上只有 7 个，看着像漏画了。
+  if (!layerOn('showdonepoi')) {
+    if (name === 'tasksteps') rows = rows.filter(p => !doneTasks.has(p.t));
+    else if (name === 'yxtask') rows = rows.filter(p => !doneTasks.has(p.task));
+  }
+  return rows.length;
 }
 function updateCounts() {
   for (const el of document.querySelectorAll('#layerbox .cnt')) {
@@ -245,13 +651,18 @@ for (const box of layerBoxes) {
   box.onchange = () => {
     layerState[box.dataset.layer] = box.checked;
     persistLayers();
-    renderAllLayers();
+    if (box.dataset.layer.startsWith('yx_')) applyYxGroups();
+    else if (box.dataset.layer === 'showdonepoi') refreshPoiLayers();
+    else renderAllLayers();
   };
 }
 const layersAll = document.querySelector('#layersall');
 layersAll.onclick = () => {
-  const allOn = layerBoxes.every(b => b.checked);
-  for (const box of layerBoxes) { box.checked = !allOn; layerState[box.dataset.layer] = !allOn; }
+  // 「全开/全关」只管图层开关，不管 showdonepoi（它是「要不要回看已做完的」，
+  // 和其它图层的默认状态无关；把它算进来会让按钮永远停在「全关」）。
+  const allBoxes = layerBoxes.filter(b => b.dataset.layer !== 'showdonepoi');
+  const allOn = allBoxes.every(b => b.checked);
+  for (const box of allBoxes) { box.checked = !allOn; layerState[box.dataset.layer] = !allOn; }
   layersAll.textContent = allOn ? '全开' : '全关';
   persistLayers();
   renderAllLayers();
@@ -346,14 +757,39 @@ const view = {x: 0, y: 0, z: 1};
 let lastViewMap = null;
 const ZMIN = 1, ZMAX = 12;
 function applyView() {
+  syncPoiBox();
+  if (poiDirty) {
+    poiDirty = false;
+    renderedDoorKey = undefined;
+    for (const k of Object.keys(renderedDots)) renderedDots[k] = undefined;
+    for (const name of Object.keys(poiFiles)) renderDots(name);
+    return;   // renderDots 末尾会再调一次 applyView
+  }
   mapEl.style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.z})`;
   mapEl.style.setProperty('--inv', String(1 / view.z));
-  for (const c of document.querySelectorAll('#loot circle, #caches circle, #spawns circle, #switches circle, #weapons circle, #transits circle')) {
+  const per = poiPer();
+  for (const c of document.querySelectorAll('#loot circle, #caches circle, #spawns circle, #switches circle, #weapons circle, #transits circle, #yxpoi circle, #yxtask circle, #tasksteps circle')) {
     const base = Number(c.dataset.base);
     if (!base) continue;
-    c.setAttribute('r', (base / view.z).toFixed(3));
-    c.setAttribute('stroke-width', (0.1 / view.z).toFixed(3));
+    c.setAttribute('r', (base * per / view.z).toFixed(3));
+    c.setAttribute('stroke-width', (1.2 * per / view.z).toFixed(3));
   }
+  for (const t of document.querySelectorAll('#tasksteps .s-num')) {
+    const base = Number(t.dataset.base) || 9.2;
+    t.setAttribute('font-size', (base * per).toFixed(3));
+    const tx = t.getAttribute('x'), ty = t.getAttribute('y');
+    t.setAttribute('transform', 'translate(' + tx + ' ' + ty + ') scale(' + (1 / view.z).toFixed(4) + ') translate(' + (-tx) + ' ' + (-ty) + ')');
+  }
+  for (const a of document.querySelectorAll('#yxpoi polygon, #yxtask polygon, #tasksteps polygon')) {
+    a.setAttribute('stroke-width', (1.4 * per / view.z).toFixed(3));
+  }
+  for (const ln of document.querySelectorAll('#tasksteps line.s-route')) {
+    ln.setAttribute('stroke-width', (2.2 * per / view.z).toFixed(3));
+  }
+  for (const cs of document.querySelectorAll('#tasksteps line.s-route-case')) {
+    cs.setAttribute('stroke-width', (4.8 * per / view.z).toFixed(3));
+  }
+  for (const aw of document.querySelectorAll('#tasksteps polygon.s-arrow')) placeArrow(aw, per);
 }
 function clampView() {
   const w = screenEl.clientWidth || 1, h = screenEl.clientHeight || 1;
@@ -372,6 +808,15 @@ function zoomAt(cx, cy, factor) {
 function resetView() {
   view.x = 0; view.y = 0; view.z = 1;
   applyView();
+}
+if (typeof ResizeObserver === 'function') {
+  let lastW = 0, lastH = 0;
+  new ResizeObserver(() => {
+    const w = mapEl.clientWidth, h = mapEl.clientHeight;
+    if (w === lastW && h === lastH) return;
+    lastW = w; lastH = h;
+    applyView();
+  }).observe(mapEl);
 }
 screenEl.addEventListener('wheel', e => {
   if (e.target.closest('#floorbar')) return;
@@ -522,6 +967,14 @@ document.querySelector('#asTest').onclick = async () => {
     asNoteSet(data.ok ? '已发送一次截图，切回游戏看是否有新截图生成' : '没有发送：' + (data.reason || '未知原因'));
   } catch (e) {
     asNoteSet('没有发送：' + e);
+  }
+};
+document.querySelector('#openshots').onclick = async () => {
+  try {
+    const r = await fetch('open-screenshots', {method: 'POST'});
+    asNoteSet(r.ok ? '已在资源管理器里打开截图目录' : '打不开：HTTP ' + r.status);
+  } catch (e) {
+    asNoteSet('打不开：' + e);
   }
 };
 asEnabled.onchange = asSave;
@@ -765,10 +1218,22 @@ function finishPrereqs(task) {
     }
   }
 }
+// 任务进度变了以后，点位层要跟着重画：已完成的任务直接从图上撤掉。
+// 只重画 poi 层，不整块 renderAllLayers（撤离点/门那些和进度无关，没必要重算）。
+function refreshPoiLayers() {
+  // 只有这两层会按完成状态筛点，别把 loot / spawns 那些几百个点也重算一遍。
+  for (const name of ['tasksteps', 'yxtask']) {
+    if (!poiData[name]) continue;
+    renderedDots[name] = undefined;
+    renderDots(name);
+  }
+  updateCounts();
+}
 function commitTasks() {
   taskSig = '';
   persistTasks();
   renderTasks();
+  refreshPoiLayers();
   routeTickSoon();
   if (cardTaskId && !taskCard.hidden) {
     const task = taskIndex.get(cardTaskId);
@@ -1838,7 +2303,7 @@ function renderQuestMarks() {
     const seenFloors = new Set();
     for (const zone of there) {
       const polygon = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
-      polygon.setAttribute('points', zone.poly.map(([u, v]) => (u * 100).toFixed(2) + ',' + (v * 100).toFixed(2)).join(' '));
+      polygon.setAttribute('points', zone.poly.map(([u, v]) => (u * poiW).toFixed(1) + ',' + (v * poiH).toFixed(1)).join(' '));
       polygon.setAttribute('fill', 'none');
       polygon.setAttribute('stroke', color);
       polygon.setAttribute('stroke-opacity', '0.16');
@@ -1861,7 +2326,7 @@ function renderQuestMarks() {
     for (const zone of here) {
       const badgeNow = !questPins.querySelector('.qpin:not(.off)[data-task="' + task.id + '"]');
       const polygon = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
-      polygon.setAttribute('points', zone.poly.map(([u, v]) => (u * 100).toFixed(2) + ',' + (v * 100).toFixed(2)).join(' '));
+      polygon.setAttribute('points', zone.poly.map(([u, v]) => (u * poiW).toFixed(1) + ',' + (v * poiH).toFixed(1)).join(' '));
       polygon.setAttribute('fill', color + '22');
       polygon.setAttribute('stroke', color);
       polygon.setAttribute('stroke-width', '1.8');
@@ -2140,6 +2605,9 @@ function applyTaskState(d) {
   taskStateReady = true;
   taskSig = '';
   renderTasks();
+  // 截图自动同步、手机端改的进度都从这里进来：点位层也要跟着撤掉已完成的任务。
+  // 万一点位层还没就绪（数据没加载、DOM 还没铺完），这里失败也不能影响任务列表刷新。
+  try { refreshPoiLayers(); } catch (_) {}
 }
 function pollTaskState() {
   if (statePollBusy || savingNow || saveTimer) return;
@@ -2251,7 +2719,7 @@ function render(position, message, folder = '', map = {}, id = '') {
   title.textContent = map.Title ? '塔科夫 · ' + map.Title + (map.Name ? ' · ' + map.Name : '') : '塔科夫 · 自动切图';
   showBase(map);
   if (map.Image) screenEl.style.width =
-    `min(100%, calc((100vh - 195px) * ${map.Width / map.Height}))`;
+    `min(100%, calc((100vh - 150px) * ${map.Width / map.Height}))`;
   const off = position && (position.U < 0 || position.U > 1 || position.V < 0 || position.V > 1);
   if (position) marker.removeAttribute('hidden');
   else marker.setAttribute('hidden', '');
@@ -2332,7 +2800,7 @@ function drawOverlay() {
     const pts = track.filter(p => p.f === floorKey);
     if (pts.length > 1) {
       overlaySvg.append(svgEl('polyline', {
-        points: pts.map(p => (p.u * 100).toFixed(2) + ',' + (p.v * 100).toFixed(2)).join(' '),
+        points: pts.map(p => (p.u * poiW).toFixed(1) + ',' + (p.v * poiH).toFixed(1)).join(' '),
         fill: 'none', stroke: '#ff9a6b', 'stroke-width': '2', 'stroke-opacity': '0.7',
         'stroke-linejoin': 'round', 'stroke-linecap': 'round', 'vector-effect': 'non-scaling-stroke'}));
     }
@@ -2341,8 +2809,8 @@ function drawOverlay() {
   if (guideTo && lastPosition) {
     const a = {u: lastPosition.U, v: lastPosition.V}, b = guideTo;
     overlaySvg.append(svgEl('line', {
-      x1: (a.u * 100).toFixed(2), y1: (a.v * 100).toFixed(2),
-      x2: (b.u * 100).toFixed(2), y2: (b.v * 100).toFixed(2),
+      x1: (a.u * poiW).toFixed(1), y1: (a.v * poiH).toFixed(1),
+      x2: (b.u * poiW).toFixed(1), y2: (b.v * poiH).toFixed(1),
       stroke: '#ffd166', 'stroke-width': '2', 'stroke-dasharray': '5 4',
       'vector-effect': 'non-scaling-stroke', opacity: '0.95'}));
     addLabel((a.u + b.u) / 2, (a.v + b.v) / 2, fmtM(metersBetween(currentMapObj, a, b)));
@@ -2351,22 +2819,22 @@ function drawOverlay() {
   if (hoverSwitch) {
     const a = hoverSwitch.from, s = hoverSwitch.sw;
     overlaySvg.append(svgEl('line', {
-      x1: (a.u * 100).toFixed(2), y1: (a.v * 100).toFixed(2),
-      x2: (s.u * 100).toFixed(2), y2: (s.v * 100).toFixed(2),
+      x1: (a.u * poiW).toFixed(1), y1: (a.v * poiH).toFixed(1),
+      x2: (s.u * poiW).toFixed(1), y2: (s.v * poiH).toFixed(1),
       stroke: '#ffd166', 'stroke-width': '1.6', 'stroke-dasharray': '4 4',
       'vector-effect': 'non-scaling-stroke', opacity: '0.85'}));
     overlaySvg.append(svgEl('circle', {
-      cx: (s.u * 100).toFixed(2), cy: (s.v * 100).toFixed(2), r: '1.1',
+      cx: (s.u * poiW).toFixed(1), cy: (s.v * poiH).toFixed(1), r: (5.6 * poiPer() / view.z).toFixed(2),
       fill: '#ffd166', 'fill-opacity': '0.9', stroke: '#3a2a06', 'stroke-width': '0.2'}));
     addLabel(s.u, s.v + 0.022, s.n + ' · ' + fmtM(metersBetween(currentMapObj, a, s)));
   }
   // 测距
   if (measurePts.length) {
     overlaySvg.append(svgEl('polyline', {
-      points: measurePts.map(p => (p.u * 100).toFixed(2) + ',' + (p.v * 100).toFixed(2)).join(' '),
+      points: measurePts.map(p => (p.u * poiW).toFixed(1) + ',' + (p.v * poiH).toFixed(1)).join(' '),
       fill: 'none', stroke: '#5cc9f5', 'stroke-width': '2', 'vector-effect': 'non-scaling-stroke'}));
     for (const p of measurePts) overlaySvg.append(svgEl('circle', {
-      cx: (p.u * 100).toFixed(2), cy: (p.v * 100).toFixed(2), r: '0.8', fill: '#5cc9f5'}));
+      cx: (p.u * poiW).toFixed(1), cy: (p.v * poiH).toFixed(1), r: (4.0 * poiPer() / view.z).toFixed(2), fill: '#5cc9f5'}));
     if (measurePts.length === 2) {
       addLabel((measurePts[0].u + measurePts[1].u) / 2, (measurePts[0].v + measurePts[1].v) / 2,
         fmtM(metersBetween(currentMapObj, measurePts[0], measurePts[1])));
@@ -3465,3 +3933,341 @@ if (location.hostname === '127.0.0.1') {
     }
   }).catch(() => {});
 }
+
+// ===== 显示器伽马 =====
+// 后端只改显示器查找表（gdi32 SetDeviceGammaRamp），这里只负责发参数和显示状态。
+(function () {
+  const box = document.querySelector('#gpresets');
+  const status = document.querySelector('#gstatus');
+  const hotkey = document.querySelector('#gHotkey');
+  if (!box || !status) return;
+  const sliders = {
+    gamma: document.querySelector('#gGamma'),
+    brightness: document.querySelector('#gBrightness'),
+    contrast: document.querySelector('#gContrast'),
+    temperature: document.querySelector('#gTemperature'),
+  };
+  const labels = {
+    gamma: document.querySelector('#gGammaVal'),
+    brightness: document.querySelector('#gBrightnessVal'),
+    contrast: document.querySelector('#gContrastVal'),
+    temperature: document.querySelector('#gTemperatureVal'),
+  };
+  let state = null;
+
+  function showLabels() {
+    for (const key of Object.keys(labels)) {
+      if (labels[key] && sliders[key]) labels[key].textContent = (Number(sliders[key].value) / 100).toFixed(2);
+    }
+  }
+
+  function showSliders() {
+    const p = (state && state.params) || {};
+    const values = {
+      gamma: Math.round((p.gamma === undefined ? 1 : p.gamma) * 100),
+      brightness: Math.round((p.brightness === undefined ? 0 : p.brightness) * 100),
+      contrast: Math.round((p.contrast === undefined ? 1 : p.contrast) * 100),
+      temperature: Math.round((p.temperature === undefined ? 0 : p.temperature) * 100),
+    };
+    for (const key of Object.keys(sliders)) {
+      if (sliders[key]) sliders[key].value = String(values[key]);
+    }
+    showLabels();
+  }
+
+  function render() {
+    if (!state) return;
+    box.innerHTML = '';
+    for (const preset of state.presets || []) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = preset.name;
+      b.title = preset.note || '';
+      if (state.preset === preset.id) b.classList.add('on');
+      b.onclick = () => apply({preset: preset.id});
+      box.append(b);
+    }
+    if (hotkey) hotkey.checked = !!state.hotkeys;
+    status.classList.remove('bad');
+    if (state.error) {
+      status.textContent = '失败：' + state.error;
+      status.classList.add('bad');
+    } else if (state.applied) {
+      status.textContent = '已应用 · ' + state.monitors + ' 台显示器' + (state.preset === 'custom' ? '（手动调）' : '');
+    } else {
+      status.textContent = '未修改（显示器还是原始设置）';
+    }
+  }
+
+  function take(payload) {
+    if (!payload) return;
+    state = payload.state ? payload.state : payload;
+    if (sliders.gamma) showSliders();
+    render();
+    if (payload.state && payload.message) {
+      status.textContent = payload.message;
+      status.classList.add('bad');
+    }
+  }
+
+  async function load() {
+    try {
+      const res = await fetch('gamma', {cache: 'no-store'});
+      if (res.ok) take(await res.json());
+    } catch (e) {}
+  }
+
+  async function apply(body) {
+    try {
+      const res = await fetch('gamma/apply', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(body),
+      });
+      take(await res.json());
+    } catch (e) {}
+    load();
+  }
+
+  async function reset() {
+    try {
+      const res = await fetch('gamma/reset', {method: 'POST'});
+      if (res.ok) take(await res.json());
+    } catch (e) {}
+    load();
+  }
+
+  const applyBtn = document.querySelector('#gApply');
+  if (applyBtn) applyBtn.onclick = () => apply({
+    params: {
+      gamma: Number(sliders.gamma.value) / 100,
+      brightness: Number(sliders.brightness.value) / 100,
+      contrast: Number(sliders.contrast.value) / 100,
+      temperature: Number(sliders.temperature.value) / 100,
+    },
+  });
+  const resetBtn = document.querySelector('#gReset');
+  if (resetBtn) resetBtn.onclick = reset;
+  for (const key of Object.keys(sliders)) {
+    if (sliders[key]) sliders[key].oninput = showLabels;
+  }
+  if (hotkey) hotkey.onchange = async () => {
+    try {
+      const res = await fetch('gamma/hotkey', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({enabled: hotkey.checked}),
+      });
+      if (res.ok) take(await res.json());
+    } catch (e) {}
+  };
+  load();
+  // 任务步骤的悬停卡片：这一步的文字 + 实拍攻略图（guide-images/，gen-task-steps.py 按文字匹配出的 g 字段）
+stepTipEl = document.getElementById('stepTip');
+function stepTipPlace(ev) {
+  if (!stepTipEl) return;
+  const w = stepTipEl.offsetWidth, h = stepTipEl.offsetHeight;
+  let x = ev.clientX + 18, y = ev.clientY + 16;
+  if (x + w > innerWidth - 10) x = ev.clientX - w - 16;
+  if (y + h > innerHeight - 10) y = Math.max(10, innerHeight - h - 10);
+  stepTipEl.style.left = x + 'px';
+  stepTipEl.style.top = y + 'px';
+}
+function stepTipShow(g, ev) {
+  const group = g.__steps || (g.__p ? [g.__p] : []);
+  if (!group.length || !stepTipEl) return;
+  stepTipEl.replaceChildren();
+
+  // 按任务分组：重叠时这里会同时出现好几个任务的步骤，混在一起看不清是谁的
+  const byTask = new Map();
+  for (const p of group) {
+    if (!byTask.has(p.t)) byTask.set(p.t, []);
+    byTask.get(p.t).push(p);
+  }
+  const head = document.createElement('div');
+  head.className = 'st-head';
+  const names = [...byTask.keys()].map(id => stepNames[id] || '任务');
+  if (names.length === 1) {
+    const sw = document.createElement('i');
+    sw.className = 'st-swatch';
+    sw.style.background = stepColorOf([...byTask.keys()][0]);
+    head.append(sw);
+    head.append(document.createTextNode(names[0]));
+  } else {
+    head.textContent = names.length + ' 个任务重叠';
+  }
+  stepTipEl.append(head);
+  if (names.length > 1) {
+    const sub = document.createElement('div');
+    sub.className = 'st-meta';
+    sub.textContent = names.join(' · ');
+    stepTipEl.append(sub);
+  }
+
+  const LIMIT = 6;
+  let shown = 0;
+  const pics = [];
+  for (const [tid, steps] of byTask) {
+    if (shown >= LIMIT) break;
+    if (byTask.size > 1) {
+      const h = document.createElement('div');
+      h.className = 'st-task';
+      const sw = document.createElement('i');
+      sw.className = 'st-swatch';
+      sw.style.background = stepColorOf(tid);
+      h.append(sw);
+      h.append(document.createTextNode(stepNames[tid] || '任务'));
+      stepTipEl.append(h);
+    }
+    for (const p of steps) {
+      if (shown >= LIMIT) break;
+      shown++;
+      const body = document.createElement('div');
+      body.className = 'st-step';
+      const seq = p.k && p.tt ? ' · 本图第 ' + p.k + '/' + p.tt + ' 个点' : '';
+      body.textContent = '第 ' + p.i + ' 步' + (p.d ? '：' + p.d : '') + seq;
+      stepTipEl.append(body);
+      const meta = [];
+      if (p.o) meta.push('可选');
+      if (STEP_TY[p.ty]) meta.push(STEP_TY[p.ty]);
+      if (meta.length) {
+        const m = document.createElement('div');
+        m.className = 'st-meta';
+        m.textContent = meta.join(' · ');
+        stepTipEl.append(m);
+      }
+      if (p.g && pics.indexOf(p.g) < 0) pics.push(p.g);
+    }
+  }
+  if (group.length > shown) {
+    const more = document.createElement('div');
+    more.className = 'st-meta';
+    more.textContent = '这里还有 ' + (group.length - shown) + ' 步（放大地图再指一次能看全）';
+    stepTipEl.append(more);
+  }
+  // 图最多两张，且同一张不重复贴；多出来的收成一行字
+  for (const src of pics.slice(0, 2)) {
+    const img = document.createElement('img');
+    img.src = 'guide-images/' + src;
+    img.alt = '';
+    img.decoding = 'async';
+    stepTipEl.append(img);
+  }
+  if (pics.length > 2) {
+    const rest = document.createElement('div');
+    rest.className = 'st-meta';
+    rest.textContent = '另有 ' + (pics.length - 2) + ' 张攻略图（任务树里能看全）';
+    stepTipEl.append(rest);
+  }
+  stepTipEl.hidden = false;
+  stepTipPlace(ev);
+}
+
+// 任务步骤的悬停：不再靠 DOM 命中（几个点挨在一起时，鼠标一动就在两个 <g> 之间跳，
+// 卡片会闪、内容会来回换），改成按屏幕距离找「鼠标附近的所有标记」，把它们合起来显示。
+(function bindStepTip() {
+  const svg = poiSvg.tasksteps;
+  if (!svg || !stepTipEl) return;
+  const HOVER_PX = 13;      // 鼠标离点这么近就算指到它
+  let hideTimer = 0;
+
+  function markersNear(ev) {
+    const ctm = svg.getScreenCTM();
+    if (!ctm || !stepMarkers.length) return [];
+    const pt = svg.createSVGPoint();
+    pt.x = ev.clientX; pt.y = ev.clientY;
+    const loc = pt.matrixTransform(ctm.inverse());
+    const u = loc.x / poiW, v = loc.y / poiH;
+    const per = poiPer();
+    // 屏幕 15px 折算成归一化坐标里的半径（横竖分开，图不是正方形）
+    const ru = HOVER_PX * per / Math.max(view.z, 0.0001) / poiW;
+    const rv = HOVER_PX * per / Math.max(view.z, 0.0001) / poiH;
+    if (u < -0.05 || u > 1.05 || v < -0.05 || v > 1.05) return [];
+    const hits = [];
+    for (const m of stepMarkers) {
+      const du = (m.u - u) / (ru || 1e-9);
+      const dv = (m.v - v) / (rv || 1e-9);
+      if (du * du + dv * dv <= 1) hits.push(m);
+    }
+    return hits;
+  }
+
+  // 锁定优先：锁了就只亮锁定的任务，否则跟着鼠标走
+  let hoverTasks = [];
+  function refreshLight() {
+    applyStepLight(stepPinned.size ? [...stepPinned] : hoverTasks);
+  }
+
+  function onMove(ev) {
+    if (ev.pointerType === 'touch') return;
+    const hits = markersNear(ev);
+    if (!hits.length) {
+      if (stepHoverSig) {
+        stepHoverSig = '';
+        hoverTasks = [];
+        refreshLight();
+        clearTimeout(hideTimer);
+        hideTimer = setTimeout(() => { stepTipEl.hidden = true; }, 90);
+      }
+      return;
+    }
+    clearTimeout(hideTimer);
+    // 把附近所有标记的步骤摊平、去重（同一个 (任务,步号,坐标) 只留一条）
+    const seen = new Set();
+    const group = [];
+    for (const m of hits) {
+      for (const s of m.steps) {
+        const k = s.t + '|' + s.i + '|' + s.u + '|' + s.v;
+        if (seen.has(k)) continue;
+        seen.add(k);
+        group.push(s);
+      }
+    }
+    hoverTasks = [...new Set(group.map(s => s.t))];
+    refreshLight();
+    const sig = group.map(s => s.t + ':' + s.i).join(',');
+    if (sig !== stepHoverSig) {
+      stepHoverSig = sig;
+      stepTipShow({ __steps: group }, ev);
+    } else {
+      stepTipPlace(ev);
+    }
+  }
+
+  // 挂 document 而不是 svg：地图 svg 是 pointer-events:none（鼠标要能漏给底图拖动），
+  // 只在 g 上 auto 的话，指针一离开那个 <g> 就立刻 pointerleave，卡片刚出现就被收掉。
+  // 改成全局监听 + 自己算距离，命中与否跟 DOM 命中测试无关。
+  let queued = false;
+  let lastEv = null;
+  document.addEventListener('pointermove', ev => {
+    lastEv = ev;
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(() => { queued = false; if (lastEv) onMove(lastEv); });
+  }, { passive: true });
+  // 指针离开窗口就收掉
+  document.addEventListener('pointerleave', () => { stepHoverSig = ''; hoverTasks = []; refreshLight(); stepTipEl.hidden = true; });
+  window.addEventListener('blur', () => { stepHoverSig = ''; hoverTasks = []; refreshLight(); stepTipEl.hidden = true; });
+
+  // 点一下点：锁定这个任务的整条路线（不需要一直指着）；点空白处解锁。
+  // 拖地图不算点击：按下到抬起位移超过 5px 就当拖拽。
+  let downPt = null;
+  document.addEventListener('pointerdown', ev => { downPt = {x: ev.clientX, y: ev.clientY}; }, {passive: true});
+  document.addEventListener('pointerup', ev => {
+    if (!downPt) return;
+    const moved = Math.hypot(ev.clientX - downPt.x, ev.clientY - downPt.y);
+    downPt = null;
+    if (moved > 5) return;
+    const hits = markersNear(ev);
+    if (!hits.length) {
+      if (stepPinned.size) { stepPinned = new Set(); refreshLight(); }
+      return;
+    }
+    const tids = [...new Set(hits.flatMap(m => (m.steps || []).map(x => x.t)))];
+    const same = tids.length === stepPinned.size && tids.every(t => stepPinned.has(t));
+    stepPinned = same ? new Set() : new Set(tids);
+    refreshLight();
+  }, {passive: true});
+})();
+setInterval(load, 8000);
+})();

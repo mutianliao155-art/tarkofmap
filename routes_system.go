@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"os/exec"
 	"strings"
 	"time"
 )
@@ -23,6 +24,8 @@ func registerSystemRoutes(mux *http.ServeMux, env *appEnv) {
 			w.WriteHeader(204)
 			go func() {
 				time.Sleep(200 * time.Millisecond)
+				// os.Exit 不会跑 main 里的 defer，显示器得在这里先还原。
+				gammaShutdown()
 				os.Exit(0)
 			}()
 		})
@@ -38,6 +41,29 @@ func registerSystemRoutes(mux *http.ServeMux, env *appEnv) {
 			logEvent("open external %s", u)
 			if err := openExternalURL(u); err != nil {
 				logEvent("open external failed: %v", err)
+				http.Error(w, err.Error(), 500)
+				return
+			}
+			w.WriteHeader(204)
+		})
+	}
+	// 打开截图目录：旧截图一天几十 GB，手动清的时候用它直接跳过去。
+	if !env.mobile {
+		mux.HandleFunc("POST /open-screenshots", func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Origin") != "" && r.Header.Get("Origin") != "http://"+r.Host {
+				http.Error(w, "Invalid origin", 403)
+				return
+			}
+			dir := env.folder
+			st, err := os.Stat(dir)
+			if err != nil || !st.IsDir() {
+				logEvent("open screenshots failed: %v", err)
+				http.Error(w, "screenshots folder not found", 404)
+				return
+			}
+			logEvent("open screenshots %s", dir)
+			if err := hideWindow(exec.Command("explorer.exe", dir)).Start(); err != nil {
+				logEvent("open screenshots failed: %v", err)
 				http.Error(w, err.Error(), 500)
 				return
 			}
@@ -224,4 +250,17 @@ func registerSystemRoutes(mux *http.ServeMux, env *appEnv) {
 		}
 		json.NewEncoder(w).Encode(cleanShotNow(env.folder, true))
 	})
+	// 版本号：页面右上角、以及「数据」页里的排查信息都从这里取。
+	// 不 embed 进 HTML，是因为同一个 exe 可能被换成不同版本，页面不该跟着缓存跑偏。
+	mux.HandleFunc("/app-version", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		json.NewEncoder(w).Encode(map[string]string{
+			"name":    appName,
+			"version": appVersion,
+			"build":   buildStamp,
+			"line":    versionLine(),
+		})
+	})
+	registerGammaRoutes(mux, env)
 }
