@@ -130,6 +130,14 @@ if (-not $SkipDeploy) {
         New-Item -ItemType Directory -Force -Path (Split-Path $bak) | Out-Null
         Copy-Item $tgt $bak -Force
         Write-Host "  已备份 $(Split-Path $bak -Leaf)"
+        # 只留最近 3 个历史 exe（AGENTS.md 约定；此前漏实现，backup/ 曾堆到 2.3 GB）
+        $hist = @(Get-ChildItem -LiteralPath (Split-Path $bak) -Filter 'TarkovLocalMap.exe.*' -File |
+                  Sort-Object Name)
+        if ($hist.Count -gt 3) {
+            $drop = @($hist)[0..($hist.Count - 4)]
+            $drop | Remove-Item -Force
+            Write-Host "  已清理旧备份 $($drop.Count) 个，保留最近 3 个"
+        }
     }
     Copy-Item $out $tgt -Force
     Start-Process -FilePath $tgt -WorkingDirectory $W

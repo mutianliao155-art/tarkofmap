@@ -13,6 +13,7 @@ var (
 	procMessageBoxW  = user32.NewProc("MessageBoxW")
 	kernel32         = syscall.NewLazyDLL("kernel32.dll")
 	procCreateMutexW = kernel32.NewProc("CreateMutexW")
+	ntdll            = syscall.NewLazyDLL("ntdll.dll")
 	instanceMutex    uintptr
 )
 

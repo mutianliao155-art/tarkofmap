@@ -1,0 +1,11 @@
+{
+  "name": "塔科夫行动面板",
+  "short_name": "行动面板",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#0d1114",
+  "theme_color": "#0d1114",
+  "lang": "zh-CN"
+}

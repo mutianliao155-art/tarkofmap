@@ -1,0 +1,677 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1">
+<meta name="theme-color" content="#0d1114">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="mobile-web-app-capable" content="yes">
+<title>行动面板</title>
+<style>
+  :root {
+    --bg: #0d1114;
+    --panel: #151b20;
+    --panel2: #1b2229;
+    --line: #263038;
+    --text: #e6edf3;
+    --dim: #8d9aa5;
+    --hand: #ff5a5f;
+    --keep: #4ade80;
+    --drop: #8d9aa5;
+    --accent: #f0b429;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 16px; line-height: 1.45;
+    -webkit-text-size-adjust: 100%;
+    overscroll-behavior-y: contain;
+  }
+  body { padding-bottom: calc(64px + env(safe-area-inset-bottom)); }
+  header {
+    position: sticky; top: 0; z-index: 20;
+    background: rgba(13,17,20,.94); backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--line);
+    padding: calc(8px + env(safe-area-inset-top)) 12px 8px;
+  }
+  .hrow { display: flex; align-items: center; gap: 8px; }
+  .mapname { font-size: 17px; font-weight: 700; letter-spacing: .5px; }
+  .raid { font-size: 12px; color: var(--dim); margin-top: 2px; }
+  .spacer { flex: 1; }
+  .pill {
+    font-size: 12px; padding: 3px 9px; border-radius: 999px;
+    background: var(--panel2); color: var(--dim); border: 1px solid var(--line);
+  }
+  .pill.live { color: #ffd9a0; border-color: #4a3a1a; background: #241c0d; }
+  button { font-family: inherit; font-size: 15px; color: var(--text); border: 0; background: none; }
+  .btn {
+    background: var(--panel2); border: 1px solid var(--line); border-radius: 10px;
+    padding: 10px 14px; min-height: 44px; font-weight: 600;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    touch-action: manipulation;
+  }
+  .btn:active { transform: scale(.97); }
+  .btn.primary { background: #2b2415; border-color: #5a4a20; color: #ffd9a0; }
+  .btn.go { background: #16321f; border-color: #2f6b41; color: #b6f0c6; }
+  .btn.sm { min-height: 34px; padding: 6px 10px; font-size: 13px; border-radius: 8px; }
+  main { padding: 12px 12px 20px; }
+  section { margin-bottom: 18px; }
+  .sec-title {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 13px; color: var(--dim); letter-spacing: 1px; margin: 0 0 8px 2px;
+  }
+  .sec-title b { color: var(--text); font-size: 14px; letter-spacing: 0; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+  .row { display: flex; align-items: center; gap: 10px; padding: 12px; border-bottom: 1px solid var(--line); }
+  img.ico { width: 34px; height: 34px; border-radius: 6px; object-fit: contain; background: rgba(255,255,255,.04); flex: none; }
+  .row:last-child { border-bottom: 0; }
+  .row.tap:active { background: var(--panel2); }
+  /* 短条目用流式小块，不占整行 */
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px; }
+  .chip {
+    display: flex; align-items: center; gap: 6px; padding: 5px 8px 5px 6px;
+    background: var(--panel2); border: 1px solid var(--line); border-radius: 10px;
+    max-width: 100%; min-height: 40px;
+  }
+  .chip:active { border-color: #3a4650; }
+  .chip img { width: 24px; height: 24px; border-radius: 5px; object-fit: contain; background: rgba(255,255,255,.04); flex: none; }
+  .chip .nm2 { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 42vw; }
+  .chip .cnt { font-size: 13px; color: var(--text); opacity: .85; flex: none; }
+  .chip.done { opacity: .45; }
+  .chip.done .nm2 { text-decoration: line-through; }
+  .chip .btn.plus { min-height: 28px; padding: 2px 8px; font-size: 15px; border-radius: 8px; margin-left: 2px; }
+  .grow { flex: 1; min-width: 0; }
+  .nm { font-size: 16px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .nm.done { color: var(--dim); text-decoration: line-through; }
+  .sub { font-size: 12px; color: var(--dim); margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tag {
+    font-size: 11px; padding: 2px 7px; border-radius: 6px; white-space: nowrap;
+    background: var(--panel2); border: 1px solid var(--line); color: var(--dim);
+  }
+  .tag.fir { color: #ffd9a0; border-color: #5a4a20; background: #241c0d; }
+  .tag.hand { color: var(--hand); border-color: #5a2124; background: #2a1416; }
+  .tag.keep { color: var(--keep); border-color: #22543a; background: #12251a; }
+  .tag.drop { color: var(--drop); }
+  .check {
+    width: 26px; height: 26px; border-radius: 8px; border: 1.5px solid var(--line);
+    display: flex; align-items: center; justify-content: center; font-size: 15px; color: transparent;
+    flex: 0 0 auto;
+  }
+  .check.on { background: #16321f; border-color: #2f6b41; color: #b6f0c6; }
+  .trow {
+    display: flex; align-items: center; gap: 8px; padding: 11px 12px;
+    border-bottom: 1px solid var(--line);
+  }
+  .trow:last-child { border-bottom: 0; }
+  .trow:active { background: var(--panel2); }
+  .trow .tnm { font-size: 15px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; }
+  .trow .tmeta { font-size: 12px; color: var(--dim); margin-left: auto; white-space: nowrap; flex: none; }
+  .empty { padding: 22px 12px; text-align: center; color: var(--dim); font-size: 14px; }
+  .card.isempty { background: transparent; border-color: transparent; }
+  .card.isempty .empty { padding: 4px 2px 8px; text-align: left; font-size: 13px; opacity: .7; }
+  /* 该捡：分类筛选 */
+  .picktabs { display: flex; gap: 6px; padding: 0 2px 8px; overflow-x: auto; }
+  .ptab {
+    flex: none; font-size: 13px; padding: 5px 11px; border-radius: 999px;
+    background: var(--panel2); border: 1px solid var(--line); color: var(--dim);
+  }
+  .ptab.on { background: #2b2415; border-color: #5a4a20; color: #ffd9a0; }
+  .pgroup { flex: 0 0 100%; font-size: 12px; color: var(--dim); padding: 10px 4px 2px; letter-spacing: .5px; }
+  /* 任务 */
+  .task-head { display: flex; align-items: baseline; gap: 8px; }
+  .task-head .nm { font-size: 16px; }
+  .detail {
+    position: fixed; inset: 0; z-index: 40; background: var(--bg);
+    overflow-y: auto; -webkit-overflow-scrolling: touch;
+    padding-bottom: calc(20px + env(safe-area-inset-bottom));
+    display: none;
+  }
+  .detail.show { display: block; }
+  .detail header { position: sticky; }
+  .goal { padding: 10px 12px; border-bottom: 1px solid var(--line); }
+  .goal .t { font-size: 15px; }
+  .goal .tip { font-size: 13px; color: var(--dim); margin-top: 4px; }
+  .shots { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; padding: 10px 12px; }
+  /* 目标下的图跟着目标走：一列铺满，缩略图这么小的字手机上根本看不清 */
+  .goal .shots { grid-template-columns: 1fr; padding: 8px 0 0; }
+  .shots img { width: 100%; border-radius: 10px; border: 1px solid var(--line); background: #000; cursor: zoom-in; }
+  /* 点图全屏看：手机上攻略图字很小，不放大等于没有 */
+  #zoom { position: fixed; inset: 0; z-index: 90; background: #000; display: none; overflow: auto; -webkit-overflow-scrolling: touch; }
+  #zoom.on { display: flex; align-items: center; justify-content: center; }
+  #zoom img { max-width: 100%; max-height: 100%; object-fit: contain; }
+  #zoom .zclose { position: fixed; right: 14px; top: max(env(safe-area-inset-top), 14px); z-index: 91;
+    width: 40px; height: 40px; border-radius: 50%; background: rgba(30,36,40,.9); border: 1px solid var(--line);
+    color: #fff; font-size: 20px; line-height: 1; }
+  .point { padding: 10px 12px; border-bottom: 1px solid var(--line); }
+  .point .floor { font-size: 12px; color: var(--accent); }
+  /* 拿到什么 */
+  .searchwrap { position: relative; margin-bottom: 12px; }
+  input[type=search] {
+    width: 100%; padding: 13px 14px; font-size: 16px; color: var(--text);
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+    outline: none; -webkit-appearance: none;
+  }
+  input[type=search]::placeholder { color: #5f6b75; }
+  .vcard { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px; margin-bottom: 10px; }
+  .vhead { display: flex; align-items: center; gap: 10px; }
+  .vhead img { width: 42px; height: 42px; border-radius: 8px; background: #0a0e11; object-fit: contain; flex: 0 0 auto; }
+  .vname { font-size: 17px; font-weight: 700; }
+  /* OCR 原文：认错的时候能分清是读歪了还是匹配错了 */
+  .otext { font-size: 12px; color: var(--dim); opacity: .75; margin-top: 3px; word-break: break-all; }
+  .verdict { font-size: 15px; font-weight: 700; margin-top: 6px; }
+  .verdict.hand { color: var(--hand); }
+  .verdict.keep { color: var(--keep); }
+  .verdict.drop { color: var(--drop); }
+  .reason { font-size: 13px; color: var(--dim); margin-top: 4px; }
+  .vacts { display: flex; gap: 8px; margin-top: 10px; }
+  /* 底部 tab */
+  nav {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 30;
+    display: flex; background: rgba(13,17,20,.96); backdrop-filter: blur(10px);
+    border-top: 1px solid var(--line);
+    padding-bottom: max(env(safe-area-inset-bottom), 8px);
+  }
+  nav button {
+    flex: 1; padding: 10px 0 9px; font-size: 12px; color: var(--dim);
+    display: flex; flex-direction: column; align-items: center; gap: 3px;
+  }
+  nav button.on { color: var(--accent); }
+  nav .ico { font-size: 18px; line-height: 1; }
+  .banner {
+    margin: 10px 12px 0; padding: 10px 12px; border-radius: 10px; font-size: 13px;
+    background: #241c0d; border: 1px solid #5a4a20; color: #ffd9a0;
+  }
+  .snap-out { margin: 0 12px; }
+  .spin { animation: spin 1s linear infinite; display: inline-block; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<header>
+  <div class="hrow">
+    <button class="btn sm" id="backBtn" style="display:none;flex:none">‹</button>
+    <div class="grow">
+      <div class="mapname" id="mapname">…</div>
+      <div class="raid" id="raidline">正在读这一局</div>
+    </div>
+    <span class="pill" id="raidPill">—</span>
+  </div>
+  <div class="hrow" style="margin-top:8px">
+    <button class="btn primary grow" id="snapBtn">📷 抓一张 · 看拿到什么</button>
+    <button class="btn sm" id="fsBtn" title="全屏">⤢</button>
+  </div>
+</header>
+
+<main>
+  <!-- 本局 -->
+  <div id="tab-board">
+    <div id="banner" class="banner" style="display:none"></div>
+    <div id="snapOut" class="snap-out"></div>
+    <section>
+      <div class="sec-title"><b>必带</b><span id="bringCount"></span></div>
+      <div class="card" id="bringList"></div>
+    </section>
+    <section>
+      <div class="sec-title"><b>要找</b><span id="needCount"></span></div>
+      <div class="card" id="needList"></div>
+    </section>
+    <section>
+      <div class="sec-title"><b>回城交</b><span id="turnCount"></span></div>
+      <div class="card" id="turnList"></div>
+    </section>
+    <section>
+      <div class="sec-title"><b>该捡</b><span id="pickCount"></span></div>
+      <div class="picktabs" id="pickTabs">
+        <button class="ptab on" data-pick="all">全部</button>
+        <button class="ptab" data-pick="task">任务</button>
+        <button class="ptab" data-pick="house">藏身处</button>
+        <button class="ptab" data-pick="key">钥匙</button>
+        <button class="ptab" data-pick="value">值钱</button>
+      </div>
+      <div class="card" id="pickList"></div>
+    </section>
+    <section>
+      <div class="sec-title"><b>要做</b><span id="taskCount"></span></div>
+      <div class="card" id="taskList"></div>
+    </section>
+  </div>
+
+  <!-- 任务详情 -->
+  <div id="tab-task" style="display:none">
+    <div class="empty" id="taskEmpty">从「本局」里点一个任务</div>
+    <div id="taskDetail"></div>
+  </div>
+
+  <!-- 拿到什么 -->
+  <div id="tab-got" style="display:none">
+    <div class="searchwrap">
+      <input type="search" id="q" placeholder="搜物品名，比如 显卡 / 吗啡 / Salewa" autocomplete="off">
+    </div>
+    <div class="sub" style="margin:-6px 2px 12px;white-space:normal;font-size:12px">搜名字 → 看留不留、为什么 → 点「已拿 +1」记账。捡到的东西也可以直接在「本局 → 要找」里点 ＋1。</div>
+    <div id="searchOut"></div>
+    <section>
+      <div class="sec-title"><b>刚拿到的</b><span id="lootCount"></span></div>
+      <div id="lootList"></div>
+    </section>
+  </div>
+</main>
+
+<nav>
+  <button data-tab="board" class="on"><span class="ico">🎒</span>本局</button>
+  <button data-tab="task"><span class="ico">📋</span>任务</button>
+  <button data-tab="got"><span class="ico">🔍</span>拿到</button>
+</nav>
+
+<div id="zoom"><button class="zclose" id="zoomClose">✕</button><img id="zoomImg" alt=""></div>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const state = { board: null, tab: 'board', taskID: '', snapped: null, fullscreen: false };
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmtMoney = v => v >= 10000 ? (v / 10000).toFixed(1) + ' 万' : String(v || 0);
+
+function setCard(id, has) {
+  const el = $(id);
+  if (el) el.classList.toggle('isempty', !has);
+}
+
+function clock(sec) {
+  if (!sec || sec < 0) return '';
+  const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60);
+  return h ? h + ' 小时 ' + m + ' 分' : m + ' 分';
+}
+
+function verdictTag(v) {
+  const map = {hand: ['hand', '必交'], keep: ['keep', '留'], drop: ['drop', '可丢'], none: ['drop', '查不到']};
+  const [cls, text] = map[v] || ['drop', '查不到'];
+  return `<span class="tag ${cls}">${text}</span>`;
+}
+
+// ---------------- 本局 ----------------
+function renderBoard() {
+  const b = state.board;
+  if (!b) return;
+  $('mapname').textContent = b.mapName || (b.map ? b.map : '未知地图');
+  const bits = [];
+  if (b.raid) bits.push('局 ' + b.raid.slice(0, 8));
+  if (b.inRaid) bits.push('已打 ' + (clock(b.elapsed) || '—'));
+  else if (b.phase === 'menu') bits.push('在菜单');
+  else bits.push('不在局内');
+  $('raidline').textContent = bits.join(' · ') + (b.snapKey ? ' · 截图键 ' + b.snapKey : '');
+  $('raidPill').className = 'pill' + (b.inRaid ? ' live' : '');
+  $('raidPill').textContent = b.inRaid ? '在局' : '待命';
+
+  // 必带
+  const bring = b.bring || [];
+  $('bringCount').textContent = bring.length ? bring.length + ' 项' : '';
+  setCard('bringList', bring.length);
+  $('bringList').innerHTML = bring.length ? `<div class="chips">${bring.map(it => `
+    <div class="chip ${it.done ? 'done' : ''}" data-pack="${esc(it.name)}" data-task="${esc((it.from || [])[0] || 'all')}">
+      <div class="check ${it.done ? 'on' : ''}">✓</div>
+      ${it.icon ? `<img loading="lazy" src="../item-icons/${esc(it.icon)}" alt="">` : ''}
+      <span class="nm2">${it.kind === 'key' ? '🔑 ' : ''}${esc(it.name)}</span>
+      ${it.count > 1 ? `<span class="cnt">×${it.count}</span>` : ''}
+    </div>`).join('')}</div>` : '<div class="empty">这张图上没有要带的东西</div>';
+
+  // 要找
+  const needs = b.needs || [];
+  $('needCount').textContent = needs.length ? needs.length + ' 件' : '';
+  setCard('needList', needs.length);
+  $('needList').innerHTML = needs.length ? `<div class="chips">${needs.map(it => `
+    <div class="chip">
+      ${it.icon ? `<img loading="lazy" src="../item-icons/${esc(it.icon)}" alt="">` : ''}
+      <span class="nm2">${esc(it.name)}</span>
+      ${it.need > 1 ? `<span class="cnt">×${it.need}</span>` : ''}
+      ${it.got ? `<span class="cnt">已${it.got}</span>` : ''}
+      ${it.fir ? '<span class="tag fir">战中</span>' : ''}
+      <button class="btn plus" data-add="${esc(it.id || '')}" data-name="${esc(it.name)}">＋</button>
+    </div>`).join('')}</div>` : '<div class="empty">这局没有要在战局里捡的任务物品</div>';
+
+  // 回城交（已拿到、出图就能交的东西）
+  const turns = b.turnIn || [];
+  $('turnCount').textContent = turns.length ? turns.length + ' 件' : '';
+  setCard('turnList', turns.length);
+  $('turnList').innerHTML = turns.length ? `<div class="chips">${turns.map(it => `
+    <div class="chip">
+      ${it.icon ? `<img loading="lazy" src="../item-icons/${esc(it.icon)}" alt="">` : ''}
+      <span class="nm2">${esc(it.name)}</span>
+      ${it.need > 1 ? `<span class="cnt">×${it.need}</span>` : ''}
+    </div>`).join('')}</div>` : '<div class="empty">没有要交的东西</div>';
+
+  // 要做
+  const tasks = b.tasks || [];
+  $('taskCount').textContent = tasks.length ? tasks.length + ' 个进行中' : '';
+  $('taskList').innerHTML = tasks.length ? tasks.map(t => `
+    <div class="trow" data-task-open="${esc(t.id)}">
+      <span class="tnm">${esc(t.name)}</span>
+      ${(t.needs || []).some(n => n.fir) ? '<span class="tag fir">战中</span>' : ''}
+      <span class="tmeta">${esc(t.trader || '')}${t.points && t.points.length ? ' · 点位' + t.points.length : ''}${t.needs && t.needs.length ? ' · 物品' + t.needs.length : ''}</span>
+    </div>`).join('') : '<div class="empty">这张图上没有勾选的任务</div>';
+
+  // 该捡：任务 / 藏身处 / 钥匙 / 值钱 四组
+  const picks = b.pick || [];
+  $('pickCount').textContent = picks.length ? picks.length + ' 件' : '';
+  const tab = state.pickTab || 'all';
+  const shown = tab === 'all' ? picks : picks.filter(p => p.group === tab);
+  const gname = {task: '任务要的', house: '藏身处缺的', key: '能开门的钥匙', value: '值钱的'};
+  let html = '';
+  let lastGroup = '';
+  shown.forEach(p => {
+    if (p.group !== lastGroup) {
+      lastGroup = p.group;
+      html += `<div class="pgroup">${gname[p.group] || p.group}</div>`;
+    }
+    html += `
+      <div class="chip" data-add="${esc(p.id || '')}" data-name="${esc(p.name)}" style="margin:6px 8px;display:inline-flex">
+        ${p.icon ? `<img loading="lazy" src="../item-icons/${esc(p.icon)}" alt="">` : ''}
+        <span class="nm2">${esc(p.name)}</span>
+        ${p.count > 1 ? `<span class="cnt">${p.group === 'house' ? '缺 ' + p.count : '×' + p.count}</span>` : ''}
+      </div>`;
+  });
+  $('pickList').innerHTML = shown.length ? `<div class="chips" style="padding:2px 4px 10px">${html}</div>` : '<div class="empty">这张图上没有要特别留意的</div>';
+  setCard('pickList', shown.length);
+  renderLoot();
+  if (!b.baseline) banner('第一次抓图只建基线（认一遍你身上和背包里的东西），之后只报新增。');
+  else banner('');
+}
+
+function banner(text) {
+  const el = $('banner');
+  if (!text) { el.style.display = 'none'; el.textContent = ''; return; }
+  el.style.display = 'block';
+  el.textContent = text;
+}
+
+// ---------------- 任务详情 ----------------
+function openTask(id) {
+  const t = (state.board.tasks || []).find(x => x.id === id);
+  if (!t) return;
+  state.taskID = id;
+  renderTask();
+  switchTab('task');
+}
+
+// renderTaskList 是「任务」tab 的落地页：没选具体任务时列这张图上的任务。
+function renderTaskList() {
+  const b = state.board || {};
+  const tasks = b.tasks || [];
+  $('taskEmpty').style.display = 'none';
+  $('taskDetail').innerHTML = `
+    <section>
+      <div class="sec-title" style="padding:0 12px"><b>${esc(b.mapName || '这张图')}的任务</b><span>${tasks.length} 个进行中</span></div>
+      <div class="card" style="margin:0 12px">${tasks.length ? tasks.map(t => `
+        <div class="trow" data-task-open="${esc(t.id)}">
+          <span class="tnm">${esc(t.name)}</span>
+          <span class="tmeta">${esc(t.trader || '')}${(t.points || []).length ? ' · 点位' + t.points.length : ''}${(t.needs || []).length ? ' · 物品' + t.needs.length : ''}${(t.goals || []).length ? ' · 目标' + t.goals.length : ''}</span>
+        </div>`).join('') : '<div class="empty">这张图上没有勾选的任务</div>'}</div>
+    </section>`;
+}
+
+// renderTask 只画详情、不切 tab：switchTab 里再调它，两边互调会栈溢出。
+function renderTask() {
+  const t = (state.board.tasks || []).find(x => x.id === state.taskID);
+  if (!t) { renderTaskList(); return; }
+  const goalImgs = new Set();
+  (t.goals || []).forEach(g => (g.imgs || []).forEach(s => goalImgs.add(s)));
+  // 点位图和目标图是同一张的情况很多（task-steps 的攻略图本来就取自同一批 wiki 截图），
+  // 不过滤的话同一张图会在详情页出现两遍。
+  const shots = (t.points || []).filter(p => p.img && !goalImgs.has(p.img));
+  const points = (t.points || []).filter(p => p.desc);
+  $('taskDetail').innerHTML = `
+    <section style="padding:0 12px">
+      <button class="btn sm" data-task-back="1" style="margin:0 0 10px">‹ 返回任务列表</button>
+      <div class="nm" style="font-size:19px;white-space:normal">${esc(t.name)}</div>
+      <div class="sub" style="white-space:normal">${esc(t.trader || '')}${t.level ? ' · Lv ' + esc(t.level) : ''}</div>
+    </section>
+    ${(t.needs || []).length ? `<section>
+      <div class="sec-title" style="padding:0 12px"><b>要的物品</b></div>
+      <div class="card" style="margin:0 12px">${t.needs.map(n => `
+        <div class="row">
+          <div class="grow"><div class="nm">${esc(n.name)}${n.need > 1 ? ' ×' + n.need : ''}</div>
+          <div class="sub">${esc(n.where || '')}</div></div>
+          ${n.fir ? '<span class="tag fir">战中</span>' : ''}
+        </div>`).join('')}</div>
+    </section>` : ''}
+    ${(t.goals || []).length ? `<section>
+      <div class="sec-title" style="padding:0 12px"><b>目标</b><span>点图放大</span></div>
+      <div class="card" style="margin:0 12px">${t.goals.map((g, gi) => `
+        <div class="goal"><div class="t">${esc(g.text)}</div>${g.tip ? `<div class="tip">${esc(g.tip)}</div>` : ''}
+        ${(g.imgs || []).length ? `<div class="shots" style="padding:8px 0 0">${g.imgs.map((src, ii) => `<img loading="lazy" src="${esc(src)}" alt="" data-zoom="${esc(src)}">`).join('')}</div>` : ''}
+        </div>`).join('')}</div>
+    </section>` : ''}
+    ${points.length ? `<section>
+      <div class="sec-title" style="padding:0 12px"><b>在哪做</b></div>
+      <div class="card" style="margin:0 12px">${points.map(p => `
+        <div class="point"><div class="t">${esc(p.desc)}</div>${p.floor ? `<div class="floor">第 ${esc(p.floor)} 层</div>` : ''}</div>`).join('')}</div>
+    </section>` : ''}
+    ${shots.length ? `<section>
+      <div class="sec-title" style="padding:0 12px"><b>攻略图</b><span>点图放大</span></div>
+      <div class="shots">${shots.map(p => `<img loading="lazy" src="${esc(p.img)}" alt="" data-zoom="${esc(p.img)}">`).join('')}</div>
+    </section>` : (goalImgs.size ? '' : '<section><div class="empty">这个任务没有本地攻略图</div></section>')}
+    ${t.intro ? `<section style="padding:0 12px"><div class="tip" style="font-size:13px;color:var(--dim)">${esc(t.intro)}</div></section>` : ''}
+  `;
+  $('taskEmpty').style.display = 'none';
+}
+
+// ---------------- 拿到什么 ----------------
+function lootCard(row, opts) {
+  opts = opts || {};
+  const reasons = (row.reasons || []).map(r => `<div class="reason">· ${esc(r)}</div>`).join('');
+  return `<div class="vcard">
+    <div class="vhead">
+      ${row.icon ? `<img loading="lazy" src="../item-icons/${esc(row.icon)}" alt="">` : ''}
+      <div class="grow">
+        <div class="vname">${esc(row.name)}${row.count > 1 ? ' ×' + row.count : ''}</div>
+        ${row.text ? `<div class="otext">认的是「${esc(row.text)}」</div>` : ''}
+        <div class="verdict ${row.verdict}">${esc(row.head || '')}</div>
+      </div>
+      ${row.fir ? '<span class="tag fir">战中</span>' : ''}
+    </div>
+    ${reasons}
+    ${opts.acts === false ? '' : `<div class="vacts">
+      <button class="btn go sm" data-add="${esc(row.id || '')}" data-name="${esc(row.name)}">已拿 +1</button>
+      ${opts.del ? `<button class="btn sm" data-del="${esc(row.id || '')}" data-name="${esc(row.name)}">从清单删掉</button>` : ''}
+    </div>`}
+  </div>`;
+}
+
+function renderLoot() {
+  const list = (state.board && state.board.loot) || [];
+  $('lootCount').textContent = list.length ? list.length + ' 条' : '';
+  $('lootList').innerHTML = list.length ? list.map(r => lootCard(r, {del: true})).join('')
+    : '<div class="empty">还没抓过图。开背包后点上面的「抓一张」。</div>';
+}
+
+let searchTimer = 0;
+async function doSearch() {
+  const q = $('q').value.trim();
+  if (!q) { $('searchOut').innerHTML = ''; return; }
+  try {
+    const r = await fetch('find?q=' + encodeURIComponent(q));
+    const data = await r.json();
+    const rows = data.rows || [];
+    $('searchOut').innerHTML = rows.length ? rows.map(row => lootCard(row)).join('')
+      : '<div class="empty">没找到这个物品</div>';
+  } catch (e) {
+    $('searchOut').innerHTML = '<div class="empty">搜索失败：' + esc(e.message) + '</div>';
+  }
+}
+
+// ---------------- 抓一张 ----------------
+async function snap() {
+  const btn = $('snapBtn');
+  if (btn.dataset.busy) return;
+  btn.dataset.busy = '1';
+  const old = btn.textContent;
+  btn.innerHTML = '<span class="spin">◌</span> 抓图中…';
+  banner('');
+  $('snapOut').innerHTML = '';
+  try {
+    const r = await fetch('snap', {method: 'POST'});
+    const data = await r.json();
+    if (!data.ok) {
+      banner(data.error || '抓图失败');
+    } else {
+      state.snapped = data;
+      if (data.error) banner(data.error);
+      const fresh = data.new || [];
+      if (!data.baseline && data.baseline !== undefined && !fresh.length && !data.new) {
+        banner('已建好基线：这张当作起点，之后只报新增。');
+      }
+      if (!data.new || data.new.length === 0) {
+        if (data.baseline) banner('认到 ' + data.total + ' 件，没有新增（基线已建好，之后只报新增）。');
+        else banner('认到 ' + data.total + ' 件，这次没有新东西。');
+      } else {
+        banner('');
+        $('snapOut').innerHTML = `<div class="sec-title" style="margin-top:12px"><b>这次新拿到的</b><span>${fresh.length} 件</span></div>`
+          + fresh.map(row => lootCard(row)).join('');
+      }
+    }
+  } catch (e) {
+    banner('抓图失败：' + e.message);
+  }
+  btn.dataset.busy = '';
+  btn.textContent = old;
+  loadBoard(true);
+}
+
+// ---------------- 记账 ----------------
+async function postLoot(body) {
+  try {
+    const r = await fetch('loot', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+    if (!r.ok) banner('保存失败：HTTP ' + r.status);
+  } catch (e) {
+    banner('保存失败：' + e.message);
+  }
+  loadBoard(true);
+}
+
+document.addEventListener('click', ev => {
+  const z = ev.target.closest('[data-zoom]');
+  if (z) { $('zoomImg').src = z.dataset.zoom; $('zoom').classList.add('on'); syncBackBtn(); return; }
+  if (ev.target.closest('#zoomClose') || ev.target.id === 'zoom') {
+    closeZoom();
+    syncBackBtn();
+    return;
+  }
+  if (ev.target.closest('[data-task-back]')) {
+    state.taskID = '';
+    renderTaskList();
+    window.scrollTo(0, 0);
+    syncBackBtn();
+    return;
+  }
+  const t = ev.target.closest('[data-pack],[data-add],[data-del],[data-task-open]');
+  if (!t) return;
+  if (t.dataset.taskOpen) { openTask(t.dataset.taskOpen); return; }
+  if (t.dataset.pack) {
+    const on = t.querySelector('.check') && t.querySelector('.check').classList.contains('on');
+    postLoot({action: on ? 'unpack' : 'pack', taskId: t.dataset.task || 'all', name: t.dataset.pack});
+    return;
+  }
+  if (t.dataset.add !== undefined && t.dataset.name) {
+    postLoot({action: 'add', id: t.dataset.add, name: t.dataset.name, count: 1});
+    return;
+  }
+  if (t.dataset.del !== undefined && t.dataset.name) {
+    postLoot({action: 'del', id: t.dataset.del, name: t.dataset.name});
+  }
+});
+
+// ---------------- 返回栈 ----------------
+// 壳（APK）里没有浏览器工具栏，系统返回键原来直接把 App 退掉。这里把「往回一层」做成
+// 一个可被壳调用的函数：window.__back() 返回 true=这一层我处理了，false=已经到底了。
+// 顺序就是用户的心理顺序：放大图 → 任务详情 → 非本局 tab → 都到底了。
+function zoomOpen() {
+  return $('zoom').classList.contains('on');
+}
+
+function closeZoom() {
+  $('zoom').classList.remove('on');
+  $('zoomImg').src = '';
+}
+
+function backLayer() {
+  if (zoomOpen()) return 'zoom';
+  if (state.tab === 'task' && state.taskID) return 'task';
+  if (state.tab !== 'board') return 'tab';
+  return '';
+}
+
+window.__back = function () {
+  const layer = backLayer();
+  if (layer === 'zoom') { closeZoom(); return true; }
+  if (layer === 'task') { state.taskID = ''; renderTaskList(); window.scrollTo(0, 0); return true; }
+  if (layer === 'tab') { switchTab('board'); window.scrollTo(0, 0); return true; }
+  return false;
+};
+
+// 顶部返回键：只在「有上一层」时出现，和系统返回键走同一条路径。
+function syncBackBtn() {
+  const btn = $('backBtn');
+  if (!btn) return;
+  btn.style.display = backLayer() ? '' : 'none';
+}
+
+// ---------------- tab 与轮询 ----------------
+function switchTab(tab) {
+  state.tab = tab;
+  document.querySelectorAll('nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
+  $('tab-board').style.display = tab === 'board' ? '' : 'none';
+  $('tab-got').style.display = tab === 'got' ? '' : 'none';
+  if (tab === 'task') {
+    $('tab-task').style.display = '';
+    renderTask();
+  } else {
+    $('tab-task').style.display = 'none';
+  }
+  syncBackBtn();
+}
+$('backBtn').onclick = () => window.__back();
+document.querySelectorAll('nav button').forEach(b => b.onclick = () => switchTab(b.dataset.tab));
+document.querySelectorAll('#pickTabs .ptab').forEach(b => b.onclick = () => {
+  state.pickTab = b.dataset.pick;
+  document.querySelectorAll('#pickTabs .ptab').forEach(x => x.classList.toggle('on', x === b));
+  renderBoard();
+});
+$('snapBtn').onclick = snap;
+$('q').oninput = () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(doSearch, 250);
+};
+$('fsBtn').onclick = async () => {
+  try {
+    if (!document.fullscreenElement) await document.documentElement.requestFullscreen({navigationUI: 'hide'});
+    else await document.exitFullscreen();
+  } catch (e) { banner('这个浏览器不支持全屏，可以手动「添加到主屏幕」'); }
+};
+
+async function loadBoard(force) {
+  if (document.hidden && !force) return;
+  if (force) {
+    try {
+      const r = await fetch('board' + (state.board && state.board.map ? '?map=' + encodeURIComponent(state.board.map) : ''));
+      if (r.ok) { state.board = await r.json(); renderBoard(); }
+      return;
+    } catch (e) { /* 下拉刷新失败就等下一拍 */ }
+  }
+  try {
+    const r = await fetch('board');
+    if (!r.ok) return;
+    state.board = await r.json();
+    renderBoard();
+    if (state.tab === 'task' && state.taskID) renderTask();
+  } catch (e) { /* 轮询失败下次再试 */ }
+}
+
+loadBoard();
+syncBackBtn();
+setInterval(() => loadBoard(false), 3000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) loadBoard(); });
+</script>
+</body>
+</html>

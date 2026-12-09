@@ -5,6 +5,7 @@
 # WebView2 运行时数据（每个实例几百 MB）
 webview2-data/
 webview2-mini-data/
+/*ata/
 
 # 编译产物与历史备份
 *.exe
@@ -20,13 +21,36 @@ TarkovLocalMap
 
 # 运行日志与临时文件
 app.log
+app.log.*
+app.prev*.log
 *.log
 *.tmp
 nohup.out
+.diagrun.log
 
-# 纯运行态：窗口位置、gamma 亮度，每次开程序都可能变，没必要进版本
+# 纯运行态与本机敏感配置：程序自行读写，不进版本
 mini-window.json
 gamma-state.json
+phone-token.txt
+url.txt
+screenshots-folder.txt
+last-map.json
+layers.json
+tasks-selected.json
+autoshot.json
+shotclean.json
+shotmarks.json
+hideout-levels.json
+quest-gen.json
+quest-sync.json
+phone-loot.json
+hotkeys.json
+
+# 火绒 HIPS 拦截兜底生成的临时清理脚本
+清理截图.bat
+purge.ps1
+purge.txt
+purge.result
 
 # 截图与素材（本机资料，不进仓库）
 dev/shots/
@@ -43,6 +67,12 @@ guide-images/
 
 # 历史 exe 备份（1GB 以上，每个 22MB）
 backup/
+# 手工起的调试产物副本（不是部署用的那个）
+tarkovmap.exe~
+tarkovmap_dbg.exe
+
+# 现场排查用的临时探针（进程快照、闪窗日志、稳定性轮询），不是源码
+_probe/
 
 # 编辑器/系统
 Thumbs.db

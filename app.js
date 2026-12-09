@@ -3,6 +3,47 @@ const detail = document.querySelector('#detail');
 const extracts = document.querySelector('#extracts');
 const verEl = document.querySelector('#ver');
 
+// ===== 小地图模式（B 方案：同一份渲染，不再画第二套）=====
+// 置顶小窗（--mini）里加载的就是这个 index.html，只是地址带 ?mini=1：
+// 图层、点位、撤离点、任务区、楼层、缩放、跟随全部复用主页面这一套，
+// 所以「小地图和主界面显示的内容」永远不会再各画各的。
+// 代价是小地图里不能再有第二个写者：进度、手动切图、扫描、亮度、语音这些
+// 一律只读或干脆不跑，否则两个页面会互抢 tasks-selected.json / 重复 OCR。
+// 早期版本 mini.html 自己画一套，只有 tasks/loot 两层，主界面的 19 个图层在
+// 小地图上根本不存在 —— 那才是「两边不一样」的根。
+const MINI_MODE = new URLSearchParams(location.search).get('mini') === '1';
+let miniFollow = true;   // 小地图壳页发来的「跟随」开关（只有 mini 模式用到）
+if (MINI_MODE) {
+  document.documentElement.classList.add('mini');
+  // 小地图壳页（mini.html）通过 postMessage 控制缩放/跟随/图层，见文件末尾 bindMiniHost。
+  window.tarkovMini = true;
+}
+// 把「标题/楼层/图层/路线/跟随」这些壳页面要显示的状态推给 mini.html。
+// 主页面里没人在听，postMessage 到 window.parent === window 自己，直接跳过。
+function miniPublish() {
+  if (!MINI_MODE || window.parent === window) return;
+  const m = currentMapObj || {};
+  window.parent.postMessage({
+    type: 'tarkov-mini-state',
+    title: m.Title || '等待战局',
+    name: m.Name || '',
+    // 只有多层地图才显示楼层徽章。单层地图（海关、海岸线…）floorName 找不到 Floor 条目，
+    // 会回落成「别的楼层」，在小窗标题条上就是一句假话。
+    floor: (m.Floors && m.Floors.length > 1 && floorKey) ? floorName(floorKey) : '',
+    map: mapID || '',
+    // 有没有底图：mapID 要等 /position 回来才有，所以同时看底图元素本身的高度。
+    hasMap: !!(mapID || (mapEl && mapEl.offsetHeight > 60)),
+    hasPos: !!lastPosition,
+    stale: posStale(),
+    // 底栏只有 420px 宽，塞不下主页面 #status 整句；这里给一个短语。
+    status: !lastPosition ? '· 没有位置' : (posStale() ? '· 定位已过期' : ''),
+    z: view.z,
+    follow: miniFollow,
+    layers: { tasks: layerOn('tasksteps') || layerOn('quests'), loot: layerOn('loot') },
+    routeOn: routeOn,
+  }, '*');
+}
+
 // ===== 版本号：从 /app-version 取，不写死在页面里 =====
 // 页面是 embed 进 exe 的，但同一个 exe 可能被换成不同版本；写死就会出现「exe 是 1.0.1、
 // 页脚还写 1.0.0」。exe 里 -X 注入的版本才是唯一真相，这里只负责显示。
@@ -39,11 +80,22 @@ verEl?.addEventListener('click', () => {
 loadVersion();
 
 let extractData = {};
+// 要先拉闸/通电才能用的撤离点：{"<mapId>":{"<出口名>":["原文句子"]}}，由
+// tools/gen-extract-switchneed.py 从 extracts.json 的 need 文案里挑出来。
+let switchNeed = {};
 let mapID = '';
 let lastPosition = null;
+// 位置上一次更新的时刻（毫秒，本机时钟）。截图是玩家自己按的，不按就一直停在最后一张上，
+// 画面看不出区别，但路线、语音、距离全在这个坐标上算 —— 过期的位置比没有位置更坑。
+let posAt = 0;
+let shotAt = 0;   // 最新那张截图的落盘时刻，后端 /position 的 ShotAt
+const POS_STALE_MS = 15000;   // 超过这么久没新截图，位置按「可能已经不准」对待
+function posAgeMs() { return shotAt ? Math.max(0, Date.now() - shotAt) : (posAt ? Date.now() - posAt : 0); }
+function posStale() { return !!lastPosition && posAgeMs() > POS_STALE_MS; }
 let floorImage = '';
 let floorKey = '';
 let renderedKey;
+let exitSig = '';   // 撤离点标签上次重排时的「楼层+缩放」指纹（B4）
 // ===== 本局阵营（PMC / Scav）：路线只挑本阵营能用的撤离点 =====
 const SIDE_KEY = 'tarkovmap.side';
 let raidSide = 'pmc';
@@ -99,6 +151,307 @@ function setPreferExit(pin) {
   renderNearby();
   planRouteSoon(120);
 }
+// 撤离点 / 转移点文字避让（B4）：标签可能是「往右出」（锚点在左沿）也可能是「往左出」（锚点在右沿）；
+// 缩放越大标签的实际屏宽越大，所以必须按实时 zoom 重新判断哪一侧更宽裕，并夹在贴图范围内。
+function exitBBox() {
+  return mapEl.getBoundingClientRect();
+}
+function placeExitLabel(label) {
+  // 点位形态（v1.2.64 起）：小圆标签直接压在坐标上，不需要往左/往右出，也不需要贴边夹取。
+  // 原来那套「按 -u/(-u-宽度) 决定左右出 + 贴边 dx 夹取」是给全名字符串标签用的，
+  // 对 17px 的圆点只会让点位系统性地偏到锚点一侧 —— 那就不是「点位」了。
+  if (label.classList.contains('pin')) {
+    label.dataset.side = 'c';
+    label.style.setProperty('transform', 'translate(-50%, -50%) scale(var(--inv,1))', 'important');
+    return;
+  }
+  const box = exitBBox();
+  const wView = label.offsetWidth || 60, h = label.offsetHeight || 18;
+  const zoom = (view && view.z) || 1;
+  // offsetWidth 落在缩放空间里，已经乘过 --inv；再乘一次 zoom 就把它放大成了两倍宽，贴边判断永远算过度。
+  const u = parseFloat(label.dataset.u || '0');
+  const v = parseFloat(label.dataset.v || '0');
+  const x = u * box.width;
+  // 右侧可用宽度不足标签的一半、而左侧够，就翻到左边；反之亦然。
+  const roomRight = box.width - x;
+  const side = roomRight >= wView * 0.9 ? 'r' : (x >= wView * 0.9 ? 'l' : label.dataset.side);
+  label.dataset.side = side;
+  // 贴边夹取：不让标签整体跑到地图外面去。
+  let dx = 0;
+  if (side === 'l' && x - wView < 0) dx = Math.min(x, wView);
+  if (side === 'r' && x + wView > box.width) dx = -(Math.min(box.width - x, wView));
+  // 竖直方向同理，但只夹底部两成，省得贴得乱七八糟。
+  let dy = 0;
+  const y = v * box.height;
+  if (y + h > box.height) dy = -(h * 0.6);
+  const base = side === 'l'
+    ? 'translate(-100%, -50%)'
+    : side === 'r' ? 'translate(0, -50%)' : 'translate(-50%, -50%)';
+  // 竖直夹取只在真的贴到底边时生效：dy 本来就是 px 偏移，别再加 %（加了就成了「相对自身宽高」的百分比，位置会整体窜开）。
+  // dataset.dy 是「错开档位」（0 原位 / -1 往上让一格 / 1 往下让一格），由 deconflictExitLabels 写进来。
+  const step = (label.dataset.dy ? Number(label.dataset.dy) : 0) * (h + 2);
+  // side === 'c'（去冲突兜底用的居中摆法）时，dataset.dy 存的是「往下挪几格」的像素值本身，
+  // 不再是 0/-1/1/2 这种档位 —— 否则两条同锚点的标签会一起被夹到底边同一个 dy 上。
+  // 右边距贴边时的夹取（dx 为负）只在「往右出」时才有意义；往左 / 居中出时它是错的 ——
+  // 原来居中兜底两条同锚点标签会被这个 dx 一起夹到同一个位置，于是永远分不开（实测拖车停车场）。
+  if (side !== 'r' && dx < 0) dx = 0;
+  const off = side === 'c' && label.dataset.cy ? Number(label.dataset.cy) : dy + step;
+  label.style.setProperty('transform', base + ' translate(' + Math.round(dx) + 'px,' + Math.round(off) + 'px)', 'important');
+}
+// 撤离点文字互相压（B4 第二步）：同一屏的点位离得太近时，「往左 / 往右 / 居中」三种摆法里挑
+// 第一个不压别人的；三种都压就上下错开一档（-50% / -150% / 50%），仍压就缩到 88% 再试。
+// 顺序按「名字长的先摆」—— 短标签好塞，先给长标签让位。
+// 撤离点去冲突的正式版（B4 第二步，替换第一版两段式）。
+// 第一版把「测宽(cx/w)」和「落地(设 side/dy → 量 top/left)」分成两段：
+// 节点刚 append 时按内容最小宽度报 69px（真实 81～129px），所以判压全错；等它真放下后 cx/cy 又整体平移 72px，
+// 按旧圆心摆回去等于没动 —— 所以量到的宽度必须与圆心同源。
+// 办法：先把每个标签临时摆到 (0,0)、量出各自的 offsetWidth/offsetHeight，再用 dataset.u/v × 地图尺寸
+// 直接算锚点在视口里的坐标。这套换算不依赖 layout 是否已算完。
+function exitLabelSize(el) {
+  const keepLeft = el.style.left, keepTop = el.style.top, keepTf = el.style.transform;
+  el.style.left = '0px';
+  el.style.top = '0px';
+  el.style.transform = 'none';
+  const w = el.offsetWidth, h = el.offsetHeight;
+  el.style.left = keepLeft;
+  el.style.top = keepTop;
+  el.style.transform = keepTf;
+  return {w, h};
+}
+// occupancy 可选：外部把「任务点 / 钥匙点 / 转移点」这类已在同一层的其它标签也塞进来，
+// 撤离点就会被排开，而不是在不动的任务点底下改名。
+// 排列顺序的「距离」：两条锚点离得越近越该挨着排（同一簇里才存在互相让位的必要）。
+function deconflictExitLabels(labels, occupancy) {
+  // 点位形态（.pin）不参与去冲突：它们是「圆圈 + 2~4 字」，叠在一起和任务点一样是真实的地形重叠，
+  // 强行错位反而失去定位意义。只有全名字符串标签才需要排开。
+  labels = (labels || []).filter(el => !el.classList.contains('pin'));
+  if (!labels.length) return;
+  // 尺寸必须与锚点同源：节点刚 append 时 getBoundingClientRect 报的是「内容最小宽度」（69px，真实 81–129px），
+  // 等它真排好版又整体平移了几十像素 —— 拿那份残影去算，判压全错。所以先临时摆到 (0,0) 量 offsetWidth，
+  // 锚点则用 dataset.u/v × 地图尺寸直接算（不依赖 layout 是否算完）。
+  const booked = (occupancy || []).map(b => ({l: b.l, r: b.r, t: b.t, b: b.b}));
+  const box = exitBBox();
+  const items = labels.map(el => {
+    el.style.fontSize = '';
+    el.dataset.dy = '0';
+    const size = exitLabelSize(el);
+    const u = parseFloat(el.dataset.u || '0');
+    const v = parseFloat(el.dataset.v || '0');
+    return {el, w: size.w, h: size.h, ax: box.left + box.width * u, ay: box.top + box.height * v};
+  }).filter(it => it.w > 0 && it.h > 0).sort((a, b) => b.w - a.w);
+  // 确定性贪心：名字长的先摆（短的好塞）。顺序是「往右 → 往左 → 居中」，每档先试原位、再上下各让一格、
+  // 再各让两格……最多 ±6 格，字号 1 / .88 / .8 三档走完还压才进兜底（居中 + cy 像素直落）。
+  // 注意别从「dy=0 然后直接 1、2、3…」那样排：密集处会先被 ±2 格占满，看着像跳着排。
+  const placed = booked.slice();
+  items.forEach(it => {
+    const pick = pickExitSpot(it, placed);
+    it.el.dataset.side = pick.side;
+    it.el.dataset.dy = String(pick.dy);
+    it.el.dataset.cy = String(pick.cy || 0);
+    it.el.style.fontSize = pick.scale < 1 ? Math.round(12 * pick.scale) + 'px' : '';
+    placeExitLabel(it.el);
+    placed.push(pick.box);
+  });
+}
+// 给一条撤离点标签挑位置。placed 里是已经被占掉的位置（视口坐标）。
+function pickExitSpot(it, placed) {
+  const overlaps = (b) => placed.some(p => b.l < p.r - 1 && p.l < b.r - 1 && b.t < p.b - 1 && p.t < b.b - 1);
+  const STEPS = [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6];
+  for (const scale of [1, 0.88, 0.8]) {
+    const w = Math.ceil(it.w * scale), h = Math.ceil(it.h * scale);
+    for (const side of ['r', 'l', 'c']) {
+      for (const dy of [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6]) {
+        const left = side === 'l' ? it.ax - w : side === 'r' ? it.ax : it.ax - w / 2;
+        const top = it.ay - h / 2 + dy * (h + 2);
+        const cand = {l: left, r: left + w, t: top, b: top + h};
+        if (!overlaps(cand)) return {scale, side, dy, cy: 0, box: cand};
+      }
+    }
+  }
+  // 兜底：居中摆，然后一格一格往下 / 往上让，直到不压（地图边缘那几条会挤在一起，这里保证不重叠）。
+  const w = Math.ceil(it.w * 0.88), h = Math.ceil(it.h * 0.88);
+  const left = it.ax - w / 2;
+  for (const dy of [1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6]) {
+    const top = it.ay - h / 2 + dy * (h + 2);
+    const cand = {l: left, r: left + w, t: top, b: top + h};
+    if (!overlaps(cand)) return {scale: 0.88, side: 'c', dy: 0, cy: dy * (h + 2), box: cand};
+  }
+  const top = it.ay - h / 2;
+  return {scale: 0.8, side: 'c', dy: 0, cy: 0, box: {l: left, r: left + w, t: top, b: top + h}};
+}
+// 撤离点的图上短名（`.exit.pin` 只放 1~4 个字符，全名留给 title）。
+//
+// **这里是人工定稿表，不是算法生成**。全部 132 个唯一出口名逐个过了一遍：
+//   - 中文名字的结构是「引导词 + 主体 + 类型词」，该砍的是引导词（通往 / 前往）和
+//     类型词（检查站 / 大门 / 载具撤离点 / 合作撤离点），**主体不该被砍一半**；
+//   - 「取前两字」跑出来是「军事基」「通往军」「走私者的」「老加」「塔科」这种残词，
+//     玩家认不出，等于没有标签；
+//   - 括号里的「（信号弹）/（合作撤离点）/（PMC）/（载具撤离点）」是**条件或派系标注**，
+//     不是名字的一部分，一律不进短名（对撤离点来说「信号弹」几乎人人都要，写进去等于没写）；
+//   - ZB-1011 / ZB-1013 / ZB-014 / ZB-016 只写编号数字（玩家就这么叫，图上也不撞）；
+//     D-2 整串保留（光一个「2」等于没写）。
+// 表里没有的新名字走 exitShortFallback()，不会静默变成空标签。
+//
+// **唯一一组「同图同名」是有意的**：灯塔的「通往海岸线的路（PMC）」与「通往海岸线的路」
+// 是同一个出口的 PMC/Scav 双记录（u/v 差 0.00002 / 0.00004 ≈ 0.02‰，图上完全重合），
+// 两条都叫「海岸线」是正确的 —— 它们本来就是同一个地方，派系差异在 title 里。
+const EXIT_SHORT_NAMES = {
+  'Primorsky大道出租车载具撤离点': '大道',
+  'Pinewood地下室（合作撤离点）': 'Pinewood',
+  'Kamchatskaya大街拱门': '拱门',
+  '走私者地堡 (ZB-1012)': '1012',
+  'Klimov 大街（信号弹）': 'Klimov',
+  'Scav 营地（合作撤离点）': 'Scav',
+  'Scav检查站（合作撤离点）': 'Scav',
+  'Tartowers销售办公室': '销售',
+  'Cardinal公寓停车场': '公寓',
+  'Nakatani地下室楼梯': '楼梯',
+  'Scav之地（合作撤离点）': 'Scav',
+  '通往北方的路（载具撤离点）': '北方路',
+  'Klimov 商场撤离点': '商场',
+  'Mira 大道（信号弹）': 'Mira',
+  '地下室锅炉房（合作撤离）': '锅炉房',
+  '警方封锁线（载具撤离点）': '警方',
+  '走私者之路（合作撤离点）': '走私路',
+  '通往军事基地的载具撤离点': '军事基地',
+  '通往海岸线的路（PMC）': '海岸线',
+  'EMERCOM 检查站': 'EMERCOM',
+  'Svetliy死胡同': 'Svetliy',
+  '友谊之桥（合作撤离）': '友谊之桥',
+  '浮动码头下方的藏身处': '浮动码头',
+  '前往塔科夫的铁路桥': '塔科夫桥',
+  '拖车停车场工人棚屋': '工人棚屋',
+  '河畔之路（信号弹）': '河畔之路',
+  '洞穴Scav藏身处': '洞穴',
+  '输电通道（信号弹）': '输电通道',
+  '通往军事基地的铁路': '铁路',
+  '铁路通道（信号弹）': '铁路通道',
+  '隧道（合作撤离点）': '隧道',
+  '发电站载具撤离点': '发电站',
+  '走私者地下室入口': '走私入口',
+  '通往塔科夫的铁路': '塔科夫',
+  'RUAF 大门': '大门',
+  'Scav检查站': 'Scav',
+  'ZB-1011': '1011',
+  'ZB-1013': '1013',
+  '健身房东楼入口': '健身房',
+  '军事基地检查站': '检查站',
+  '南部大路塌方处': '塌方处',
+  '大桥载具撤离点': '大桥',
+  '宿舍载具撤离点': '宿舍',
+  '毁坏的房屋围栏': '房屋围栏',
+  '通往海岸线的路': '海岸线',
+  '通往港口的铁路': '港口',
+  '阿里阿德涅之线': '阿里',
+  'RUAF路障': 'RUAF',
+  'Scav地堡': '地堡',
+  'Scav小屋': '小屋',
+  'ZB-014': '014',
+  'ZB-016': '016',
+  '下水道检修孔': '检修孔',
+  '前往森林的路': '森林路',
+  '北部UN路障': '北部路障',
+  '医疗帐篷大门': '医疗帐篷',
+  '医疗楼外大门': '医疗楼',
+  '安全屋撤离点': '安全屋',
+  '展览馆检查站': '展览馆',
+  '山边围墙缺口': '山边缺口',
+  '狙击手撤离点': '狙击手',
+  '监控地堡大门': '监控地堡',
+  '行政楼地下室': '行政楼',
+  '通往海关的路': '海关路',
+  '通往灯塔的路': '灯塔路',
+  '17号仓库': '17号',
+  '临时指挥所': '指挥所',
+  '倒塌的吊车': '吊车',
+  '停车场大门': '停车场',
+  '办公室窗户': '办公室',
+  '北部检查站': '北部',
+  '医疗区电梯': '医疗区',
+  '受损的房屋': '受损屋',
+  '地下室入口': '地下入口',
+  '地堡密闭门': '地堡门',
+  '库房密闭门': '库房门',
+  '拖车停车场': '拖车',
+  '攀岩者之路': '攀岩者',
+  '检查站围墙': '检查站',
+  '狙击手路障': '狙击手',
+  '行政区大门': '行政区',
+  '被毁的道路': '被毁路',
+  '走私者小道': '走私小道',
+  '走私者的船': '走私船',
+  '走私者隧道': '走私隧道',
+  '铁路撤离点': '铁路',
+  '4号仓库': '4号仓库',
+  'UN路障': 'UN路障',
+  '东部岩石': '东部岩石',
+  '亡者之所': '亡者之所',
+  '加热管道': '加热管道',
+  '十字路口': '十字路口',
+  '南部大路': '南部大路',
+  '厂区大门': '厂区',
+  '向上通路': '向上通路',
+  '围栏破洞': '围栏破洞',
+  '坠机现场': '坠机现场',
+  '墓穴入口': '墓穴',
+  '山边地堡': '山边地堡',
+  '山间仓库': '山间仓库',
+  '山间小路': '山间',
+  '岩石通道': '岩石',
+  '峭壁斜坡': '峭壁斜坡',
+  '工厂大门': '工厂',
+  '工厂棚屋': '工厂棚屋',
+  '工厂远角': '工厂远角',
+  '库房大门': '库房',
+  '旧火车站': '旧火车站',
+  '污水管道': '污水管道',
+  '湖边小径': '湖边小径',
+  '石间小道': '石间小道',
+  '码头的船': '码头的船',
+  '老加油站': '老加油站',
+  '老路大门': '老路大门',
+  '装甲列车': '装甲列车',
+  '货运电梯': '货运',
+  '通风管道': '通风管道',
+  '0号门': '0号门',
+  '2号门': '2号门',
+  '3号门': '3号门',
+  'D-2': 'D-2',
+  '下水道': '下水道',
+  '主电梯': '主电梯',
+  '升降梯': '升降梯',
+  '地下室': '地下室',
+  '污水河': '污水河',
+  '那艘船': '那艘船',
+  '铁路桥': '铁路桥',
+  '灯塔': '灯塔',
+  '郊区': '郊区',
+  '院子': '院子',
+  '隧道': '隧道',
+};
+
+// 兜底：先去括号、去引导词，再按「≤4 字原样 / 否则取类型词 / 否则取前 3 字」。
+const EXIT_TYPE_WORDS = [
+  '载具撤离点', '合作撤离点', '合作撤离', '撤离点', '火车站',
+  '检查站', '停车场', '地下室', '办公室', '铁路桥', '藏身处',
+  '大门', '仓库', '通道', '铁路', '大路', '小路', '小道', '之路',
+  '入口', '楼梯', '围墙', '缺口', '棚屋', '路障', '电梯', '管道', '窗户', '站台'
+];
+function exitShortFallback(name) {
+  const orig = String(name || '').trim();
+  const bare = orig.replace(/\s*[（(][^（()）]*[)）]\s*$/, '').trim() || orig;
+  const body = bare.replace(/^(通往|前往|去往)/, '').replace(/[的之]/g, '').trim() || bare;
+  if (body.length <= 4) return body;
+  for (const t of EXIT_TYPE_WORDS) {
+    if (body.length > t.length && body.endsWith(t)) return t;
+  }
+  return body.slice(0, 3);
+}
+
+function exitShortName(name) {
+  const full = String(name || '').trim();
+  return EXIT_SHORT_NAMES[full] || exitShortFallback(full);
+}
 function renderExtracts() {
   if (!layerOn('extracts')) {
     extracts.replaceChildren();
@@ -112,15 +465,19 @@ function renderExtracts() {
   const pins = (extractData[mapID] || []).filter(pin => pin.image === floorImage);
   const legend = document.querySelector('#legend');
   legend.hidden = pins.length === 0;
+  // 短名查表（EXIT_SHORT_NAMES 是人工定稿的 132 条全名 → 短名映射，撞名在表里已经手工分开了）。
   extracts.replaceChildren(...pins.map(pin => {
     const facet = pin.faction === 'scav' || pin.faction === 'shared' ? pin.faction : 'pmc';
     const label = document.createElement('span');
-    label.className = 'exit ' + facet;
-    const dot = document.createElement('i');
-    dot.className = 'dot';
-    label.append(dot, document.createTextNode(pin.name));
+    // 图上只放一个点位小标签（2~4 个字符），全名走 title ——
+    // 原来直接把名字写出来，「前往塔科夫的铁路桥」「输电通道（信号弹）」这种一条就横穿半个图，
+    // 十几个挤在一起必须靠 deconflict 反复缩字号、上下错位，看着还是一团。
+    label.className = 'exit pin ' + facet;
+    label.textContent = exitShortName(pin.name);
     const need = Array.isArray(pin.need) ? pin.need : [];
-    label.title = (facet === 'shared' ? 'PMC 与 Scav 共用' : facet === 'scav' ? '仅 Scav 可用' : '仅 PMC 可用')
+    // 悬停第一行就是全名，后面才是派系与条件。
+    label.title = String(pin.name || '')
+      + '\n' + (facet === 'shared' ? 'PMC 与 Scav 共用' : facet === 'scav' ? '仅 Scav 可用' : '仅 PMC 可用')
       + (need.length ? '\n' + need.join('\n') : '')
       + (need.length ? (condOk.has(pin.name) ? '\n✓ 本局已勾选：条件已满足' : '\n（条件没勾，路线不会把它当终点；在「最近的撤离点」里点「条件?」）') : '');
     if (!exitUncond(pin)) label.classList.add('cond');
@@ -128,6 +485,11 @@ function renderExtracts() {
     label.dataset.faction = facet;
     if (need.length) label.dataset.need = JSON.stringify(need);
     if (pin.sw) label.dataset.sw = JSON.stringify(pin.sw);
+    const sn = switchNeedOf(pin);
+    if (sn.length) {
+      label.dataset.swneed = JSON.stringify(sn);
+      label.classList.add('swneed');
+    }
     label.dataset.u = pin.u;
     label.dataset.v = pin.v;
     if (pin.skip) {
@@ -144,18 +506,45 @@ function renderExtracts() {
     label.onclick = () => setPreferExit(pin);
     label.style.left = (pin.u * 100) + '%';
     label.style.top = (pin.v * 100) + '%';
-    label.style.transform = pin.u > .82 ? 'translate(-100%, -50%)' : pin.u < .18 ? 'translate(0, -50%)' : '';
+    // 按 -u/(-u-宽度) 决定往左还是往右出：锚点在缩放空间里，label 实际宽度会被 zoom 放大，
+    // 所以判断要按「锚点离地图右沿还剩多少」来算，而不是写死 .82。
+    label.dataset.side = pin.u >= 0.55 ? 'l' : 'r';
+    placeExitLabel(label);
     return label;
   }));
+  // 量尺必须强制一次样式重算：同一批节点在这段同步代码里刚被 append，还没走过真正的 layout，
+  // getBoundingClientRect 会按「内容最小宽度」算（实测 69px，真实 81–129px），贪心的判压全是错的。
+  deconflictExitLabels([...extracts.querySelectorAll('.exit')]);
 }
 fetch('extracts.json').then(r => r.json()).then(data => {
   extractData = data;
   renderedKey = undefined;
   renderExtracts();
 }).catch(() => {});
-const layerState = {extracts: true, transits: true, doors: true, quests: true, track: true, loot: false, caches: true, switches: false, weapons: false, spawns: false, yxpoi: false, yxtask: true, tasksteps: true, yx_mark: true, yx_key: true, yx_doc: true, yx_boss: true, yx_side: true, yx_misc: true};
+// 「这个撤离点要先拉闸」：switches.json 里的开关点没有名字（n 只有 Open/Close），
+// 硬绑「最近的开关」会指错方向，所以这里只标出**确定要先动开关**的出口，
+// 闸在哪仍然由「开关」图层自己画（悬停出口时那层会把它点亮）。
+fetch('extract-switchneed.json').then(r => r.json()).then(d => {
+  switchNeed = (d && d.maps) || {};
+  renderedKey = undefined;
+  renderExtracts();
+}).catch(() => {});
+const layerState = {extracts: true, transits: true, doors: true, quests: true, track: true, loot: false, caches: true, switches: false, weapons: false, spawns: false, yxpoi: true, tasksteps: true, yx_label: true, yx_mark: true, yx_key: true, yx_doc: true, yx_boss: true, yx_side: true, yx_misc: true};
 const doorsBox = document.querySelector('#doors');
-const poiFiles = {loot: 'loot.json', caches: 'caches.json', spawns: 'spawns.json', switches: 'switches.json', weapons: 'weapons.json', transits: 'transits.json', yxpoi: 'yx-markers.json', yxtask: 'yx-taskpoints.json', tasksteps: 'task-steps.json'};
+const poiFiles = {loot: 'loot.json', caches: 'caches.json', spawns: 'spawns.json', switches: 'switches.json', weapons: 'weapons.json', transits: 'transits.json', yxpoi: 'yx-markers.json', tasksteps: 'task-points.json'};
+// 图层文件里的图名和程序的图 id 不一定一致（v1.2.45 踩到）：
+// `yx-markers.json` 只有 `factory` / `sandbox` 两个键，而地图页的 id 是
+// factory4_day / factory4_night / sandbox_high —— 工厂两张图上的地名、钥匙、BOSS
+// 一个都不画。`loot.json` 反过来两种键都有，所以**只在精确键取不到时**才回落，
+// 否则会把 loot 的两份数据叠在一起画两遍。
+const POI_MAP_FALLBACK = {factory4_day: 'factory', factory4_night: 'factory', sandbox_high: 'sandbox'};
+function poiRowsOf(name, mid) {
+  const byMap = (poiData[name] || {});
+  const rows = byMap[mid];
+  if (rows && rows.length) return rows;
+  const alt = POI_MAP_FALLBACK[mid];
+  return (alt && byMap[alt]) || rows || [];
+}
 const poiSvg = {};
 for (const name of Object.keys(poiFiles)) poiSvg[name] = document.querySelector('#' + name);
 let doorData = {}, poiData = {}, mapInfo = {};
@@ -177,6 +566,11 @@ function applyStepLight(tids) {
   if (!svg) return;
   const on = set.size > 0 && set.size <= 4;
   svg.classList.toggle('lit', on);
+  // v1.2.41 起 #questPins 不再有任何角标（数字标记已取消），这段只为兼容老页面结构保留：
+  // 以前角标和圆圈取同一个 zone 中心、角标 19px 比圆圈还大一圈，进入 lit 态后非当前任务的
+  // 圆圈变灰，底下的彩色编号就从数字缝里露出来（「汉字图标变成数字」）。现在没有角标可露。
+  const pins = document.querySelector('#questPins');
+  if (pins) pins.classList.toggle('dim', on);
   for (const ln of svg.querySelectorAll('line.s-route, line.s-route-case')) ln.classList.toggle('hi', on && set.has(ln.dataset.t));
   for (const aw of svg.querySelectorAll('polygon.s-arrow')) aw.classList.toggle('hi', on && set.has(aw.dataset.t));
   for (const m of stepMarkers) {
@@ -204,7 +598,7 @@ let stepRouteInfo = new Map(); // 任务 id -> 这张图上按顺序排好的步
 
 let renderedDoorKey, renderedDots = {};
 let layerSave, layerLoads = {};
-const POI_BOX_IDS = ['loot', 'caches', 'spawns', 'switches', 'weapons', 'transits', 'yxpoi', 'yxtask', 'tasksteps', 'quests', 'overlay', 'routesvg'];
+const POI_BOX_IDS = ['loot', 'caches', 'spawns', 'switches', 'weapons', 'transits', 'yxpoi', 'tasksteps', 'quests', 'overlay', 'routesvg'];
 function syncPoiBox() {
   const base = mapsvg.firstElementChild;
   const vb = base && base.getAttribute ? base.getAttribute('viewBox') : null;
@@ -253,8 +647,22 @@ function ensureLoaded(name) {
   }).catch(() => {});
   return layerLoads[name];
 }
+// floorMatch：这一层该不该画这个点。
+//
+// 历史坑：合并库（task-points.json）的点带 `f` 楼层号（"1" / "2" / "-1"），而单层地图
+// （woods / bigmap / shoreline …）的 floorKey 是空串 ''，于是 `p.f === floorKey` 永远不成立，
+// 整层点位被静默滤光 —— 实测 woods 18 个选中任务点只剩 8 个、bigmap 16 剩 3、海岸线 17 剩 3。
+// 现在的规则：
+//   1) 没有楼层的点（旧数据）照旧总是显示；
+//   2) 当前地图只有一层（没有 Floors 或只有 1 层）时，楼层号无从对应，全部显示；
+//   3) 多层图按 floorIndexFor 把「1/2/-1」对到当前层；对不上就不画（别把二楼的点画到一楼）。
 function floorMatch(p) {
-  return !p.f || p.f === floorKey;
+  if (!p.f) return true;
+  const floors = (currentMapObj && currentMapObj.Floors) || [];
+  if (floors.length < 2) return true;
+  const idx = floorIndexFor(p.f);
+  if (idx < 0) return false;
+  return floorKeyOf(floors[idx]) === floorKey;
 }
 function renderDoors() {
   if (!layerOn('doors')) { doorsBox.replaceChildren(); renderedDoorKey = undefined; return; }
@@ -273,13 +681,164 @@ function renderDoors() {
     return badge;
   }));
 }
-const POI_R = {loot: 3.2, caches: 5.0, spawns: 4.0, switches: 3.6, weapons: 3.6, transits: 4.4, yxpoi: 3.4, yxtask: 4.4, tasksteps: 6.4};   // 单位：屏幕像素（applyView 里按 poiPer() 换算成 viewBox 单位）
+const POI_R = {loot: 3.2, caches: 5.0, spawns: 4.0, switches: 3.6, weapons: 3.6, transits: 4.4, yxpoi: 3.4, tasksteps: 6.4};
+// 合并库的楼层号 → 这张图的楼层分组。两份数据都用「1 / 2 / -1」这种数字，
+// 而 maps.json 的层名是中文（一层/二楼/地下）。工厂有 Group 字段（Basement/Ground_Floor/
+// Second_Floor/Third_Floor），实验室这几张没有 Group，只能按中文名对。对不上就留在当前层。
+const FLOOR_ALIAS = {
+  '1': ['一层', '地面', 'ground', 'ground_floor', '1'],
+  '0': ['地面', '一层', 'ground', 'ground_floor'],
+  '2': ['二层', '二楼', 'second', 'second_floor', '2'],
+  '3': ['三层', '三楼', 'third', 'third_floor', '3'],
+  '4': ['四层', '四楼', 'fourth', '4'],
+  '-1': ['地下', '地下一层', '地下技术层', 'basement', '-1'],
+  '-2': ['地下二层', '地下', 'basement', '-2'],
+  '-3': ['地下三层', '地下', 'basement', '-3'],
+};
+function floorIndexFor(floor) {
+  const want = String(floor || '').trim();
+  if (!want) return -1;
+  const floors = (currentMapObj && currentMapObj.Floors) || [];
+  if (floors.length < 2) return -1;
+  const alias = FLOOR_ALIAS[want] || [want];
+  for (const f of floors) {
+    const hay = ((f.Name || '') + ' ' + (f.Group || '') + ' ' + (f.SvgGroup || '')).toLowerCase();
+    for (const a of alias) {
+      if (hay.indexOf(String(a).toLowerCase()) >= 0) return floors.indexOf(f);
+    }
+  }
+  return -1;
+}   // 单位：屏幕像素（applyView 里按 poiPer() 换算成 viewBox 单位）
 const YX_GROUPS = ['mark', 'key', 'doc', 'boss', 'side', 'misc'];
 function yxGroupOn(g) { return layerState['yx_' + g] !== false; }
 function applyYxGroups() {
   const svg = poiSvg.yxpoi;
   if (!svg) return;
   for (const g of YX_GROUPS) svg.classList.toggle('hide-' + g, !yxGroupOn(g));
+  svg.classList.toggle('hide-label', !layerOn('yx_label'));
+  // 地名文字挂在 .g-mark 的 <g> 里，跟着「地图标注」开关走；
+  // 单独的「地名」开关（yx_label）只收文字、留圆点。
+  declutterPlaceLabels(true);
+}
+// 地名标签（v1.2.44）：`c === '地图标注'` 的那批点位（新加油站 / 宿舍区 / 4S店 / 警察局…）
+// 直接把名字画在图上。以前只有一个绿点，名字藏在 <title> 悬停里 —— 用户看不到，
+// 等于图上没有地名。
+//
+// 为什么文字要套 scale(1/view.z) 那一套：地图是整层 scale(view.z) 出来的，
+// 文字若按 viewBox 单位写死就会跟着缩放，放大后糊成一屏。这里让文字自己反向缩回去，
+// 屏幕上永远是 11px。坐标与字号的换算见 updatePlaceLabels() 的注释。
+const PLACE_LABEL_PX = 11;      // 屏幕上的字号
+const PLACE_LABEL_GAP = 3.4;    // 圆点右缘到文字的间距（屏幕像素）
+function isPlaceMark(p) { return p && p.c === '地图标注' && p.n; }
+// 文字摆在圆点的哪一侧。默认右侧；被任务圈或别的地名占住时依次换。
+// 「换一侧」是必要的：海关「宿舍区」正好压在几个任务圈中间，只让位不换位就永远不显示。
+// 先四个正方向，再四个对角 —— 街区西侧（博物馆/咖啡店/调解室/金融办公室）那一片
+// 任务圈和地名都很密，只给四个正方向会有字永远显示不出来。
+const PLACE_SIDES = ['r', 'l', 'b', 't', 'rb', 'lb', 'rt', 'lt'];
+// 把一条地名摆到圆点的指定一侧。updatePlaceLabels()（跟随缩放）和
+// declutterPlaceLabels()（试八个方向挑一个）都调它，避免两处各写一份 x/y 算错。
+function layoutPlaceLabel(t, side) {
+  const per = poiPer();
+  const r = POI_R.yxpoi;
+  const gx = r + PLACE_LABEL_GAP, gy = r * 0.36;
+  const down = r + PLACE_LABEL_GAP + PLACE_LABEL_PX * 0.98;
+  t.dataset.side = side;
+  let anchor = 'start', x = gx, y = gy;
+  if (side === 'l') { anchor = 'end'; x = -gx; }
+  else if (side === 'b') { anchor = 'middle'; x = 0; y = down; }
+  else if (side === 't') { anchor = 'middle'; x = 0; y = -gx; }
+  else if (side === 'rb') { x = gx; y = down; }
+  else if (side === 'lb') { anchor = 'end'; x = -gx; y = down; }
+  else if (side === 'rt') { x = gx; y = -gx; }
+  else if (side === 'lt') { anchor = 'end'; x = -gx; y = -gx; }
+  t.setAttribute('text-anchor', anchor);
+  t.setAttribute('x', (x * per).toFixed(3));
+  t.setAttribute('y', (y * per).toFixed(3));
+}
+function updatePlaceLabels() {
+  // 换算链：local --(1/z)--> viewBox --(z/per)--> 屏幕，所以 1 local 单位 = 1/per 屏幕像素。
+  // 于是「屏幕多少像素」写成 viewBox 量时都要乘 per。
+  const per = poiPer();
+  const inv = (1 / view.z).toFixed(4);
+  const fs = PLACE_LABEL_PX * per;
+  for (const t of document.querySelectorAll('#yxpoi text.plabel')) {
+    const cx = Number(t.dataset.cx), cy = Number(t.dataset.cy);
+    t.setAttribute('font-size', fs.toFixed(3));
+    t.setAttribute('stroke-width', (2.6 * per).toFixed(3));
+    layoutPlaceLabel(t, t.dataset.side || 'r');
+    t.setAttribute('transform', 'translate(' + cx.toFixed(2) + ' ' + cy.toFixed(2) + ') scale(' + inv + ')');
+  }
+}
+// 标签互相压就收起一份：从「名字短的」开始让位 —— 长的地名（新烂尾楼 / USEC检查站）
+// 让掉就完全认不出了，短的（大桥 / 村庄）收起来损失最小。
+// 只在缩放档位变化时重算：平移不改变彼此的相对位置，拖动时不必每帧量 174 个矩形。
+let placeLabelSig = '';
+function declutterPlaceLabels(force) {
+  // sig 里要带上「勾了几个任务」：任务圈是地名要让位的对象之一，任务一变占用就变了。
+  const sig = mapID + '|' + floorKey + '|' + view.z.toFixed(2) + '|' + layerOn('yx_label')
+    + '|' + selectedTasks.size + ',' + doneTasks.size + (layerOn('showdonepoi') ? 'd' : '');
+  if (!force && sig === placeLabelSig) return;
+  placeLabelSig = sig;
+  const nodes = [...document.querySelectorAll('#yxpoi text.plabel')];
+  // 全部先放出来再判：上一轮被收起来的节点 getBoundingClientRect 是 0，直接量会一路跳过。
+  for (const t of nodes) {
+    if (t.dataset.side !== 'r') layoutPlaceLabel(t, 'r');
+    t.classList.remove('overlap');
+    t.classList.remove('dup');
+  }
+  if (!layerOn('yx_label') || !nodes.length) return;
+  // 同名点几乎重叠时只留一个：源数据里「轮机舱」在破冰船同一层有 4 条、「绿旋」「蓝旋」
+  // 在实验室同一层各 3 条，坐标完全一样，不折就在同一处叠几层同样的字。
+  // **同名但分开的不动** —— 街区「药店」3 家、「超市」4 家是真的不同店铺，
+  // 只有贴到 26 屏幕像素以内（肉眼就是一坨）才当成同一条地名的重复录入。
+  // 距离用圆点的屏幕矩形量，别拿 dataset 里的 local 坐标算：那套单位要过 view.z 与 per 两道换算。
+  const DUP_PX = 26;
+  const namePos = new Map();
+  for (const t of nodes) {
+    const nm = t.textContent || '';
+    const dot = t.previousSibling;
+    const bb = dot && dot.getBoundingClientRect ? dot.getBoundingClientRect() : null;
+    const cx = bb && bb.width ? bb.left + bb.width / 2 : null;
+    const cy = bb && bb.width ? bb.top + bb.height / 2 : null;
+    const prev = namePos.get(nm);
+    if (prev && cx != null && Math.hypot(prev.cx - cx, prev.cy - cy) < DUP_PX) {
+      t.classList.add('dup');
+      continue;
+    }
+    if (!prev && cx != null) namePos.set(nm, {cx, cy});
+  }
+  // 任务汉字圈先占位：地名是背景信息，任务圈是这一局真正要去的点，让地名绕开它。
+  const placed = [];
+  for (const c of document.querySelectorAll('#tasksteps circle.s-dot')) {
+    const bb = c.getBoundingClientRect();
+    if (!bb.width) continue;
+    placed.push({l: bb.left - 1, r: bb.right + 1, t: bb.top - 1, b: bb.bottom + 1});
+  }
+  const hits = (box) => placed.some(p => box.l < p.r && p.l < box.r && box.t < p.b && p.t < box.b);
+  // 重叠面积：挑方向时用「撞了多少」排序，而不是「撞了就不显示」。
+  const overlapArea = (box) => placed.reduce((s, p) => {
+    const w = Math.min(box.r, p.r) - Math.max(box.l, p.l);
+    const h = Math.min(box.b, p.b) - Math.max(box.t, p.t);
+    return s + (w > 0 && h > 0 ? w * h : 0);
+  }, 0);
+  nodes.sort((a, b) => (a.textContent || '').length - (b.textContent || '').length);
+  for (const t of nodes) {
+    if (t.classList.contains('dup')) continue;
+    // 八个方向各量一次，取重叠面积最小的那个 —— **不收起任何地名**。
+    // 曾经的做法是「八个方向都撞就 display:none」，结果街区西侧「博物馆/调解室/金融办公室」
+    // 永远不显示：那一片楼宇密集、任务圈十几个，任何方向都躲不开。
+    // 地名消失比轻微压字更糟：压住了还能认出个大概，消失了就完全不知道这里叫什么。
+    let bestSide = 'r', bestBox = null, bestArea = Infinity;
+    for (const side of PLACE_SIDES) {
+      layoutPlaceLabel(t, side);
+      const bb = t.getBoundingClientRect();
+      if (!bb.width || !bb.height) continue;
+      const box = {l: bb.left - 1, r: bb.right + 1, t: bb.top - 1, b: bb.bottom + 1};
+      const area = overlapArea(box);
+      if (area < bestArea) { bestArea = area; bestSide = side; bestBox = box; if (area === 0) break; }
+    }
+    if (bestBox) { layoutPlaceLabel(t, bestSide); placed.push(bestBox); }
+  }
 }
 function yxNode(p, ns) {
   const g = (p.g && YX_GROUPS.includes(p.g)) ? p.g : 'misc';
@@ -294,9 +853,10 @@ function yxNode(p, ns) {
     poly.append(tip);
     return poly;
   }
+  const cx = p.u * poiW, cy = p.v * poiH;
   const dot = document.createElementNS(ns, 'circle');
-  dot.setAttribute('cx', (p.u * poiW).toFixed(1));
-  dot.setAttribute('cy', (p.v * poiH).toFixed(1));
+  dot.setAttribute('cx', cx.toFixed(1));
+  dot.setAttribute('cy', cy.toFixed(1));
   dot.setAttribute('class', 'g-' + g);
   const baseR = POI_R.yxpoi;
   dot.dataset.base = String(baseR);
@@ -305,38 +865,37 @@ function yxNode(p, ns) {
   const tip = document.createElementNS(ns, 'title');
   tip.textContent = (p.n || '未命名') + (p.c ? '（' + p.c + '）' : '') + (p.d ? '\n' + p.d : '');
   dot.append(tip);
-  return dot;
+  if (!isPlaceMark(p)) return dot;
+  // 地名：点 + 右侧文字。文字不参与命中（pointer-events:none），悬停仍由圆圈接住。
+  const wrap = document.createElementNS(ns, 'g');
+  wrap.setAttribute('class', 'g-' + g);
+  wrap.append(dot);
+  const txt = document.createElementNS(ns, 'text');
+  txt.setAttribute('class', 'plabel');
+  txt.dataset.cx = cx.toFixed(2);
+  txt.dataset.cy = cy.toFixed(2);
+  // 名字只写一次：<title> 不能放进 <text> 里 —— textContent 会把两者拼起来
+  // （读出来变成「Scav地堡Scav地堡」），去重叠排序按 textContent 长度也会算错。
+  // 悬停提示已经挂在圆圈上了，这里不需要第二份。
+  txt.textContent = p.n;
+  wrap.append(txt);
+  return wrap;
 }
 const POI_LABEL = {spawns: t => ({pmc: 'PMC 出生点', scav: 'Scav 出生点', boss: 'BOSS / 守卫', bot: 'Bot'})[t] || '出生点',
   switches: t => '开关', weapons: t => '固定武器', transits: t => '转移点', loot: t => '', caches: t => ''};
-// 滢汐任务模块的任务目标点：每个点挂着她那边的 taskId，鼠标停上去直接看任务名和目标说明。
-function taskNode(p, ns) {
-  const cat = p.k || '';
-  const g = cat.indexOf('剧情') >= 0 ? 'story' : cat.indexOf('钥匙') >= 0 ? 'key' : 'quest';
-  const per = poiPer();
-  const tipText = (p.n || '任务目标') + (p.d ? '\n' + p.d : '') + (cat ? '\n' + cat : '');
-  if (p.p && p.p.length > 2) {
-    const poly = document.createElementNS(ns, 'polygon');
-    poly.setAttribute('points', p.p.map(pt => (pt[0] * poiW).toFixed(1) + ',' + (pt[1] * poiH).toFixed(1)).join(' '));
-    poly.setAttribute('class', 't-' + g);
-    poly.setAttribute('stroke-width', (1.4 * per / view.z).toFixed(3));
-    const tip = document.createElementNS(ns, 'title');
-    tip.textContent = tipText;
-    poly.append(tip);
-    return poly;
-  }
-  const dot = document.createElementNS(ns, 'circle');
-  dot.setAttribute('cx', (p.u * poiW).toFixed(1));
-  dot.setAttribute('cy', (p.v * poiH).toFixed(1));
-  dot.setAttribute('class', 't-' + g);
-  const baseR = POI_R.yxtask;
-  dot.dataset.base = String(baseR);
-  dot.setAttribute('r', (baseR * per / view.z).toFixed(3));
-  dot.setAttribute('stroke-width', (1.2 * per / view.z).toFixed(3));
-  const tip = document.createElementNS(ns, 'title');
-  tip.textContent = tipText;
-  dot.append(tip);
-  return dot;
+// 步骤文字的统一拼法。两处（悬停提示 stepTip / 悬停卡片 stepTipShow）都走这里。
+// 为什么要有：`task-points.json` 有两种来源，我们自己的点带步骤号 i，
+// 另一份补齐的点只有描述 d、没有 i（684 个点里 193 个是这种，全是 s=2）。
+// 直接 '第 ' + p.i + ' 步' 就会印出「第 undefined 步」。
+// 这里连字符串 "undefined" / "null"（数据被 JSON.stringify 过一次的那种）一起挡掉。
+function stepHeadText(p) {
+  const raw = p && p.i;
+  const ok = raw != null && raw !== '' && raw !== 'undefined' && raw !== 'null' && !Number.isNaN(Number(raw));
+  const head = ok ? '第 ' + raw + ' 步' : '';
+  const d = (p && p.d) ? String(p.d) : '';
+  if (head && d) return head + '：' + d;
+  if (head) return head;
+  return d;
 }
 // 任务步骤点位（我们自己的 tasks.json：每条 objective 的 zone 是一块区域，c 是它的中心点）。
 // 鼠标停上去：任务名 / 第几步：这一步要做什么 / 可选标记 + 动作类型。
@@ -345,8 +904,12 @@ function stepTip(p) {
   const lines = [];
   const name = stepNames[p.t];
   if (name) lines.push(name);
-  lines.push('第 ' + p.i + ' 步' + (p.d ? '：' + p.d : ''));
+  // 合并库的点：我们那份带步骤序号 i，另一份只有「这一步做什么」——
+  // 没有 i 就不要写「第 undefined 步」。拼法统一在 stepHeadText。
+  const head = stepHeadText(p);
+  if (head) lines.push(head);
   const extra = [];
+  if (p.f) extra.push('第 ' + p.f + ' 层');
   if (p.o) extra.push('可选');
   if (STEP_TY[p.ty]) extra.push(STEP_TY[p.ty]);
   if (extra.length) lines.push(extra.join(' · '));
@@ -448,6 +1011,41 @@ function stepNode(group, ns, colorByTask) {
   return g;
 }
 
+// 同一步骤挤在一处的两个点，并成一个圈。
+//
+// 为什么会挤：`task-points.json` 的 zone 中心来自游戏数据，同一个 objective 有时挂了好几个
+// 几乎重合的 zone（`赚点快钱 - 1` 的「安放广告海报」挂了 5 个，其中 2 个只差 5.8‰；
+// `风火轮` 的 19 个里 2 个差 4.9‰；factory「这是什么梗？」差 3.8‰）。生成期按
+// DESC_MIN 去重过，但这几条的描述完全一样、坐标又没进 DEDUP_R=1.5‰，于是留到了运行期。
+//
+// 判据必须三条同时成立，少一条就会并错：
+//   1) 同一个任务（不同任务的点靠得近是真实的地形重叠，比如同一栋楼里两个任务）；
+//   2) 同一个步骤号 i（不同步骤是「先做这个再做那个」，并了就丢掉一步）；
+//   3) 距离 <= STEP_MERGE_R。
+// STEP_MERGE_R 取 8‰：实测这四个并组最大跨度 5.8‰，而 12 个图里最近的两个「不同步骤」
+// 点相距都远大于此；再放大到 10‰ 结果不变（仍是 604 → 600），说明 8‰ 已在平台区。
+// 合并后坐标为组内平均，避免连锁吞点后整体漂到一侧。
+const STEP_MERGE_R = 0.008;
+function mergeNearSteps(rows) {
+  const groups = [];
+  for (const p of rows) {
+    const i = String(p.i == null ? '' : p.i);
+    let hit = null;
+    for (const g of groups) {
+      if (g.t !== p.t || g.i !== i) continue;
+      if (Math.hypot(g.u - p.u, g.v - p.v) <= STEP_MERGE_R) { hit = g; break; }
+    }
+    if (!hit) { groups.push({ t: p.t, i: i, u: p.u, v: p.v, n: 1, pts: [p] }); continue; }
+    hit.u = (hit.u * hit.n + p.u) / (hit.n + 1);
+    hit.v = (hit.v * hit.n + p.v) / (hit.n + 1);
+    hit.n += 1;
+    hit.pts.push(p);
+  }
+  // 只有一个成员的组原样返回（保持对象引用，别处可能按引用比较）；
+  // 合并过的组给一条虚拟点位，u/v 用平均后的坐标，其余字段沿用第一个。
+  return groups.map(g => (g.n === 1 ? g.pts[0] : Object.assign({}, g.pts[0], { u: g.u, v: g.v })));
+}
+
 function renderDots(name) {
   const svg = poiSvg[name];
   if (!svg) return;
@@ -459,20 +1057,21 @@ function renderDots(name) {
   const key = mapID + '|' + floorKey + (layerOn('showdonepoi') ? '|d' : '');
   if (key === renderedDots[name]) return;
   renderedDots[name] = key;
-  let rows = ((poiData[name] || {})[mapID] || []).filter(floorMatch);
-  // 已完成的任务不再画点：这两层（任务步骤 / 滢汐任务点）是按「全部任务」生成的，
-  // 不筛的话做完的任务会一直留在图上，看着像没做。需要回看时勾「显示已完成任务的点位」。
-  // doneTasks 声明在下面（1042 行附近），但 renderDots 的所有调用点都在 fetch 回调和
-  // 事件处理里 —— 那时整段脚本已经执行完，取到的是初始化好的 Set，不会踩 TDZ。
-  if (!layerOn('showdonepoi')) {
-    if (name === 'tasksteps') rows = rows.filter(p => !doneTasks.has(p.t));
-    else if (name === 'yxtask') rows = rows.filter(p => !doneTasks.has(p.task));
+  let rows = poiRowsOf(name, mapID).filter(floorMatch);
+  // 只画「自己接了的」任务点位。任务步骤层是按「全部任务」生成的，
+  // 以前只剔已完成的，于是没接的任务也铺满地图 —— 用户没接「收视灵药」「赚点快钱」，
+  // 图上却全是它们的点，还带着 PVP / PVE / PVP 赛季几个同名变体。
+  // 现在以「已勾选」为准；勾了「显示已完成任务的点位」时再把做完的放回来回看。
+  // selectedTasks / doneTasks 声明在下面（1042 行附近），但 renderDots 的所有调用点都在
+  // fetch 回调和事件处理里 —— 那时整段脚本已经执行完，取到的是初始化好的 Set，不会踩 TDZ。
+  if (name === 'tasksteps') {
+    const showDone = layerOn('showdonepoi');
+    rows = mergeNearSteps(rows.filter(p => selectedTasks.has(p.t) || (showDone && doneTasks.has(p.t))));
   }
   const ns = 'http://www.w3.org/2000/svg';
   const frag = document.createDocumentFragment();
   for (const p of rows) {
     if (name === 'yxpoi') { frag.append(yxNode(p, ns)); continue; }
-    if (name === 'yxtask') { frag.append(taskNode(p, ns)); continue; }
     if (name === 'tasksteps') { continue; }   // 单独走下面合并逻辑
     const dot = document.createElementNS(ns, 'circle');
     dot.setAttribute('cx', (p.u * poiW).toFixed(1));
@@ -530,7 +1129,9 @@ function renderDots(name) {
     stepRouteInfo = new Map();
     let ci = 0;
     for (const [tid, arr] of byTask) {
-      arr.sort((a, b) => (a.k || 0) - (b.k || 0) || a.i - b.i);
+      // 排序：楼层 → 步骤号。另一份来源的点没有 i（undefined），
+      // 直接 a.i - b.i 会算出 NaN，整串顺序变成插入顺序 —— 用 || 0 兜住。
+      arr.sort((a, b) => String(a.f || '').localeCompare(String(b.f || '')) || (a.i || 0) - (b.i || 0));
       colors.set(tid, stepTaskColor(ci++));
       stepColors.set(tid, colors.get(tid));
       stepRouteInfo.set(tid, arr);
@@ -588,20 +1189,25 @@ function renderDots(name) {
     if (stepTipEl) stepTipEl.hidden = true;
   }
   svg.replaceChildren(frag);
-  if (name === 'yxpoi') applyYxGroups();
+  if (name === 'yxpoi') { applyYxGroups(); updatePlaceLabels(); declutterPlaceLabels(true); }
   applyView();   // 刚铺完的点是按「当前地图宽度」算的，重算一次保证屏幕像素一致
 }
 function countLayer(name) {
   if (name === 'extracts') return (extractData[mapID] || []).filter(pin => pin.image === floorImage).length;
-  if (name === 'quests') return document.querySelectorAll('#questPins .qpin').length;
+  if (name === 'quests') return document.querySelector('#quests').childElementCount;
   if (name === 'doors') return (doorData[mapID] || []).filter(floorMatch).length;
   if (name === 'track') return track.filter(p => p.f === floorKey).length;
-  let rows = (poiData[name] && poiData[name][mapID] || []).filter(floorMatch);
-  // 数字必须跟图上画出来的一致：这两层默认剔掉已完成任务，计数就得剔。
-  // 否则左边写 16 个、图上只有 7 个，看着像漏画了。
-  if (!layerOn('showdonepoi')) {
-    if (name === 'tasksteps') rows = rows.filter(p => !doneTasks.has(p.t));
-    else if (name === 'yxtask') rows = rows.filter(p => !doneTasks.has(p.task));
+  let rows = poiRowsOf(name, mapID).filter(floorMatch);
+  // 数字必须跟图上画出来的一致：这两层只画已接任务（勾了「显示已完成」时加上做完的），
+  // 计数也照同一套规则筛，否则左边写 16 个、图上只有 7 个，看着像漏画了。
+  if (name === 'tasksteps') {
+    const showDone = layerOn('showdonepoi');
+    rows = mergeNearSteps(rows.filter(p => selectedTasks.has(p.t) || (showDone && doneTasks.has(p.t))));
+    // 还要再按「同一个位置」折一次：renderDots 里不同任务落在同一格会合成一个圈，
+    // 这里不折就会 81 对 78 —— 数字比图上的圈多，看着还是漏画。
+    const seen = new Set();
+    for (const p of rows) seen.add(p.u.toFixed(3) + ',' + p.v.toFixed(3));
+    return seen.size;
   }
   return rows.length;
 }
@@ -623,6 +1229,15 @@ function renderSummary() {
   if (info.duration) parts.push('⏱ <b>' + info.duration + ' 分钟</b>');
   if (info.players) parts.push('👥 <b>' + info.players + ' 人</b>');
   if (info.enemies) parts.push('💀 <b>' + info.enemies + ' 类敌人</b>');
+  // 位置新鲜度：截图是手动按的，超过 15 秒没新图就明确标出来，
+  // 免得对着早就走过的坐标继续看路线。
+  if (lastPosition) {
+    const age = posAgeMs();
+    const sec = Math.round(age / 1000);
+    parts.push(posStale()
+      ? '📍 <b class="stale">位置 ' + (sec >= 60 ? Math.floor(sec / 60) + ' 分 ' + (sec % 60) + ' 秒' : sec + ' 秒') + ' 未更新</b>'
+      : '📍 <b>' + (sec < 2 ? '刚刚' : sec + ' 秒前') + '定位</b>');
+  }
   box.innerHTML = parts.join('&nbsp;&nbsp;');
 }
 function renderAllLayers() {
@@ -636,6 +1251,8 @@ function renderAllLayers() {
   drawOverlay();
 }
 function persistLayers() {
+  // 小地图（mini 模式）是同一份页面的第二个实例：写侧只留主页面一个作者，否则两边互相覆盖。
+  if (MINI_MODE) return;
   clearTimeout(layerSave);
   layerSave = setTimeout(() => {
     fetch('layers', {method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -657,7 +1274,7 @@ for (const box of layerBoxes) {
   };
 }
 const layersAll = document.querySelector('#layersall');
-layersAll.onclick = () => {
+if (layersAll) layersAll.onclick = () => {
   // 「全开/全关」只管图层开关，不管 showdonepoi（它是「要不要回看已做完的」，
   // 和其它图层的默认状态无关；把它算进来会让按钮永远停在「全关」）。
   const allBoxes = layerBoxes.filter(b => b.dataset.layer !== 'showdonepoi');
@@ -699,8 +1316,13 @@ function baseSrcOf(map) {
   const f = floorOf(map);
   return (f && f.Svg) || map.Svg || map.Image || '';
 }
-// 同一张矢量图里按楼层分组画的图（工厂的 地下/地面/二楼/三楼）只显示当前那层，
-// 其余分组隐藏；不是楼层分组的（连接件、楼梯口之类）始终显示。
+// 同一张矢量图里按楼层分组画的图只显示当前那层，其余分组隐藏；
+// 不是楼层分组的（连接件、楼梯口之类）始终显示。
+//
+// 组名有两套写法，必须都认：
+//   - 旧简化底图：basement / main / level2 / level3（写在 maps.json 的 SvgGroup）
+//   - tarkov.dev 官方底图：Basement / Ground_Floor / Second_Floor / Third_Floor（= maps.json 的 Group）
+// 只认 SvgGroup 的话，换成官方底图后工厂四层会全部叠着画。
 function setSvgGroups(map) {
   const node = mapsvg.firstElementChild;
   if (!node || node.nodeName.toLowerCase() !== 'svg') return;
@@ -708,11 +1330,75 @@ function setSvgGroups(map) {
   // 每层一个文件的图（实验室/迷宫）不需要按分组切层；破冰船是一张图里按甲板分组，仍要切。
   if (cur && cur.Svg && !cur.SvgGroup) return;
   const groups = ((map && map.Floors) || []).filter(f => f.SvgGroup || f.Group);
-  if (!groups.length) return;
+  if (!groups.length) return setSvgGroundOnly(node);
+  // 官方工厂把同一层拆成 Floor/Wall/Stairs/Obstacles 等兄弟组，用后缀区分楼层：
+  // 无后缀 = 地面、-b = 地下、-2 = 二楼、-3 = 三楼。只认 Basement/Ground_Floor/
+  // Second_Floor/Third_Floor 这四个组名的话，站在二楼会同时看到三楼墙体和一楼地板。
+  const sufOf = f => {
+    const g = (f.Group || '').toLowerCase();
+    if (g.startsWith('basement')) return 'b';
+    if (g.startsWith('ground')) return '';
+    const m = g.match(/^(second|third|fourth|fifth)_floor$/);
+    return m ? { second: '2', third: '3', fourth: '4', fifth: '5' }[m[1]] : null;
+  };
+  const curSuf = cur ? sufOf(cur) : null;
   for (const g of node.querySelectorAll('g[id]')) {
-    const f = groups.find(x => (x.SvgGroup || x.Group) === g.id);
-    if (!f) continue;
-    g.style.display = floorKeyOf(f) === floorKey ? '' : 'none';
+    // 一个楼层可能有两个组名，命中任意一个就归到这一层。
+    const f = groups.find(x => x.SvgGroup === g.id || x.Group === g.id);
+    if (f) {
+      g.style.display = floorKeyOf(f) === floorKey ? '' : 'none';
+      continue;
+    }
+    const s = suffixOfGroup(g.id);
+    if (s === null || curSuf === null) continue;
+    g.style.display = s === curSuf ? '' : 'none';
+  }
+}
+// 从组名判楼层：'' = 地面，'b' = 地下，'1'..'5' = 对应楼层，null = 不是楼层组（连接件等，始终显示）。
+// 实测官方底图的后缀写法（10 张图）：
+//   -U / -b                地下（Floor-U、Tarmac-U、Wall-b）
+//   -1 / -2 / … / -5       对应楼层（Buildings-2、Garages-2、Floor-3）
+//   -1f / -2f / -3f        对应楼层（海关 Big_red-2f、Streamers-1f、3s-2f）
+//   -locked                锁定房间，楼层跟着前缀走（3s-1f-locked）
+//   X_Level / X_Floor      图层本体（Ground_Level / Second_Floor），由调用方精确匹配
+function suffixOfGroup(id) {
+  // 楼梯另带 -up / -down 方向后缀（Stairs-2-down、Stairs-3-down），先剥掉再判楼层，
+  // 否则这些组会被当成「地面」而一直显示，站二楼就能看见通往三楼的楼梯。
+  let s = (id || '').replace(/-locked$/, '').replace(/-(up|down)$/, '');
+  const m = s.match(/-(U|b|[1-5])f?$/);
+  if (m) return m[1] === 'U' ? 'b' : m[1];
+  if (/_(Level|Floor)$/.test(s) || s === 'Basement') return null;
+  // 无后缀的普通组（Roads / Buildings / Rocks / Trees…）属于地面。
+  return '';
+}
+// 官方底图只有工厂在 maps.json 里有楼层数据（四层：Basement / Ground_Floor /
+// Second_Floor / Third_Floor），走上面那支精确匹配；其余图 svg 也按楼层拆成多个 <g>，
+// 但没有楼层表，必须默认只显示地面层，否则地下 + 一楼 + 二楼 + … 会全部叠着画
+// （实测海关五层叠起来，地形和道路完全糊掉）。
+//
+// 判据（唯一有判别力的那条，见 AGENTS.md）：任务区块压在地形上的覆盖率
+// `_probe/official-svg/zonefit-layers.html`。切层后 9 张图 7 张持平或提升
+// （海关 98.17→98.59、海岸线 98.55→99.85、立交桥 98.22→99.11、街区 99.17→99.66）。
+// 工厂从 96.50 掉到 93.83，`factory-layers.html` 证明那是地下层的合法贡献 ——
+// 把 Basement 加回来就回到 96.53，而工厂本来就有楼层表、不走这支，所以不受影响。
+//
+// 组名规律（实测官方 10 张图）：
+//   Ground_Level / Ground / main             → 地面本体
+//   无后缀的组（Roads / Buildings / Rocks…）  → 也是地面
+//   Underground_Level / First_Floor / … Fifth_Floor → 地下 / 楼上（由精确匹配或 OFF_FLOOR_GROUP_RE 处理）
+//   -U 结尾（Floor-U / Stairs-U / Tarmac-U）= 地下，-b 结尾 = 地下（工厂）
+//   -1/-2/-3/-4/-5 结尾 = 对应楼层（Buildings-2 / Floor-3 / Garages-2）
+//   -Nf 结尾（海关 Big_red-2f / Streamers-1f / 3s-2f）= 对应楼层
+//   -locked 结尾 = 锁定房间，楼层跟前缀走（3s-1f-locked）
+//   -up / -down 结尾 = 楼梯方向，剥掉再判楼层（Stairs-2-down 属于二楼）
+// 注意 X_Floor 组本身常常是空壳，实体在 Buildings-2 / Big_red-2f 这类兄弟组里，
+// 所以不能只藏 X_Floor —— 后缀一起藏才是对的。
+const OFF_FLOOR_GROUP_RE = /^(Underground_Level|First_Floor|Second_Floor|Third_Floor|Fourth_Floor|Fifth_Floor)$/;
+function setSvgGroundOnly(node) {
+  for (const g of node.querySelectorAll('g[id]')) {
+    const id = g.id || '';
+    const s = suffixOfGroup(id);
+    if (OFF_FLOOR_GROUP_RE.test(id) || ['b', '1', '2', '3', '4', '5'].includes(s)) g.style.display = 'none';
   }
 }
 async function showBase(map) {
@@ -747,6 +1433,10 @@ async function showBase(map) {
     mapsvg.hidden = true;
     image.hidden = !src;
     if (src && image.getAttribute('src') !== src) image.src = src;
+    if (MINI_MODE) {
+      if (image.complete) miniFit();
+      else image.addEventListener('load', () => miniFit(), { once: true });
+    }
   }
 }
 const title = document.querySelector('h1');
@@ -767,8 +1457,15 @@ function applyView() {
   }
   mapEl.style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.z})`;
   mapEl.style.setProperty('--inv', String(1 / view.z));
+  if (extracts && !extracts.hidden) {
+    const sig = floorImage + '|' + view.z.toFixed(2);
+    if (sig !== exitSig) {
+      exitSig = sig;
+      extracts.querySelectorAll('.exit').forEach(placeExitLabel);
+    }
+  }
   const per = poiPer();
-  for (const c of document.querySelectorAll('#loot circle, #caches circle, #spawns circle, #switches circle, #weapons circle, #transits circle, #yxpoi circle, #yxtask circle, #tasksteps circle')) {
+  for (const c of document.querySelectorAll('#loot circle, #caches circle, #spawns circle, #switches circle, #weapons circle, #transits circle, #yxpoi circle, #tasksteps circle')) {
     const base = Number(c.dataset.base);
     if (!base) continue;
     c.setAttribute('r', (base * per / view.z).toFixed(3));
@@ -780,9 +1477,12 @@ function applyView() {
     const tx = t.getAttribute('x'), ty = t.getAttribute('y');
     t.setAttribute('transform', 'translate(' + tx + ' ' + ty + ') scale(' + (1 / view.z).toFixed(4) + ') translate(' + (-tx) + ' ' + (-ty) + ')');
   }
-  for (const a of document.querySelectorAll('#yxpoi polygon, #yxtask polygon, #tasksteps polygon')) {
+  for (const a of document.querySelectorAll('#yxpoi polygon, #tasksteps polygon')) {
     a.setAttribute('stroke-width', (1.4 * per / view.z).toFixed(3));
   }
+  // 地名文字的屏上字号 / 偏移 / 反向缩放都在这里跟着 view.z 重算，缩放时才不会糊成一片。
+  updatePlaceLabels();
+  declutterPlaceLabels(false);
   for (const ln of document.querySelectorAll('#tasksteps line.s-route')) {
     ln.setAttribute('stroke-width', (2.2 * per / view.z).toFixed(3));
   }
@@ -791,13 +1491,50 @@ function applyView() {
   }
   for (const aw of document.querySelectorAll('#tasksteps polygon.s-arrow')) placeArrow(aw, per);
 }
+// 把 u/v（相对底图 0..1）摆到视口正中。**所有**「居中到某个点」都必须走这里。
+// 关键：u/v 是相对**内容**（#map 里那张 img/svg）的比例，所以系数只能是内容尺寸
+// mapEl.offsetWidth/offsetHeight，不能是视口尺寸 screenEl.clientWidth/Height。
+// 小地图里 #screen 撑满 iframe、#map 只是按 contain 塞进去的那块，两张尺寸能差 200 多 px
+// （海关 1.99 宽 → 上下留一大截）。拿视口高算，v 的系数就凭空变大、误差随 view.z 线性放大：
+// 用户报的「小地图放大后跟踪就不居中了」就是这个 —— autoFit 状态走 miniFit（用 mapEl，对），
+// 一放大 miniAutoFit 关掉改走 centerOnArrow（原来用 rect，错），立刻开始偏、越大越偏。
+function centerViewOn(u, v, zMin) {
+  const w = screenEl.clientWidth || 1;
+  const h = screenEl.clientHeight || 1;
+  const mw = mapEl.offsetWidth || w;
+  const mh = mapEl.offsetHeight || h;
+  if (zMin > 0) view.z = Math.max(view.z, zMin);
+  view.x = w / 2 - u * mw * view.z;
+  view.y = h / 2 - v * mh * view.z;
+  clampView();
+  applyView();
+}
 function clampView() {
   const w = screenEl.clientWidth || 1, h = screenEl.clientHeight || 1;
-  view.x = Math.min(0, Math.max(w * (1 - view.z), view.x));
-  view.y = Math.min(0, Math.max(h * (1 - view.z), view.y));
+  // 可移动范围按「内容缩放后的尺寸」算，不能只看 z：
+  // 地图比视口大时（z>1，或整图铺满但更长）左上角只能落在 [空闲宽度, 0]（负值到 0）；
+  // 地图比视口小时（小地图里整图塞进去），允许在 [0, 空闲] 之间居中，否则会贴在角上。
+  const cw = (mapEl.offsetWidth || w) * view.z;
+  const ch = (mapEl.offsetHeight || h) * view.z;
+  const ax = w - cw, ay = h - ch;
+  // 小地图跟随：把人放正中间所需的偏移量恰好是半个视口 ——
+  // 箭头在 u=0 时要 view.x = w/2（超出严格上界 0 有 w/2），u=1 时 view.x = w/2 - cw
+  // （超出严格下界 w-cw 也是 w/2）。所以「半屏」就是让图上任意一点都能居中的最小松弛量。
+  // 不给这半屏，贴着地图边缘走时箭头会被夹在边上（用户报的「边缘不居中」就是这个）。
+  const slack = (MINI_MODE && miniFollow) ? 0.5 : 0;
+  const sx = w * slack, sy = h * slack;
+  view.x = Math.min(Math.max(ax, 0) + sx, Math.max(Math.min(ax, 0) - sx, view.x));
+  view.y = Math.min(Math.max(ay, 0) + sy, Math.max(Math.min(ay, 0) - sy, view.y));
 }
 function zoomAt(cx, cy, factor) {
-  const nz = Math.min(ZMAX, Math.max(ZMIN, view.z * factor));
+  // 小地图：用户一旦自己缩放，就关掉 autoFit。
+  // 不关的话 render() 每 750ms 会跑一次 miniFit()，把视口按「整图等比塞进去」重算一遍 ——
+  // 表现就是「滚轮放大一下，马上跳回原大小」。壳上的加减按钮自己会关，但滚轮/双击/
+  // 双指缩放走的是这里和下面的 pointermove，以前漏了。
+  if (MINI_MODE) miniAutoFit = false;
+  // 小地图允许缩到「整图塞进小窗」（z<1）；主页面保持 1..12，不然会被缩成一小块。
+  const zmin = MINI_MODE ? 0.05 : ZMIN;
+  const nz = Math.min(ZMAX, Math.max(zmin, view.z * factor));
   if (Math.abs(nz - view.z) < 1e-4) return;
   view.x = cx - (cx - view.x) * (nz / view.z);
   view.y = cy - (cy - view.y) * (nz / view.z);
@@ -808,6 +1545,30 @@ function zoomAt(cx, cy, factor) {
 function resetView() {
   view.x = 0; view.y = 0; view.z = 1;
   applyView();
+  if (MINI_MODE) { miniAutoFit = true; miniFit(); }
+}
+// 小地图：把整张图等比塞进这块 iframe（原来 mini.html 自己算 fit()，现在由同一套页面做）。
+// autoFit 开着时每帧重算 —— 底图是异步换了 src 才有的尺寸，一次性算准不现实。
+let miniAutoFit = true;
+function miniFit() {
+  if (!MINI_MODE || !miniAutoFit) return;
+  const w = screenEl.clientWidth || 0, h = screenEl.clientHeight || 0;
+  const mw = mapEl.offsetWidth || 0, mh = mapEl.offsetHeight || 0;
+  if (!w || !h || !mw || !mh) return;
+  // 整图可见（contain）：小地图要和主界面显示「同一份内容」，主界面看到的是整张图，
+  // 小窗就不能只给一个放大的局部。上下多出来的那条空白由 #screen/#map 的深色底兜住，
+  // 看起来是留边，不是透出桌面。
+  const s = Math.min(w / mw, h / mh);
+  const z = Math.max(0.05, Math.min(ZMAX, s));
+  view.z = z;
+  // 有实时位置就以箭头为中心；位置过期（上一局）就用地图中心，别把视口推到图外。
+  const lp = lastPosition && !posStale() ? lastPosition : null;
+  const cu = lp ? Math.min(1, Math.max(0, lp.U)) : 0.5;
+  const cv = lp ? Math.min(1, Math.max(0, lp.V)) : 0.5;
+  view.x = w / 2 - cu * mw * z;
+  view.y = h / 2 - cv * mh * z;
+  clampView();
+  applyView();
 }
 if (typeof ResizeObserver === 'function') {
   let lastW = 0, lastH = 0;
@@ -815,6 +1576,8 @@ if (typeof ResizeObserver === 'function') {
     const w = mapEl.clientWidth, h = mapEl.clientHeight;
     if (w === lastW && h === lastH) return;
     lastW = w; lastH = h;
+    // 小地图：底图是异步插进来的，尺寸一变就得重新等比塞一遍，否则会一直停在上一次的空尺寸上。
+    if (MINI_MODE) miniFit();
     applyView();
   }).observe(mapEl);
 }
@@ -853,6 +1616,8 @@ screenEl.addEventListener('pointermove', e => {
   pt.x = e.clientX; pt.y = e.clientY;
   const r = screenEl.getBoundingClientRect();
   if (pointers.size === 2 && pinch) {
+    // 双指缩放直接改 view.z（不走 zoomAt），同样要关 autoFit。
+    if (MINI_MODE) miniAutoFit = false;
     const [a, b] = [...pointers.values()];
     const d = Math.hypot(a.x - b.x, a.y - b.y);
     const nz = Math.min(ZMAX, Math.max(ZMIN, pinch.z0 * d / pinch.d0));
@@ -861,6 +1626,8 @@ screenEl.addEventListener('pointermove', e => {
     view.x = mx - (pinch.mx - r.left - pinch.x0) * (nz / pinch.z0);
     view.y = my - (pinch.my - r.top - pinch.y0) * (nz / pinch.z0);
   } else if (pointers.size === 1) {
+    // 小地图里手动拖动同样要关 autoFit，否则下一拍 miniFit() 会把位置算回去（拖了等于没拖）。
+    if (MINI_MODE) miniAutoFit = false;
     view.x += dx; view.y += dy;
   } else return;
   clampView();
@@ -874,7 +1641,8 @@ function endPointer(e) {
 screenEl.addEventListener('pointerup', endPointer);
 screenEl.addEventListener('pointercancel', endPointer);
 screenEl.addEventListener('lostpointercapture', endPointer);
-document.querySelector('#zoombar').addEventListener('click', e => {
+const zoomBarEl = document.querySelector('#zoombar');
+if (zoomBarEl) zoomBarEl.addEventListener('click', e => {
   const b = e.target.closest('button');
   if (!b) return;
   const cx = screenEl.clientWidth / 2, cy = screenEl.clientHeight / 2;
@@ -981,7 +1749,7 @@ asEnabled.onchange = asSave;
 asFollow.onchange = asSave;
 asSeconds.onchange = asSave;
 asLoad();
-setInterval(() => { if (!document.hidden) asLoad(); }, 2000);
+setInterval(() => { if (!document.hidden && !MINI_MODE) asLoad(); }, 2000);
 
 // 截图清理：只删本程序按出来的自动截图（shotmarks.json 记的按键时间点），手动截图不动。
 const scEnabled = document.querySelector('#scEnabled');
@@ -1017,6 +1785,7 @@ function scPaint(s) {
   bits.push('其中自动 ' + (s.auto || 0) + ' 张');
   bits.push('保留最近 ' + s.keep + ' 张');
   if (s.deleted) bits.push('已删 ' + s.deleted + ' 张 / ' + fmtBytes(s.freed));
+  if (s.blocked) bits.push('还有 ' + s.pendingCount + ' 张删不动（' + fmtBytes(s.pendingBytes) + '），已生成清理脚本');
   if (s.last) bits.push('最近一次 ' + s.last);
   if (s.error) bits.push(s.error);
   scLine.textContent = bits.join(' · ');
@@ -1047,26 +1816,41 @@ document.querySelector('#scRun').onclick = async () => {
       return;
     }
     const d = await r.json();
-    scNoteSet(d.deleted ? ('删了 ' + d.deleted + ' 张，释放 ' + fmtBytes(d.freed)) : '没有可删的（自动截图还没超过保留张数）', 8000);
+    scNoteSet(scRunNote(d), 12000);
     scPaint(d);
   } catch (e) {
     scNoteSet('清理失败：' + e);
   }
 };
+// scRunNote 把一次清理的结果说成人话。删不动时必须给出下一步动作——
+// 以前这里对 deleted:0 一律回「没有可删的」，把 HIPS 拦截伪装成了「本来就没东西删」。
+function scRunNote(d) {
+  if (d.blocked && d.pendingCount) {
+    return '删不动 ' + d.pendingCount + ' 张（' + fmtBytes(d.pendingBytes) + '）：安全软件拦住了本程序的删除操作。' +
+           '已生成 ' + d.pendingBat + '，双击运行一次即可清掉。';
+  }
+  if (d.deleted) return '删了 ' + d.deleted + ' 张，释放 ' + fmtBytes(d.freed);
+  return '没有可删的（自动截图还没超过保留张数）';
+}
 scEnabled.onchange = scSave;
 scKeep.onchange = scSave;
 scLoad();
-setInterval(() => { if (!document.hidden) scLoad(); }, 4000);
+setInterval(() => { if (!document.hidden && !MINI_MODE) scLoad(); }, 4000);
 let updateTimer = null;
 function updatePaint(s) {
   if (!s) return;
+  // 百分比是「这一次更新整体走到哪」：只有一句「正在更新：下载地图数据…」时，
+  // 9MB 下到一半和卡死看起来是一样的，用户没法判断该等还是该重开。
+  const pct = Math.max(0, Math.min(100, s.percent || 0));
+  const bar = s.running ? '[' + pct + '%] ' : (s.done ? '[100%] ' : '');
   if (s.running) {
     updateBtn.disabled = true;
-    updateLine.textContent = ['正在更新：' + (s.step || '准备中'), ...(s.msgs || [])].join('\n');
+    updateLine.textContent = '正在更新：' + bar + (s.step || '准备中') +
+      ((s.msgs || []).length ? '\n' + (s.msgs || []).join('\n') : '');
     updateLine.style.whiteSpace = 'pre-line';
   } else if (s.error) {
     updateBtn.disabled = false;
-    updateLine.textContent = '更新失败：' + s.error;
+    updateLine.textContent = '更新失败' + (pct ? '（停在 ' + pct + '%）' : '') + '：' + s.error;
   } else if (s.done) {
     updateBtn.disabled = true;
     updateLine.textContent = ['更新完成（' + (s.updated || '') + '），页面即将刷新', ...(s.msgs || [])].join('\n');
@@ -1102,7 +1886,7 @@ const questsSvg = document.querySelector('#quests');
 const questPins = document.querySelector('#questPins');
 const TASK_COLORS = ['#63e6be','#ffd166','#ff8fab','#74c0fc','#c0eb75','#ffa94d','#e599f7','#66d9e8','#f783ac','#b197fc'];
 let allTasks = [], selectedTasks = new Set(), doneTasks = new Set(), expandedTasks = new Set(),
-    taskIndex = new Map(), prereqNames = new Map(), taskSecOpen = {locked: false, done: false},
+    taskIndex = new Map(), prereqNames = new Map(), taskSecOpen = {ready: false, locked: false, done: false},
     tasksReady = false, taskSig = '', saveTimer, savingNow = false;
 function mapTaskList() {
   return allTasks.filter(task => (task.maps || []).includes(mapID) || task.objectives.some(o => o.zones.some(z => z.map === mapID)));
@@ -1120,9 +1904,8 @@ function taskColor(task) {
   const index = list.findIndex(t => t.id === task.id);
   return TASK_COLORS[Math.max(0, index) % TASK_COLORS.length];
 }
-function taskNumber(task) {
-  return String(mapTaskList().findIndex(t => t.id === task.id) + 1);
-}
+// taskNumber() 在 v1.2.41 取消数字角标后已无人调用，随之删除 —— 别再加回来，
+// 任务面板里的序号是「这张图上第几个任务」，换一张图就变，不能当地图上的定位标识。
 function hasPlace(task) {
   // 有地图归属，或者目标里带坐标，才算「游戏里知道去哪儿做」。
   return (task.maps || []).length > 0 || (task.objectives || []).some(o => (o.zones || []).length > 0);
@@ -1138,6 +1921,7 @@ function updateTaskMeta() {
   document.querySelector('#taskclear').hidden = chosen === 0;
 }
 function persistTasks() {
+  if (MINI_MODE) return;
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
     // 必须归零：这个变量留着上一次的定时器 id 就永远为真，
@@ -1222,7 +2006,7 @@ function finishPrereqs(task) {
 // 只重画 poi 层，不整块 renderAllLayers（撤离点/门那些和进度无关，没必要重算）。
 function refreshPoiLayers() {
   // 只有这两层会按完成状态筛点，别把 loot / spawns 那些几百个点也重算一遍。
-  for (const name of ['tasksteps', 'yxtask']) {
+  for (const name of ['tasksteps']) {
     if (!poiData[name]) continue;
     renderedDots[name] = undefined;
     renderDots(name);
@@ -1278,19 +2062,39 @@ async function gotoZone(wantMap, wantImage, center, wantFloor) {
       await fetch('manual-floor?id=' + encodeURIComponent(floorKeyOf(f)), {method: 'POST'});
       await new Promise(r => setTimeout(r, 800));
     }
-    const rect = screenEl.getBoundingClientRect();
     const pad = 0.022;
     const u = Math.min(1 - pad, Math.max(pad, center[0]));
     const v = Math.min(1 - pad, Math.max(pad, center[1]));
-    view.z = Math.max(view.z, 5);
-    view.x = rect.width / 2 - u * rect.width * view.z;
-    view.y = rect.height / 2 - v * rect.height * view.z;
-    clampView();
-    applyView();
+    centerViewOn(u, v, 5);
     flashSpot(u, v);
   } catch (e) {
     statusLine.textContent = '定位失败：' + e;
   }
+}
+// 定位到合并库里的一个点（任务卡片缩略图、图上点位共用）。
+// 和 gotoZone 的区别：点的坐标就是 u/v，没有 zone 那种 image 字段 —— 楼层按 f 找，
+// 找不到就留在当前层（上层/下层点位在这张图上本来就能看见）。
+async function gotoPoint(wantMap, point) {
+  if (!point) return;
+  const c = [point.u, point.v];
+  if (wantMap === mapID) {
+    applyPointFocus(c, point.f);
+    return;
+  }
+  await gotoZone(wantMap, '', c, point.f || '');
+}
+// 已经在这张图上时的定位动作（gotoZone 里那段核心逻辑抽出来复用）。
+function applyPointFocus(c, floor) {
+  const idx = floorIndexFor(floor);
+  if (idx >= 0) {
+    const floors = currentMapObj.Floors;
+    floorKey = floorKeyOf(floors[idx]);
+  }
+  const pad = 0.022;
+  const u = Math.min(1 - pad, Math.max(pad, c[0]));
+  const v = Math.min(1 - pad, Math.max(pad, c[1]));
+  centerViewOn(u, v, 5);
+  flashSpot(u, v);
 }
 // 任务没有点位时只把地图切过去（比如「供给计划」这种老数据没写坐标）。
 async function gotoMapPlain(wantMap) {
@@ -1317,6 +2121,13 @@ function flashSpot(u, v) {
   dot.style.left = (u * 100) + '%';
   dot.style.top = (v * 100) + '%';
   dot.style.setProperty('--inv', String(1 / view.z));
+  if (extracts && !extracts.hidden) {
+    const sig = floorImage + '|' + view.z.toFixed(2);
+    if (sig !== exitSig) {
+      exitSig = sig;
+      extracts.querySelectorAll('.exit').forEach(placeExitLabel);
+    }
+  }
   mapEl.append(dot);
   setTimeout(() => dot.remove(), 2400);
 }
@@ -1325,7 +2136,109 @@ function flashSpot(u, v) {
 function guideURL(task) {
   return 'https://www.eftarkov.com/task/' + task.id;
 }
-function openTaskCard(task) {
+// 当前地图上、这个任务的所有点位（按目标顺序）。floor 用 zone.top 粗判，没有就空。
+// 这个任务在当前图上的点位。**只读合并库**（poiData.tasksteps）：
+//   - 我们自己 zones 的中心点（有区域框、没有楼层）
+//   - 另一份现成数据补齐的点（有楼层、完全没有区域框）
+// 两份在生成期按「同源去重 + 楼层借用」处理好，运行期只再做一件收尾：把「同任务同步骤、
+// 挤在一处」的两个点并成一个圈（mergeNearSteps，见那里的注释）。别在这一层做跨任务合并。
+function taskShotsOnMap(task) {
+  const rows = mergeNearSteps(poiRowsOf('tasksteps', mapID));
+  return rows.filter(p => p.t === task.id);
+}
+// 缩略图底下那行小字：楼层 + 这一步做什么。
+// 楼层只认合并库的 f 字段（生成期从小地图的另一份数据借来的），不要拿 zone 的 top 当楼层 ——
+// tasks.json 的 zone 没有 floor，top 是命中框顶点坐标（-1.69 / 17.41），会显示成「第 17.41 层」。
+function zoneHint(z) {
+  const f = z.f ? String(z.f) : '';
+  const head = (z.d || '').slice(0, 16) || '地图点位';
+  return (f ? '第 ' + f + ' 层 · ' : '') + head;
+}
+// 「要捡什么」段：任务涉及的物品。请求 /task-needs?id=，拿到后往卡片顶部插一段。
+// 任务在本地没有物品类目标时整段不出现（不占地方）。
+// hideoutLines：把 /task-needs 回来的 hideout（{设施: [{lv,qty}]}）拍成
+// 「武器架 2 级 ×10」这种能念出来的行。藏身处需求是逐级累加的，同一设施多级各算一条。
+function hideoutLines(it) {
+  const out = [];
+  const h = it && it.hideout;
+  if (!h) return out;
+  for (const st of Object.keys(h)) {
+    for (const one of h[st] || []) {
+      out.push(st + ' ' + one.lv + ' 级' + (one.qty > 1 ? ' ×' + one.qty : ''));
+    }
+  }
+  return out;
+}
+
+function renderTaskNeeds(task) {
+  if (!task) return;
+  fetch('task-needs?id=' + encodeURIComponent(task.id))
+    .then(r => r.json())
+    .then(data => {
+      if (cardTaskId !== task.id) return;    // 卡片已经切到别的任务了，别乱插
+      const items = (data && data.items) || [];
+      if (!items.length) return;
+      const box = document.createElement('div');
+      box.className = 'tc-needs';
+      const title = document.createElement('b');
+      title.textContent = '要捡 / 要带 · ' + items.length + ' 样';
+      box.append(title);
+      for (const it of items) {
+        const chip = document.createElement('button');
+        chip.className = 'tc-need' + (it.opt ? ' opt' : '');
+        const house = hideoutLines(it);
+        chip.title = [it.name, it.count > 1 ? '×' + it.count : '', it.where || '',
+          it.fir ? '必须战局中找到（买来的不算）' : '',
+          house.length ? '藏身处还要：' + house.join('、') : '']
+          .filter(Boolean).join('\n');
+        const nm = document.createElement('span');
+        nm.textContent = it.name + (it.count > 1 ? ' ×' + it.count : '');
+        chip.append(nm);
+        if (it.fir) {
+          // FIR：这件必须自己带出来才算数。买来的交不了任务，别让人白买一份。
+          const fr = document.createElement('em');
+          fr.className = 'tc-need-fir';
+          fr.textContent = '战局中找到';
+          chip.append(fr);
+        }
+        if (house.length) {
+          // 藏身处那条线：交完任务别扔，盖房还要。只显示第一个设施 + 总数量，其余进 title。
+          // 玩家设过藏身处等级时，这个数只算「已经建到的那几级」，标题要标明。
+          const hs = document.createElement('em');
+          hs.className = 'tc-need-h';
+          hs.textContent = '藏身处 ' + it.hideoutQty + ' 件' + (data.hideoutFiltered ? '（已建等级）' : '');
+          chip.append(hs);
+        }
+        if (it.where) {
+          const sub = document.createElement('i');
+          sub.textContent = it.where;
+          chip.append(sub);
+        }
+        chip.onclick = () => openItemCard(it.id);
+        box.append(chip);
+      }
+      const meta = taskCard.querySelector('.tc-meta');
+      if (meta && meta.nextSibling) taskCard.insertBefore(box, meta.nextSibling);
+      else taskCard.append(box);
+    })
+    .catch(() => {});
+}
+// 打开物价页并定位到某个物品。items-ui.js 导出的是 window.__itemsUI（open/close/openAt），
+// 没有它就退到「点开物价按钮」——至少让人自己找到那一页。
+function openItemCard(itemID) {
+  if (!itemID) return;
+  const ui = window.__itemsUI;
+  if (ui && typeof ui.openAt === 'function') {
+    try { ui.openAt(itemID); return; } catch (e) { /* 退到下面 */ }
+  }
+  const btn = [...document.querySelectorAll('button')]
+    .find(b => (b.textContent || '').indexOf('物价') >= 0);
+  if (btn) btn.click();
+}
+
+// reveal=true：用户主动点的（点任务名 / 点「攻略」），打开后把卡片滚进视野。
+// 重渲染时的自动刷新不传 reveal —— 用户正看着别处，不该被强制拉走。
+function openTaskCard(task, reveal) {
   if (!task) return;
   cardTaskId = task.id;
   taskCard.textContent = '';
@@ -1340,6 +2253,10 @@ function openTaskCard(task) {
   close.onclick = closeTaskCard;
   head.append(name, close);
   taskCard.append(head);
+
+  // 「要捡什么」：这个任务需要拿到/带上/放置的东西（物品名 + 数量 + 在哪一步）。
+  // 数据来自 items.json 的精确引用 + 目标描述 + 攻略文本三路合并，点物品名直接跳物价页。
+  renderTaskNeeds(task);
 
   const status = taskStatus(task);
   const meta = document.createElement('p');
@@ -1363,11 +2280,43 @@ function openTaskCard(task) {
       chip.textContent = (done ? '✓ ' : '○ ') + p.name;
       chip.onclick = () => {
         const next = taskIndex.get(p.id);
-        if (next) openTaskCard(next);
+        if (next) openTaskCard(next, true);   // 点前置任务也是用户主动的，同样滚进视野
       };
       box.append(chip);
     }
     taskCard.append(box);
+  }
+
+  // 任务点位缩略图：这个任务在这张图上标了几个点，就按顺序排一排 —— 点哪个就把视图切过去。
+  // 点位来自合并库（task-points.json）：我们自己 zones 的中心点 + 另一份现成数据补齐的
+  // 「我们完全没有标点的任务」，楼层也一并带上。没有任何点位的任务整段不出现。
+  const shots = taskShotsOnMap(task);
+  if (shots.length) {
+    const sTitle = document.createElement('h3');
+    sTitle.textContent = '这张图上的点位（' + shots.length + ' 个）';
+    taskCard.append(sTitle);
+    const strip = document.createElement('div');
+    strip.className = 'tc-shots';
+    shots.forEach((z, i) => {
+      const box = document.createElement('button');
+      box.className = 'tc-shot' + (i === 0 ? ' on' : '');
+      box.title = '第 ' + (i + 1) + ' 个点位 · 点一下切过去';
+      const idx = document.createElement('span');
+      idx.className = 'tc-shot-idx';
+      idx.textContent = i + 1;
+      box.append(idx);
+      const label = document.createElement('span');
+      label.className = 'tc-shot-name';
+      label.textContent = zoneHint(z);
+      box.append(label);
+      box.onclick = () => {
+        for (const b of strip.children) b.classList.remove('on');
+        box.classList.add('on');
+        gotoPoint(mapID, z);
+      };
+      strip.append(box);
+    });
+    taskCard.append(strip);
   }
 
   const objTitle = document.createElement('h3');
@@ -1388,6 +2337,7 @@ function openTaskCard(task) {
     }
     const zones = o.zones || [];
     if (zones.length) {
+      // 目标自带 zones：优先用它（有区域框，切过去能看到范围）
       const tag = document.createElement('span');
       tag.className = 'tc-tag';
       tag.textContent = zones.length + ' 个位置';
@@ -1513,6 +2463,64 @@ function openTaskCard(task) {
   }
   taskCard.append(links);
   taskCard.hidden = false;
+  if (reveal) revealTaskCard();
+}
+// 卡片挂在 #tasks 的最下面（任务列表、本图要带什么都在它上面）。
+// 点第一行任务的「攻略」时，卡片出现在几千像素之外 —— 用户看到的是「点了没反应」。
+// 只滚 #side 这一个容器（整页唯一的滚动条），把卡片顶推到面板顶部；
+// 已经在视野里就一点不动，免得重渲染时每次都跳。
+function revealTaskCard() {
+  const side = document.querySelector('#side');
+  if (!side) return;
+  stopTaskCardWatch();
+  const align = () => {
+    const s = side.getBoundingClientRect(), c = taskCard.getBoundingClientRect();
+    if (c.top >= s.top && c.bottom <= s.bottom) return false;
+    // 卡片比视口还高就对齐顶部（先看开头），装得下就对齐底部（整张都露出来）。
+    side.scrollTop += (c.height > s.height) ? (c.top - s.top - 8) : (c.bottom - s.bottom + 8);
+    return true;
+  };
+  align();
+  // 卡片打开后高度还会变两次：`renderTaskNeeds()` 要等 /task-needs 回来才插物品 chip，
+  // 攻略图 `<img>` 是懒加载 —— 只量一次会停在「刚打开时的高度」上。
+  // 实测：第一帧量到的高度比最终**高**（物品 chip 还没来、段落先按单行占位），
+  // 于是走了「对齐顶部」分支；等它缩短之后底部仍然超出 50px 被切掉，只靠一次测量定不下来。
+  //
+  // 放手条件只能是**用户真的动了**（滚轮 / 触摸 / 按键 / 指针按下），
+  // 不能拿「scrollTop 和我要的值不一样」当判据：按钮 click 之后浏览器自己会把
+  // 获得焦点的按钮滚进视野，那一跳会把我们的对齐值改掉 —— 拿它当「用户接管」
+  // 就会在第一帧立刻退出，用户看到的还是没滚到位（v1.2.79 就是这么失败的）。
+  const deadline = performance.now() + 1500;
+  const tick = () => {
+    taskCardAlignRaf = 0;
+    align();
+    if (performance.now() < deadline) taskCardAlignRaf = requestAnimationFrame(tick);
+  };
+  taskCardAlignRaf = requestAnimationFrame(tick);
+  if (window.ResizeObserver) {
+    taskCardWatch = new ResizeObserver(() => { if (taskCardWatch) align(); });
+    taskCardWatch.observe(taskCard);
+  }
+  const abort = () => stopTaskCardWatch();
+  // 只认「用户自己在滚动」这三种，**不挂 pointerdown**：点「攻略」按钮那次点的
+  // pointerdown 会冒泡到 #side，一挂上就把自己刚刚做的对齐取消掉。
+  // 再延后一拍挂，避开同一次点击事件链。
+  setTimeout(() => {
+    if (!taskCardWatch) return;
+    for (const ev of ['wheel', 'touchstart', 'keydown']) {
+      side.addEventListener(ev, abort, {passive: true, once: true});
+    }
+  }, 0);
+  clearTimeout(taskCardWatchTimer);
+  taskCardWatchTimer = setTimeout(stopTaskCardWatch, 3000);   // 用户迟迟不动也不许一直抢滚动
+}
+let taskCardWatch = null, taskCardWatchTimer = 0, taskCardAlignRaf = 0;
+function stopTaskCardWatch() {
+  clearTimeout(taskCardWatchTimer);
+  if (taskCardAlignRaf) { cancelAnimationFrame(taskCardAlignRaf); taskCardAlignRaf = 0; }
+  if (!taskCardWatch) return;
+  taskCardWatch.disconnect();
+  taskCardWatch = null;
 }
 function taskRow(task) {
   const status = taskStatus(task);
@@ -1540,7 +2548,7 @@ function taskRow(task) {
   name.className = 'tname';
   name.textContent = task.name;
   name.title = '点开这个任务的攻略卡片';
-  name.onclick = e => { e.preventDefault(); openTaskCard(task); };
+  name.onclick = e => { e.preventDefault(); openTaskCard(task, true); };
   head.append(name);
   const chip = document.createElement('span');
   chip.className = 'chip ' + status;
@@ -1605,7 +2613,7 @@ function taskRow(task) {
   }
   const acts = document.createElement('div');
   acts.className = 'tacts';
-  acts.append(taskButton('info', '攻略', '展开这个任务的目标、前置和定位按钮', () => openTaskCard(task)));
+  acts.append(taskButton('info', '攻略', '展开这个任务的目标、前置和定位按钮', () => openTaskCard(task, true)));
   if (status !== 'done') {
     const pending = pre.filter(p => !doneTasks.has(p.id)).length;
     acts.append(taskButton('go', pending ? '进行（补 ' + pending + ' 个前置）' : '进行', '把这局要做的任务设为进行中；会先把没完成的前置任务自动标为完成',
@@ -1629,11 +2637,13 @@ function taskRow(task) {
   row.append(box, info, acts);
   return row;
 }
-function taskSection(title, tasks, key) {
+function taskSection(title, tasks, key, forceOpen) {
   const box = document.createElement('details');
   box.className = 'tsec';
-  box.open = !!taskSecOpen[key];
-  box.addEventListener('toggle', () => { taskSecOpen[key] = box.open; });
+  box.open = forceOpen || !!taskSecOpen[key];
+  // forceOpen（搜索时）只影响这一次渲染，不写回 taskSecOpen ——
+  // 否则搜一次就把「默认收起」永久改成展开了。
+  if (!forceOpen) box.addEventListener('toggle', () => { taskSecOpen[key] = box.open; });
   const sum = document.createElement('summary');
   sum.textContent = title;
   box.append(sum);
@@ -1659,23 +2669,44 @@ function renderTaskList() {
   const placedIds = new Set(items.map(t => t.id));
   const extra = mapID ? unplacedTasks().filter(t => !placedIds.has(t.id) && taskMatches(t, q)) : [];
   const shown = extra.length ? items.concat(extra) : items;
-  tasksBox.hidden = !shown.length;
+  // 搜索框本身就在 #tasks 里：没有匹配时若把整块隐藏，输入框跟着消失 ——
+  // 用户看到的就是「一搜索就消失」，而且连清空关键词的入口都没了（v1.2.72 修）。
+  // 规矩：#tasks 只在「这张图根本没有任务、且没在搜索」时隐藏；搜索中永远留着框。
+  const noMatch = !!q && !shown.length;
+  tasksBox.hidden = !shown.length && !q;
   const keepScroll = taskList.scrollTop;
   taskList.textContent = '';
   updateTaskMeta();
-  const open = [], locked = [], finished = [];
+  // 搜索没命中时给一句明确的话，而不是让列表空着（空列表 + 搜索框还在，容易被当成卡住）。
+  if (noMatch) {
+    const none = document.createElement('div');
+    none.className = 'tnomatch';
+    none.textContent = '这张图的任务里没有匹配「' + q + '」的。换个词，或者清空搜索看全部。';
+    taskList.append(none);
+    taskList.scrollTop = keepScroll;
+    return;
+  }
+  const active = [], ready = [], locked = [], finished = [];
   for (const task of shown) {
     const status = taskStatus(task);
     if (status === 'done') finished.push(task);
     else if (status === 'locked') locked.push(task);
-    else open.push(task);
+    else if (status === 'active') active.push(task);
+    else ready.push(task);
   }
-  open.sort((a, b) => (taskStatus(b) === 'active') - (taskStatus(a) === 'active'));
-  for (const task of open) taskList.append(taskRow(task));
+  // 只有「进行中」直接铺在列表上 —— 那是这一趟真正要做的。
+  // 「可接但没勾」条数最多（海关一次能到 40+ 条），全铺出来会把下面的
+  // 「本图要带什么」和任务卡片挤到几百行之外（用户报的「看攻略要拉到最下面太多了」）。
+  // 所以和「未解锁 / 已完成」一样折进 <details>，默认收起，点开才铺。
+  for (const task of active) taskList.append(taskRow(task));
+  if (ready.some(task => expandedTasks.has(task.id))) taskSecOpen.ready = true;
   if (locked.some(task => expandedTasks.has(task.id))) taskSecOpen.locked = true;
   if (finished.some(task => expandedTasks.has(task.id))) taskSecOpen.done = true;
-  if (locked.length) taskList.append(taskSection('未解锁 · 先完成前置才会出现在上面 (' + locked.length + ')', locked, 'locked'));
-  if (finished.length) taskList.append(taskSection('已完成 (' + finished.length + ')', finished, 'done'));
+  // 搜索时强制展开「未接取」：否则搜到的全落在收起的段落里，用户会以为没搜到。
+  const force = !!q;
+  if (ready.length) taskList.append(taskSection('未接取 · 可接但还没勾进行中 (' + ready.length + ')', ready, 'ready', force));
+  if (locked.length) taskList.append(taskSection('未解锁 · 先完成前置才会出现在上面 (' + locked.length + ')', locked, 'locked', force));
+  if (finished.length) taskList.append(taskSection('已完成 (' + finished.length + ')', finished, 'done', force));
   taskList.scrollTop = keepScroll;
 }
 
@@ -2287,21 +3318,87 @@ fetch('story.json').then(r => r.ok ? r.json() : null).then(d => {
   renderOverview(true);
 }).catch(() => {});
 
+// 同一个目标在图上只留一种标记：汉字圆圈。数字角标已取消（v1.2.41）。
+//
+// 背景：历史上两层各自独立画过同一个目标 ——
+//   #quests   图层：zone 中心一个 19px 的「编号」角标（编号 = 任务面板里的序号）+ 区域框；
+//   #tasksteps 图层：同样是 zone 中心（坐标就是 zone.c），画「汉字」圆圈 + 路线 + 悬停卡片。
+// 以前两份数据的坐标系不是同一个（见 tools/convert-yx-taskpoints.py 的说明），点位整体偏移，
+// 两层碰巧错开，看起来像两处不同的地方；坐标系修好之后它们精确重合，同一处叠了
+// 「数字圆 + 汉字圆」两个标记 —— 用户报的「数字点位」就是这个。
+//
+// v1.2.39 先让「离得够近」的角标让位给圆圈，v1.2.40 把挤在一处的圆圈合并，
+// v1.2.41 用户明确要求「只留一种」：数字角标彻底不再绘制，`#questPins` 只做清空。
+//   - 当前楼层的目标全部由圆圈标出（实测 597 个 zone 里 594 个有圆圈落点）；
+//   - 圆圈只画当前楼层，所以 `#quests` 剩下的职责是「别的楼层还有目标」的虚线框提示，
+//     以及极少数同层的大范围区域（任务卡片里点「定位」也仍然用 zone.c，不受影响）。
+//
+// 框也要设门槛：597 个 zone 里 52% 的框只有 2.5~9 屏幕像素宽，画出来就是一团脏点 ——
+// 那等于又把「第二种点位」造回来了。这里与小圆圈共用 16 屏幕像素门槛。
+const QUEST_AREA_MIN_PX = 16;
+function stepPointsByTask() {
+  const out = new Map();
+  if (!layerOn('tasksteps')) return out;
+  const rows = poiRowsOf('tasksteps', mapID);
+  for (const p of rows) {
+    if (!floorMatch(p)) continue;
+    if (!out.has(p.t)) out.set(p.t, []);
+    out.get(p.t).push(p);
+  }
+  return out;
+}
+function coveredByStep(steps, zone) {
+  if (!steps || !steps.length) return false;
+  const c = zone.c || [];
+  if (c.length < 2) return false;
+  for (const p of steps) {
+    if (Math.abs(p.u - c[0]) <= QUEST_AREA_SAME && Math.abs(p.v - c[1]) <= QUEST_AREA_SAME) return true;
+  }
+  return false;
+}
+// 「这一处的点已被圆圈占住」的判定半径。只用来决定「框还要不要画」，与画点无关。
+const QUEST_AREA_SAME = 0.012;
+// zone 的框在屏幕上够不够大（宽或高任一超过 QUEST_AREA_MIN_PX）。
+function zoneAreaBig(zone) {
+  const poly = zone.poly || [];
+  if (poly.length < 3) return false;
+  const xs = poly.map(q => q[0] * poiW), ys = poly.map(q => q[1] * poiH);
+  const per = poiPer();
+  const bw = (Math.max.apply(null, xs) - Math.min.apply(null, xs)) / per;
+  const bh = (Math.max.apply(null, ys) - Math.min.apply(null, ys)) / per;
+  return bw > QUEST_AREA_MIN_PX || bh > QUEST_AREA_MIN_PX;
+}
+function zoneArea(zone) {
+  const poly = zone.poly || [];
+  if (poly.length < 3) return 0;
+  const xs = poly.map(q => q[0]), ys = poly.map(q => q[1]);
+  return (Math.max.apply(null, xs) - Math.min.apply(null, xs)) * (Math.max.apply(null, ys) - Math.min.apply(null, ys));
+}
+
+// 只画「区域框」，一个点状标记都不画（v1.2.41 起数字角标彻底取消）。
 function renderQuestMarks() {
   questsSvg.replaceChildren();
   questPins.replaceChildren();
   if (!mapID || !layerOn('quests')) { updateCounts(); return; }
   const chosen = mapTaskList().filter(task => selectedTasks.has(task.id));
+  const stepsByTask = stepPointsByTask();
   chosen.forEach(task => {
     const color = taskColor(task);
-    const number = taskNumber(task);
-    const taskTitle = task.name + '：' + (taskObjectives(task).map(o => o.desc).join(' / ') || '');
     const zones = taskZones(task);
     const here = zones.filter(zoneOnFloor);
     const there = zones.filter(z => !zoneOnFloor(z));
-    // 先画别的楼层：虚线空框、不填色，只留一个淡灰的编号，不跟当前楼层抢注意力。
-    const seenFloors = new Set();
+    const steps = stepsByTask.get(task.id);
+    // 别的楼层：虚线空框，只表明「这个任务在这一带还有目标，但要换层」。
+    // 每层最多一个框，取最大的那个 zone —— 工厂一张图有 4 层、每层挂十几个小 zone，
+    // 逐个画就是一片虚线噪声，等于又造出第二种点位。
+    const byFloor = new Map();
     for (const zone of there) {
+      const fk = zoneFloorKey(zone);
+      if (!zoneAreaBig(zone)) continue;
+      const prev = byFloor.get(fk);
+      if (!prev || zoneArea(zone) > zoneArea(prev)) byFloor.set(fk, zone);
+    }
+    for (const [fk, zone] of byFloor) {
       const polygon = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
       polygon.setAttribute('points', zone.poly.map(([u, v]) => (u * poiW).toFixed(1) + ',' + (v * poiH).toFixed(1)).join(' '));
       polygon.setAttribute('fill', 'none');
@@ -2310,38 +3407,24 @@ function renderQuestMarks() {
       polygon.setAttribute('stroke-width', '1.1');
       polygon.setAttribute('stroke-dasharray', '3 3');
       polygon.setAttribute('vector-effect', 'non-scaling-stroke');
+      const t = document.createElementNS('http://www.w3.org/2000/svg', 'title');
+      t.textContent = task.name + '：目标在' + floorName(fk) + '，不在当前楼层（只是提示，别按它走）';
+      polygon.append(t);
       questsSvg.append(polygon);
-      const fk = zoneFloorKey(zone);
-      if (seenFloors.has(fk)) continue;
-      seenFloors.add(fk);
-      const ghost = document.createElement('span');
-      ghost.className = 'qpin off';
-      ghost.dataset.task = task.id;
-      ghost.textContent = number;
-      ghost.style.left = (zone.c[0] * 100) + '%';
-      ghost.style.top = (zone.c[1] * 100) + '%';
-      ghost.title = task.name + '：目标在' + floorName(fk) + '，不在当前楼层（只是提示，别按它走）';
-      questPins.append(ghost);
     }
+    // 当前楼层：只有「范围够大」且「这一处没有圆圈落点」的才画框。
     for (const zone of here) {
-      const badgeNow = !questPins.querySelector('.qpin:not(.off)[data-task="' + task.id + '"]');
+      if (coveredByStep(steps, zone)) continue;
+      if (!zoneAreaBig(zone)) continue;
       const polygon = document.createElementNS('http://www.w3.org/2000/svg', 'polygon');
       polygon.setAttribute('points', zone.poly.map(([u, v]) => (u * poiW).toFixed(1) + ',' + (v * poiH).toFixed(1)).join(' '));
       polygon.setAttribute('fill', color + '22');
       polygon.setAttribute('stroke', color);
       polygon.setAttribute('stroke-width', '1.8');
+      const t = document.createElementNS('http://www.w3.org/2000/svg', 'title');
+      t.textContent = task.name + '：' + (taskObjectives(task).map(o => o.desc).join(' / ') || '');
+      polygon.append(t);
       questsSvg.append(polygon);
-      if (badgeNow) {
-        const badge = document.createElement('span');
-        badge.className = 'qpin';
-        badge.dataset.task = task.id;
-        badge.textContent = number;
-        badge.style.left = (zone.c[0] * 100) + '%';
-        badge.style.top = (zone.c[1] * 100) + '%';
-        badge.style.background = color;
-        badge.title = taskTitle;
-        questPins.append(badge);
-      }
     }
   });
   updateCounts();
@@ -2376,13 +3459,107 @@ document.querySelector('#taskreload').onclick = async () => {
 // 为什么不做成自动：OCR 会认错字，勾完要让人一眼看出漏了哪些，所以把认出的/没认出的都写在按钮旁。
 const scanBtn = document.querySelector('#taskscan');
 const scanMsg = document.querySelector('#scanmsg');
+// 没对上的行：后端一直在返回（/scan-tasks 是整行原文、/scan-tasks-all 是行数），
+// 但以前只塞进 tooltip，主界面看不见 —— 丢行等于没丢。这里把原文摊开，让人能判断
+// 是噪声（筛选标签、等级、商人名）还是真丢了一条任务。
+const scanLostBox = document.querySelector('#scanlost');
+const scanLostBar = document.querySelector('#scanlostbar');
+const scanLostMsg = document.querySelector('#scanlostmsg');
+const scanLostList = document.querySelector('#scanlostlist');
+let scanLostRows = [];
+if (scanLostBar) {
+  scanLostBar.onclick = () => {
+    const open = scanLostBox.classList.toggle('open');
+    scanLostBar.setAttribute('aria-expanded', open ? 'true' : 'false');
+    scanLostBar.querySelector('i').textContent = open ? '收起' : '展开';
+  };
+}
+// 只留像任务名的行：任务界面上的噪声（等级 4、商人名、筛选标签）太多，全铺出来没人看。
+// 判断很粗：含汉字、不是纯数字、长度 >= 2、且没被认成任何任务。
+function looksLikeTaskLine(s) {
+  const t = String(s || '').trim();
+  if (t.length < 2) return false;
+  if (!/[\u4e00-\u9fff]/.test(t)) return false;
+  if (/^[\d\s.\-–—]+$/.test(t)) return false;
+  return true;
+}
+function setScanLost(rows) {
+  if (!scanLostBox) return;
+  const list = (rows || []).filter(looksLikeTaskLine);
+  scanLostRows = list;
+  if (!list.length) {
+    scanLostBox.hidden = true;
+    scanLostBox.classList.remove('open');
+    scanLostBar.setAttribute('aria-expanded', 'false');
+    scanLostBar.querySelector('i').textContent = '展开';
+    scanLostList.textContent = '';
+    return;
+  }
+  scanLostBox.hidden = false;
+  scanLostMsg.textContent = list.length + ' 行没对上任务名（点开看原文）';
+  scanLostList.textContent = '';
+  list.slice(0, 60).forEach((text, i) => {
+    const row = document.createElement('div');
+    row.className = 'l';
+    const n = document.createElement('b');
+    n.textContent = String(i + 1);
+    const s = document.createElement('span');
+    s.textContent = text;
+    row.append(n, s);
+    scanLostList.append(row);
+  });
+  if (list.length > 60) {
+    const more = document.createElement('div');
+    more.className = 'l';
+    more.textContent = '…还有 ' + (list.length - 60) + ' 行';
+    scanLostList.append(more);
+  }
+}
 // 把扫到的任务落成勾选：游戏里显示「已完成」的直接标完成，其余按「进行中」勾上。
 // 这样下次接新任务、扫一遍，已经做完的会自动归位，不用一条条点。
+// 同名任务只挑一个：截图里只有名字，而任务库里有同名不同段的情况
+// （「新起点」是 25/30/35/40 四段，PVP/PVE 也有两版）。以前 find 永远命中第一条，
+// 游戏里在做 30 段、界面勾住的却是 25 段，任务列表自然跟游戏对不上，
+// 而且首次扫描会把 4 个同名 id 全部勾上，新增数量也跟着虚高。
+// 规则：已勾选的优先 → 未完成的里等级最低那段 → 全都完成时等级最低那段。
+function pickTaskByName(name, wantDone) {
+  const cands = allTasks.filter(t => t.name === name);
+  if (!cands.length) return null;
+  const lowest = list => list.reduce((a, b) => ((b.level || 0) < (a.level || 0) ? b : a));
+  const active = cands.filter(t => selectedTasks.has(t.id));
+  if (active.length) return lowest(active);
+  if (!wantDone) {
+    const rest = cands.filter(t => !doneTasks.has(t.id));
+    if (rest.length) return lowest(rest);
+  }
+  return lowest(cands);
+}
+
+// 全扫把整张列表翻过一遍后，这一轮没出现的任务就是游戏里已经不在「进行中」了。
+// 以前只增不减：做完的、接不了的一直挂在界面上，越挂越多，跟游戏对不上。
+// 只在扫描看起来确实扫全了的时候才动手（页数 >= 3、认出 >= 8、没有报错），
+// 免得 OCR 掉了一页就把整页任务误删。
+function pruneMissingTasks(list, meta) {
+  const matches = list || [];
+  const page = (meta && meta.page) || 0;
+  if (page < 3 || matches.length < 8) return [];
+  const seen = new Set(matches.map(m => m.name));
+  const removed = [];
+  for (const id of [...selectedTasks]) {
+    if (doneTasks.has(id)) continue;
+    const t = taskIndex.get(id);
+    if (!t || seen.has(t.name)) continue;
+    selectedTasks.delete(id);
+    removed.push(t.name);
+  }
+  return removed;
+}
+
 function applyScannedTasks(list) {
   const added = [];
   const finished = [];
   for (const m of list || []) {
-    const task = allTasks.find(t => t.name === m.name);
+    const task = pickTaskByName(m.name, m.status === 'done');
     if (!task) continue;
     if (m.status === 'done') {
       if (!doneTasks.has(task.id)) finished.push(m.name);
@@ -2415,6 +3592,7 @@ scanBtn.onclick = async () => {
     scanMsg.textContent = (shotAt ? shotAt + ' 的截图 · ' : '') + '认出 ' + (data.matches || []).length + ' · 新勾 ' + added.length
       + (finished.length ? ' · 已完成 ' + finished.length : '')
       + (unknown.length ? ' · ' + unknown.length + ' 行没对上' : '');
+    setScanLost(unknown);
     const detail = [];
     if (data.file) detail.push('读的截图：' + data.file);
     if (added.length) detail.push('新勾：' + added.join('、'));
@@ -2482,17 +3660,21 @@ async function pollAllScan() {
   const applied = applyScannedTasks(data.matches);
   const added = applied.added;
   const finished = applied.finished;
+  const removed = pruneMissingTasks(data.matches, data);
   scanMsg.textContent = '全扫完成 · ' + (data.page || 0) + ' 页 · 认出 ' + (data.matches || []).length + ' · 新勾 ' + added.length
-    + (finished.length ? ' · 已完成 ' + finished.length : '');
+    + (finished.length ? ' · 已完成 ' + finished.length : '')
+    + (removed.length ? ' · 移除 ' + removed.length : '');
   const detail = [];
   if (added.length) detail.push('新勾：' + added.join('、'));
   if (finished.length) detail.push('自动标完成：' + finished.join('、'));
+  if (removed.length) detail.push('这一轮没再出现，取消勾选：' + removed.join('、'));
   const fuzzy = (data.matches || []).filter(m => m.dist > 0).map(m => m.name + '（认错 ' + m.dist + ' 字）');
   if (fuzzy.length) detail.push('靠容错认出的：' + fuzzy.join('、'));
   if (data.unknown) detail.push('没对上的行：' + data.unknown + ' 行（任务界面上的筛选标签、主菜单文字等噪声）');
+  setScanLost(data.unknowns || []);
   if (data.files && data.files.length) detail.push('用到的截图：' + data.files.length + ' 张');
   scanMsg.title = detail.join(String.fromCharCode(10));
-  if (added.length || finished.length) commitTasks();
+  if (added.length || finished.length || removed.length) commitTasks();
 }
 
 // ===== 下张图推荐：按勾选的「进行中」任务算，哪张图上的活最多 =====
@@ -2629,6 +3811,89 @@ fetch('tasks-selected', {cache: 'no-store'}).then(r => r.ok ? r.json() : null).t
   applyTaskState(d);
 }).catch(() => {});
 setInterval(pollTaskState, 3000);
+// 任务日志同步：交完任务 / 任务失败会写进游戏日志（output_*.log 里的
+// "<模板id> successMessageText <商人id>" 那行），后端解出来后这里轮询一遍，
+// 自动把进度勾上，不用再截图 OCR。日志里认不出的任务 id 只报不改，交给截图那边。
+let questSyncBusy = false, questSeenSig = '';
+function pollQuestEvents() {
+  // mini 模式不碰 quest-events：apply=1 是写操作（写 tasks-selected.json），只能有一个作者。
+  if (MINI_MODE) return;
+  if (questSyncBusy || document.hidden) return;
+  questSyncBusy = true;
+  fetch('quest-events?apply=1', {cache: 'no-store'})
+    .then(r => r.ok ? r.json() : null)
+    .then(d => {
+      questSyncBusy = false;
+      if (!d || d.error) return;
+      const added = d.added || [], failed = d.failed || [];
+      const accepted = d.accepted || [];
+      // 旧代（转生之前 / 别的存档）的日志结论被跳过了：说一句，免得以为同步坏了。
+      if (d.skippedOld > 0 && !d.changed) {
+        const stamp = 'old' + d.skippedOld + ':' + new Date().toDateString();
+        if (stamp !== window.__questOldStamp) {
+          window.__questOldStamp = stamp;
+          flashLog('📋 日志里有 ' + d.skippedOld + ' 条交任务记录属于上一代（转生/换档之前），已跳过', 12000);
+        }
+        return;
+      }
+      if (!d.changed || (!added.length && !failed.length && !accepted.length)) return;
+      const sig = JSON.stringify({
+        a: added.map(x => x.id), f: failed.map(x => x.id), c: accepted.map(x => x.id)
+      });
+      if (sig === questSeenSig) return;
+      questSeenSig = sig;
+      // 「接了什么」比「交了什么都略」更值得说：交完的已经不在列表里，接的还要去做。
+      // 两类混在同一条 toast 里时先写交的（信息更硬），再接的。
+      const parts = added.slice(-3).map(x => '完成 ' + (x.name || ('未知任务 ' + x.id.slice(0, 8))));
+      failed.slice(-2).forEach(x => parts.push('失败 ' + (x.name || ('未知任务 ' + x.id.slice(0, 8)))));
+      accepted.slice(-3).forEach(x => parts.push('接到 ' + (x.name || ('未知任务 ' + x.id.slice(0, 8)))));
+      const extra = added.length > 3 ? ' 等 ' + added.length + ' 个' : '';
+      flashLog('📋 日志同步：' + parts.join('、') + extra, 12000);
+      pollTaskState();
+      // 交任务之后「接下来能做什么」比「刚交了哪个」更有用：后端已经按前置算好
+      // 这一交解锁了谁（`unlocks`），这里单独浮一条更久的提示，点一下能看详情。
+      const unlocks = d.unlocks || [];
+      if (unlocks.length) showUnlockNote(unlocks);
+    })
+    .catch(() => { questSyncBusy = false; });
+}
+setInterval(pollQuestEvents, 3000);
+// 任务解锁提示：一条常驻的小面板（不是 toast），交完任务后不挡操作、几秒后自己淡出。
+// 刻意不复用 logNote —— 那条是「战局中 12:34 · PVE · 海关」那行的注脚，几秒就被下一帧顶掉，
+// 而「解锁了哪些任务」玩家要回头看。
+function unlockNode(u) {
+  const node = document.createElement('span');
+  node.className = 'unlock';
+  const lv = u.level ? ' · Lv' + u.level : '';
+  const tl = u.traderL && u.traderL !== '0' ? ' · 忠诚' + u.traderL : '';
+  node.textContent = u.name || u.id.slice(0, 8);
+  node.title = (u.trader ? u.trader : '') + lv + tl + (u.after ? '（前置：' + u.after + '）' : '');
+  return node;
+}
+let unlockEl = null, unlockTimer = 0;
+function showUnlockNote(list) {
+  if (!list || !list.length) return;
+  if (!unlockEl) {
+    unlockEl = document.createElement('div');
+    unlockEl.id = 'unlocknote';
+    unlockEl.setAttribute('role', 'status');
+    document.body.append(unlockEl);
+  }
+  unlockEl.replaceChildren();
+  const head = document.createElement('b');
+  head.textContent = '🔓 解锁 ' + list.length + ' 个任务';
+  unlockEl.append(head);
+  list.forEach(u => unlockEl.append(unlockNode(u)));
+  unlockEl.classList.add('on');
+  unlockEl.style.pointerEvents = 'auto';
+  clearTimeout(unlockTimer);
+  unlockTimer = setTimeout(() => {
+    unlockEl.classList.remove('on');
+    unlockEl.style.pointerEvents = 'none';
+  }, 16000);
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) pollQuestEvents(); });
+window.addEventListener('focus', pollQuestEvents);
 // 窗口被游戏挡在后面时浏览器会把定时器节流（最慢一分钟才跑一次），
 // 所以一露脸就立刻对一次，免得刚从游戏切回来还看着旧数字。
 document.addEventListener('visibilitychange', () => { if (!document.hidden) pollTaskState(); });
@@ -2693,17 +3958,73 @@ async function chooseFloor(key) {
     }
   };
 }
+
+// 底图缩略条：一眼认图，点一下切过去。
+// 图名取自 MAP_NAMES（15 条，玩家实际会选的都在里面），缩略图取 maps.json 里同 id 的 Image。
+// 别按 maps.json 的 30 个键去遍历：那里有一堆别名（the-lab / lab / labs / laboratorydark …），
+// 按 Image+名去折又会把「工厂 / 夜间工厂」折成一个 —— 两张底图是同一张 Factory.svg，
+// 但游戏里是两个图，折了就切不到夜间。
+let mapStrip = null;
+async function buildMapStrip() {
+  const box = document.querySelector('#mapstrip');
+  if (!box || mapStrip) return;
+  let maps = null;
+  try {
+    const r = await fetch('maps.json', {cache: 'no-store'});
+    if (r.ok) maps = await r.json();
+  } catch { /* 拿不到就只出图名，没有缩略图 */ }
+  for (const [id, name] of Object.entries(MAP_NAMES)) {
+    const img = (maps && maps[id] && maps[id].Image) || '';
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.dataset.id = id;
+    b.title = name + '（点一下切到这张图）';
+    if (img) {
+      const im = document.createElement('img');
+      im.src = img;
+      im.alt = '';
+      im.loading = 'lazy';
+      b.append(im);
+    }
+    const cap = document.createElement('span');
+    cap.textContent = name;
+    b.append(cap);
+    b.onclick = () => {
+      manual.value = id;
+      manual.dispatchEvent(new Event('change'));
+    };
+    box.append(b);
+  }
+  box.hidden = false;
+  mapStrip = box;
+  syncMapStrip(mapID);
+}
+// 当前图高亮：手动切的那张亮；跟着截图自动切的时候亮自动认出来的那张。
+function syncMapStrip(id) {
+  if (!mapStrip) return;
+  for (const b of mapStrip.querySelectorAll('button')) {
+    b.classList.toggle('on', (b.dataset.id || '') === (id || ''));
+  }
+}
+buildMapStrip();
 let stopped = false;
 let generation = 0;
 let pending;
 function render(position, message, folder = '', map = {}, id = '') {
   mapID = id;
-  if (id !== lastViewMap) { lastViewMap = id; resetView(); }
+  // 切图时才复位视口。小地图里用户自己缩放/拖动过（miniAutoFit=false）就不再复位 ——
+  // 否则「换一张截图 → 地图 id 抖一下 → 视口跳回整图」，用户会以为缩放又被吃了。
+  if (id !== lastViewMap) {
+    lastViewMap = id;
+    if (!(MINI_MODE && !miniAutoFit)) resetView();
+  }
   lastPosition = position;
   currentMapObj = map;
+  if (position) posAt = Date.now();
   renderSummary();
   renderKeys();
   updateFloorButtons(map);
+  syncMapStrip(id);
   floorImage = map.Image || '';
   floorKey = floorKeyOf(map);
   if (floorKey !== lastFloorKey) {
@@ -2718,7 +4039,9 @@ function render(position, message, folder = '', map = {}, id = '') {
   updateCounts();
   title.textContent = map.Title ? '塔科夫 · ' + map.Title + (map.Name ? ' · ' + map.Name : '') : '塔科夫 · 自动切图';
   showBase(map);
-  if (map.Image) screenEl.style.width =
+  // 小地图（mini 模式）里 #screen 是撑满 iframe 的，宽度由 CSS 定死；
+  // 这里那套「按 100vh 反推宽度」的公式会把地图压成一条，所以只在主页面生效。
+  if (map.Image && !MINI_MODE) screenEl.style.width =
     `min(100%, calc((100vh - 150px) * ${map.Width / map.Height}))`;
   const off = position && (position.U < 0 || position.U > 1 || position.V < 0 || position.V > 1);
   if (position) marker.removeAttribute('hidden');
@@ -2741,9 +4064,14 @@ function render(position, message, folder = '', map = {}, id = '') {
     marker.style.transform = `translate(-50%, -50%) rotate(${position.Angle}deg) scale(var(--inv,1))`;
   }
   updateTrack(position);
+  visitTick(position);
   renderNearby();
   drawOverlay();
   routeTick();
+  // 底图是异步换的（showBase 里 await fetch），尺寸要等它落地才量得准，所以这里一直跟着量。
+  if (MINI_MODE && miniAutoFit) miniFit();
+  miniFollowTick();
+  miniPublish();
 }
 /* ===== 测距 · 指引线 · 本局轨迹 · 最近撤离点 · 点位详情 ===== */
 let currentMapObj = {};
@@ -2947,6 +4275,14 @@ function exitNeed(el) {
 function exitSwitch(el) {
   try { return JSON.parse(el.dataset.sw || 'null'); } catch { return null; }
 }
+// switchNeedOf：这个出口是不是「要先拉闸」。名字是唯一可用的键（extracts 与 switches
+// 之间没有 id 关联），所以按 pin.name 精确取，取不到就当没有 —— 不猜。
+function switchNeedOf(pin) {
+  const byMap = switchNeed[mapID];
+  if (!byMap || !pin || !pin.name) return [];
+  const rows = byMap[pin.name];
+  return Array.isArray(rows) ? rows : [];
+}
 // 悬停撤离点：浮层显示阵营、需求流程（开关 / 需要携带的道具 / 合作），
 // 有开关的还会在图上画一条虚线指到开关，并标出距离。
 function showExitTip(el, ev) {
@@ -2981,6 +4317,18 @@ function showExitTip(el, ev) {
     swr.className = 'swr';
     swr.textContent = sw.n + ' 距此 ' + fmtM(metersBetween(currentMapObj, exitPt, sw));
     exitTip.append(swr);
+  }
+  // 要先拉闸的出口：把 need 里那句「先拉闸」高亮出来，再补一行短提示。
+  // 不再整段重复 —— 原文已经在上面列表里了，重复一遍只是把浮层撑高。
+  const sn = (() => { try { return JSON.parse(el.dataset.swneed || '[]'); } catch { return []; } })();
+  if (sn.length && need.length) {
+    for (const li of exitTip.querySelectorAll('li')) {
+      if (sn.includes(li.textContent)) li.classList.add('swline');
+    }
+    const note = document.createElement('div');
+    note.className = 'swnote';
+    note.textContent = '⚡ 这个出口要先动开关（上面高亮那一条）';
+    exitTip.append(note);
   }
   exitTip.hidden = false;
   exitTip.style.left = '0px';
@@ -3101,6 +4449,67 @@ document.addEventListener('keydown', e => {
     document.querySelector('#tasksearch').focus();
   }
 });
+/* ===== 日志同步：战局阶段 / 时长 / 会话模式 ===== */
+// 这几项完全来自游戏自己写的 application 日志（Go 那边增量读，只解析新追加的行）。
+// Phase: menu / loading / raid；空串表示日志里判断不出（老版本或还没进过图）。
+const logStateEl = document.querySelector('#logstate');
+let logPhase = '';
+let logSession = '';
+let logStarted = 0;
+let logEnded = 0;
+let logSeen = '';
+let logNote = '';
+let logNoteUntil = 0;
+function logDur(ms) {
+  const total = Math.max(0, Math.round(ms / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor(total / 60) % 60;
+  const s = total % 60;
+  const pad = n => String(n).padStart(2, '0');
+  return (h ? h + ':' + pad(m) : m) + ':' + pad(s);
+}
+function flashLog(text, ms) {
+  logNote = text;
+  logNoteUntil = Date.now() + (ms || 9000);
+  renderLogState();
+}
+function renderLogState() {
+  if (!logStateEl) return;
+  const parts = [];
+  if (logPhase === 'raid') parts.push('⏱ <b>战局中 ' + (logStarted ? logDur(Date.now() - logStarted) : '—') + '</b>');
+  else if (logPhase === 'loading') parts.push('⏳ 进图中…');
+  else if (logPhase === 'menu' && logStarted && logEnded) parts.push('上一局 ' + logDur(logEnded - logStarted));
+  if (logPhase === 'raid' && logSession) parts.push(logSession === 'Pve' ? 'PVE' : 'PVP');
+  if (logPhase === 'raid') parts.push(sideName(raidSide));
+  if (logPhase === 'raid' && currentMapObj && currentMapObj.Title) parts.push(currentMapObj.Title);
+  const note = logNote && Date.now() < logNoteUntil ? '· <span class="note">' + logNote + '</span>' : '';
+  logStateEl.className = logPhase === 'raid' ? 'raid' : logPhase === 'loading' ? 'loading' : '';
+  logStateEl.innerHTML = parts.length || note ? parts.join(' · ') + (note ? ' ' + note : '') : '';
+  logStateEl.hidden = !parts.length && !note;
+}
+function applyRaidState(data) {
+  const phase = data.Phase || '';
+  logSession = data.Session || '';
+  logStarted = data.RaidStarted || 0;
+  logEnded = data.RaidEnded || 0;
+  if (phase !== logPhase) {
+    if (logPhase === 'raid' && (phase === 'menu' || phase === '')) {
+      // 本局结束（撤离/阵亡都走这里，日志里分不出来）：把小地图上的线收掉，
+      // 别让下一局开局时还挂着上一局的路线和语音播报。
+      if (routeOn) setRoute(false, true);
+      if (VOICE.on) setVoice(false);
+      const spent = logStarted && logEnded ? ' · 时长 ' + logDur(logEnded - logStarted) : '';
+      flashLog('本局结束' + spent);
+    } else if (phase === 'raid' && logSeen) {
+      flashLog('已进入战局 · 自动切图');
+    }
+    logPhase = phase;
+  }
+  logSeen = logSeen || phase;
+  renderLogState();
+}
+if (logStateEl) setInterval(() => { if (!document.hidden) renderLogState(); }, 1000);
+
 async function refresh() {
   clearTimeout(pending);
   const request = ++generation;
@@ -3108,9 +4517,12 @@ async function refresh() {
     const response = await fetch('position', {cache:'no-store'});
     if (!response.ok) throw new Error('HTTP ' + response.status);
     const data = await response.json();
+    // 后端把那张截图的落盘时间带过来了：位置「是不是还新鲜」只看它，不看页面自己刷了几次。
+    if (data.ShotAt) shotAt = data.ShotAt;
     raidKey = data.ID + '|' + (data.Raid || '');
     if (raidKey !== condRaid) { condRaid = raidKey; condOk.clear(); }
     applyDetectedSide(data.Side);
+    applyRaidState(data);
     manualFloor = data.ManualFloor || '';
     if (request !== generation) return;
     if (!manual.disabled) {
@@ -3129,20 +4541,27 @@ async function refresh() {
   }
   if (request === generation && !stopped) pending = setTimeout(refresh, 750);
 }
-document.querySelector('#locate').onclick = () => {
+// 把红色箭头挪到画面中央并放大到 zMin 倍。小地图（mini 模式）也调它，所以抽成函数。
+// centerOnArrow 把视角挪到「箭头在正中」。
+// zoomTo > 0 时才改缩放（点「定位」按钮走这条，默认 4 倍看清周围）；
+// 跟随（miniFollowTick）传 0 —— **只平移不改缩放**，否则整图塞进小窗的状态下
+// 跟随一次就把视图顶到 4 倍，小地图直接变成局部特写。
+function centerOnArrow(zoomTo) {
   if (!lastPosition) {
     statusLine.textContent = '还没有本局截图位置，进战局后按截图键截一张再点（也可以在左边的「自动截图定位」里打开自动截图）。';
-    return;
+    return false;
   }
-  const rect = screenEl.getBoundingClientRect();
-  const pad = 0.022;
-  const u = Math.min(1 - pad, Math.max(pad, lastPosition.U));
-  const v = Math.min(1 - pad, Math.max(pad, lastPosition.V));
-  view.z = Math.max(view.z, 4);
-  view.x = rect.width / 2 - u * rect.width * view.z;
-  view.y = rect.height / 2 - v * rect.height * view.z;
-  clampView();
-  applyView();
+  // 不再把 u/v 夹到 [pad, 1-pad]：那样箭头贴边时会被当成「在 pad 处」摆，
+  // 结果是真实箭头永远偏在一边（小地图靠墙走时最明显）。箭头坐标本身就在 [0,1] 内，
+  // 越界的只在没有截图时的脏数据，用 isFinite 挡一下就够。边距靠 clampView 的半屏松弛给。
+  const u = Number.isFinite(lastPosition.U) ? lastPosition.U : 0.5;
+  const v = Number.isFinite(lastPosition.V) ? lastPosition.V : 0.5;
+  centerViewOn(u, v, zoomTo > 0 ? zoomTo : 0);
+  return true;
+}
+const locateBtn = document.querySelector('#locate');
+if (locateBtn) locateBtn.onclick = () => {
+  if (!centerOnArrow(4)) return;
   marker.classList.remove('flash');
   void marker.offsetWidth;
   marker.classList.add('flash');
@@ -3432,15 +4851,126 @@ function navSimplify(pts, eps) {
   return pts.filter((p, i) => keep[i]);
 }
 
-function routeTargets() {
-  const raw = [];
-  const other = new Set();
+/* ===== 到点打卡：走到任务点就算「这局来过了」，从路线里剔掉，不再回头叫你 =====
+   为什么需要：路线只认「勾选中的任务」，不看「有没有去过」。所以走完一个点再截一张图，
+   25 米重算会把刚到的点又排成第 1 站，10 秒一次的续期一直往小地图推 —— 人就一直被叫回去。
+   判定不写 done：走到点位不等于任务完成（很多任务是「找到再上交」），完成仍由日志链路认定。
+   只记在内存里，换战局（raidKey 变）自动清空。 */
+const VISIT_RADIUS_M = 12;     // 距点位中心多近算「到了」（点位带多边形时优先用多边形判定）
+const VISIT_HOLD_MS = 2000;    // 要在里面待够这么久，路过穿过去不算
+let visitDone = new Set();     // "taskId@u,v"
+let visitRaidKey = null;       // 记住这批打卡属于哪一局
+let visitHold = null;          // {key, since}
+let visitRaidNote = 0;         // 本局已打卡数量（给面板备注用）
+
+function visitKeyOf(taskId, u, v) {
+  return taskId + '@' + u.toFixed(4) + ',' + v.toFixed(4);
+}
+function resetVisits() {
+  if (visitDone.size || visitHold) {
+    visitDone = new Set();
+    visitHold = null;
+    visitRaidNote = 0;
+  }
+}
+// 射线法：点在多边形内。poly 是 [[u,v],…] 的归一化坐标（tasks.json 里每个 zone 都有）。
+function inPoly(poly, u, v) {
+  if (!poly || poly.length < 3) return false;
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const ui = poly[i][0], vi = poly[i][1];
+    const uj = poly[j][0], vj = poly[j][1];
+    if ((vi > v) !== (vj > v) && u < (uj - ui) * (v - vi) / (vj - vi) + ui) inside = !inside;
+  }
+  return inside;
+}
+// 本楼层、本张图上「勾选中任务」的全部可判定点（带多边形和中心）。
+function visitZones() {
+  const out = [];
   for (const task of mapTaskList()) {
     if (!selectedTasks.has(task.id)) continue;
     for (const obj of task.objectives) {
       for (const z of obj.zones) {
         if (z.map !== mapID) continue;
-        if (!zoneOnFloor(z) || !z.c) { other.add(task.id); continue; }
+        if (!zoneOnFloor(z)) continue;
+        const c = z.c || (z.poly && z.poly.length ? z.poly[0] : null);
+        if (!c) continue;
+        out.push({ id: task.id, name: task.name, desc: obj.desc, u: c[0], v: c[1], poly: z.poly });
+      }
+    }
+  }
+  return out;
+}
+// 每帧（render 里 750ms 一次）调一次：判「现在站在哪个点位里」，够时间就打卡。
+function visitTick(position) {
+  if (visitRaidKey !== raidKey) {
+    // 换了一局（换图或重新进图都算）：上一局的打卡作废。
+    visitRaidKey = raidKey;
+    resetVisits();
+  }
+  if (!position || posStale()) { visitHold = null; return; }
+  let hot = null;
+  for (const z of visitZones()) {
+    const key = visitKeyOf(z.id, z.u, z.v);
+    if (visitDone.has(key)) continue;
+    const inside = inPoly(z.poly, position.U, position.V);
+    const near = !inside && currentMapObj && metersBetween(currentMapObj, z, position) <= VISIT_RADIUS_M;
+    if (inside || near) { hot = { key, zone: z }; break; }
+  }
+  if (!hot) { visitHold = null; return; }
+  const now = Date.now();
+  if (!visitHold || visitHold.key !== hot.key) { visitHold = { key: hot.key, since: now }; return; }
+  if (now - visitHold.since < VISIT_HOLD_MS) return;
+  visitDone.add(hot.key);
+  visitHold = null;
+  visitRaidNote = visitDone.size;
+  flashLog('📌 到过「' + hot.zone.name + '」，本局不再带你回来（任务是否完成看交任务）。', 9000);
+  // 立刻重排：刚到的点从这轮路线里拿掉，下一站直接指向还没去过的。
+  if (routeOn) planRouteSoon(0);
+}
+
+// 调试钩子（只在带上 dbg=1 时挂上）：喂一个假坐标走一遍打卡判定，验证规则用。
+if (/[?&]dbg=1/.test(location.search)) {
+  window.__visitDump = () => ({ raid: raidKey, done: Array.from(visitDone), zones: visitZones().map(z => z.name + '@' + z.u.toFixed(3) + ',' + z.v.toFixed(3)) });
+  window.__visitPick = (mid, tid) => {
+    mapID = mid;
+    floorKey = 'maps/Customs.svg';
+    selectedTasks.add(tid);
+    routeOn = true;
+    return { zones: visitZones().map(z => z.name + '@' + z.u.toFixed(3) + ',' + z.v.toFixed(3)), targets: routeTargets().stops.length };
+  };
+  window.__visitSim = (u, v) => {
+    lastPosition = {U: u, V: v, X: 0, Z: 0, Angle: 0};
+    posAt = Date.now();
+    shotAt = Date.now();   // posStale() 先看 shotAt，不刷新这里会被判「定位过期」直接清掉 hold
+    visitTick(lastPosition);
+    return { done: visitDone.size, hold: visitHold ? visitHold.key : null };
+  };
+}
+
+function routeTargets() {
+  const raw = [];
+  const other = new Set();
+  // 别层目标按楼层分开记：只报「有 N 个在别的楼层」等于没给信息 ——
+  // 玩家不知道要上还是下、上几层，也就没法决定走哪个楼梯。这里带上楼层 key。
+  const otherFloors = new Map();
+  for (const task of mapTaskList()) {
+    if (!selectedTasks.has(task.id)) continue;
+    for (const obj of task.objectives) {
+      for (const z of obj.zones) {
+        if (z.map !== mapID) continue;
+        if (!zoneOnFloor(z) || !z.c) {
+          other.add(task.id);
+          const fk = zoneFloorKey(z);
+          if (fk) {
+            const set = otherFloors.get(fk) || new Set();
+            set.add(task.id);
+            otherFloors.set(fk, set);
+          }
+          continue;
+        }
+        // 这一局已经到过的点位直接跳过，否则每次重算又把它排成第 1 站。
+        if (visitDone.has(visitKeyOf(task.id, z.c[0], z.c[1]))) continue;
         raw.push({ u: z.c[0], v: z.c[1], kind: 'quest', name: task.name, desc: obj.desc, color: taskColor(task), id: task.id });
       }
     }
@@ -3450,7 +4980,27 @@ function routeTargets() {
     if (stops.some(o => o.id === s.id && metersBetween(currentMapObj, o, s) < 8)) continue;
     stops.push(s);
   }
-  return { stops, otherTasks: other.size };
+  return { stops, otherTasks: other.size, otherFloors };
+}
+
+// 本楼层上最近的转移点/楼梯（transits 图层，带 f 楼层号的那批）。
+// factory / 实验室这种一层一个底板的多层图，转移点是唯一能上下的坐标；
+// 没有数据的图（破冰船 16 层但没有转移点表）就返回 null，界面上明说算不出来。
+function nearestTransitOnFloor(from) {
+  const rows = poiRowsOf('transits', mapID) || [];
+  const mine = rows.filter(p => {
+    if (p.u < 0 || p.v < 0) return false;
+    if (p.f) return p.f === floorKey;
+    // 没有楼层号的转移点（海关、森林这种单层图）不该被当成楼梯用。
+    return false;
+  });
+  if (!mine.length) return null;
+  let best = null, bestD = Infinity;
+  for (const p of mine) {
+    const d = metersBetween(currentMapObj, from, p);
+    if (d < bestD) { bestD = d; best = p; }
+  }
+  return { u: best.u, v: best.v, m: Math.round(bestD) };
 }
 
 function routeOrder(start, stops) {
@@ -3544,23 +5094,46 @@ async function planRoute() {
     }
     const nearExits = pool.slice().sort((p, q) =>
       metersBetween(currentMapObj, cur, p) - metersBetween(currentMapObj, cur, q)).slice(0, prefPin ? 1 : 4);
-    let picked = null;
-    for (const ex of nearExits) {
-      const leg = legFor(cur, ex);
-      if (leg.ok && (!picked || leg.m < picked.leg.m)) picked = { ex, leg };
+    // 本层目标全走完、但还有别层的任务：这一程的终点是「本层最近的转移点」，不是撤离点。
+    // 以前只留一句「目标不在本层」，玩家还得自己在地图上找楼梯在哪；现在这条腿直接指到楼梯口。
+    // 只在本层没有可走的任务点时才这么做 —— 有任务点时插一腿会把人往反方向带，
+    // 而且用户中途不想走任务了，路线面板的「再算一次」还能改回撤离点。
+    let transit = null;
+    if (targets.otherTasks > 0 && !ordered.length) {
+      const t = nearestTransitOnFloor(cur);
+      if (t) {
+        const leg = legFor(cur, { u: t.u, v: t.v });
+        if (leg.ok) {
+          legs.push(leg);
+          total += leg.m;
+          transit = { u: t.u, v: t.v, m: t.m };
+          cur = { u: t.u, v: t.v };
+        }
+      }
     }
-    if (picked) {
-      legs.push(picked.leg);
-      total += picked.leg.m;
-    } else if (nearExits.length) {
-      broken++;
+    let picked = null;
+    if (!transit) {
+      for (const ex of nearExits) {
+        const leg = legFor(cur, ex);
+        if (leg.ok && (!picked || leg.m < picked.leg.m)) picked = { ex, leg };
+      }
+      if (picked) {
+        legs.push(picked.leg);
+        total += picked.leg.m;
+      } else if (nearExits.length) {
+        broken++;
+      }
     }
     const stopList = [{ ...start, kind: 'start', name: '当前位置' }].concat(ordered);
+    if (transit) stopList.push({ u: transit.u, v: transit.v, kind: 'transit', name: '本层转移点（上楼/下楼）' });
     if (picked) stopList.push({ ...picked.ex, kind: 'exit', name: picked.ex.name, faction: picked.ex.faction });
     const thruLegs = legs.filter(lg => lg.ok && lg.thru).length;
     routeCalc = {
       key, sig: routeSig(), W, H, legs, stops: stopList, total, broken, thruLegs,
       vector: nav.vector, otherTasks: targets.otherTasks,
+      transit: transit,
+      // 别层目标的楼层名：语音要能说出「二层」，面板也要能列出是哪几层。
+      otherFloorNames: Array.from(targets.otherFloors ? targets.otherFloors.keys() : []).map(k => floorName(k)),
       u: lastPosition.U, v: lastPosition.V, side: raidSide, nExits: pool.length, nExitsAll: exits.length,
       nFree: usableFree.length, prefName: prefPin ? prefPin.name : '',
       prefUsed: !!(picked && prefPin && picked.ex === prefPin),
@@ -3577,6 +5150,8 @@ async function planRoute() {
 
 // 小地图（含手机）没法自己算路线：把算好的折线 POST 到 /route，那边轮询同一份数据画。
 function publishRoute() {
+  // mini 模式就是「画同一份数据」的那一端，往 /route 写只会和主页面互相覆盖。
+  if (MINI_MODE) return;
   const live = routeOn && routeCalc && routeCalc.key === navKey();
   if (!live) {
     fetch('route', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: 'null' }).catch(() => {});
@@ -3599,7 +5174,7 @@ function publishRoute() {
 }
 // 小地图那边 25 秒收不到新数据就不画了，而路线不变时 publishRoute 不会被调用，
 // 于是开着小地图看着线，过一会儿线就自己消失了。开着路线时每 10 秒重发一次保鲜。
-setInterval(() => { if (routeOn) publishRoute(); }, 10000);
+setInterval(() => { if (routeOn && !MINI_MODE) publishRoute(); }, 10000);
 
 function planRouteSoon(delay) {
   if (!routeOn) return;
@@ -3615,6 +5190,9 @@ function routeTick() {
     publishRoute();
     return;
   }
+  // 到站收线放在这里而不是语音里：语音关着的人也要收。
+  // 判据和语音那条保持一致（最后一个能到的站 10 米内、且没有还没走的站）。
+  if (routeArrived()) { autoStandDownRoute(); return; }
   const stale = !routeCalc || routeCalc.key !== navKey() || routeCalc.sig !== routeSig() ||
     metersBetween(currentMapObj, { u: routeCalc.u, v: routeCalc.v }, { u: lastPosition.U, v: lastPosition.V }) > 25;
   if (stale) {
@@ -3623,8 +5201,24 @@ function routeTick() {
   }
 }
 
+// routeArrived：这条路线已经走到头了没有。routeCalc 里只留能走通（ok）的腿，
+// 最后一条腿的终点就是这一程的最后一站（任务点、转移点或撤离点）。
+// 只有在「本层真的没事了」时才算到站：还有别层任务时终点是楼梯，走到楼梯不代表活干完了，
+// 这时候收线会让人刚上楼就得手动再算一次。
+function routeArrived() {
+  if (!routeCalc || !lastPosition || routeCalc.key !== navKey()) return false;
+  if (posStale()) return false;   // 坐标过期时不算「到了」，否则站着不动会被判到站
+  if (routeCalc.otherTasks > 0) return false;
+  const ok = routeCalc.legs.filter(l => l.ok);
+  if (!ok.length) return false;
+  const last = ok[ok.length - 1].b;
+  return metersBetween(currentMapObj, { u: lastPosition.U, v: lastPosition.V }, last) <= VOICE_ARRIVE_M;
+}
+
 function routeSig() {
-  return Array.from(selectedTasks).sort().join(',') + '|' + mapID + '|' + floorImage + '|' + raidSide;
+  // 打卡集合也要进签名：走到一个点之后目标变了，routeTick 得认得出「这条算出来的已经过期」。
+  return Array.from(selectedTasks).sort().join(',') + '|' + mapID + '|' + floorImage + '|' + raidSide +
+    '|' + Array.from(visitDone).sort().join(',');
 }
 
 function routeTickSoon() {
@@ -3672,8 +5266,9 @@ function drawRoute() {
     n++;
     const pin = document.createElement('span');
     const exit = s.kind === 'exit';
-    pin.className = 'rpin' + (exit ? ' end' : '');
-    pin.textContent = exit ? '出' : String(n);
+    const stair = s.kind === 'transit';
+    pin.className = 'rpin' + (exit ? ' end' : '') + (stair ? ' stair' : '');
+    pin.textContent = exit ? '出' : (stair ? '梯' : String(n));
     pin.style.left = (s.u * 100) + '%';
     pin.style.top = (s.v * 100) + '%';
     pin.title = exit
@@ -3750,6 +5345,7 @@ function paintRoutePanel(errorText) {
   });
   routeListEl.replaceChildren(...rows);
   const notes = [];
+  if (visitDone.size) notes.push('本局已经走到过 ' + visitDone.size + ' 个任务点，这些点不再排进路线（任务完成与否看交任务，不看脚下）。');
   if (!routeCalc.stops.some(s => s.kind === 'quest')) notes.push('没有勾选本楼层的任务目标，直接带你到最近的' + sideName(routeCalc.side || raidSide) + '撤离点。');
   if (!routeCalc.nExits && routeCalc.nExitsAll) notes.push('这一层 ' + routeCalc.nExitsAll + ' 个撤离点里没有 ' + sideName(routeCalc.side || raidSide) + ' 能用的，只能带到任务点为止。');
   if (routeCalc.prefUsed) notes.push('终点是你指定的撤离点：' + routeCalc.prefName + '。');
@@ -3757,12 +5353,446 @@ function paintRoutePanel(errorText) {
   if (routeCalc.checkedName) notes.push('终点 ' + routeCalc.checkedName + ' 是你这一局勾过「条件已满足」的出口，进门条件请再确认一遍。');
   if (routeCalc.nFree) notes.push('默认只挑不花钱、不要纸条、不用按开关、也不用对方阵营配合的撤离点，共 ' + routeCalc.nFree + ' 个。想换就点地图上的出口图标指定。');
   else if (routeCalc.nExits) notes.push('这一层没有无条件的撤离点，只能带你去条件出口，进门前先看清要求；哪条的条件这局真满足了，在「最近的撤离点」里点「条件?」勾上，它就会优先按你勾的算。');
-  if (routeCalc.otherTasks) notes.push('另有 ' + routeCalc.otherTasks + ' 个任务的目标在别的楼层，没有算进这条路线。');
+  if (routeCalc.otherTasks) {
+    const where = (routeCalc.otherFloorNames || []).filter(Boolean).join(' / ');
+    notes.push('另有 ' + routeCalc.otherTasks + ' 个任务的目标在别的楼层' + (where ? '（' + where + '）' : '') +
+      (routeCalc.transit ? '，本层已经带你到最近的转移点，上去之后再点「再算一次」。' : '，这张图没有楼层转移点数据，得自己找楼梯。'));
+  }
   if (routeCalc.thruLegs) notes.push('有 ' + routeCalc.thruLegs + ' 段要从底图上画成实线的门穿过去（标了「穿门」），按门对待，进楼前后看一眼。');
   if (routeCalc.broken) notes.push('有 ' + routeCalc.broken + ' 段在底图上走不通（橙色虚线），可能被墙线挡住或点位在墙里。');
   if (!routeCalc.vector) notes.push('这张底图是位图，路线只是粗估。');
   notes.push('路线按底图墙线自动避让，属于参考级：可能穿过装饰线或虚线的缝隙，进楼、过门前后自己看一眼。');
   routeNote(notes.join(' '));
+}
+
+/* ===== 导航语音播报 =====
+   声音是 tools/gen_voice_pack.py 用本机大肥鱼音色离线合成的片段（voice/*.ogg，Opus），
+   运行时只做「拼句子 + 排队播放」，不调任何 TTS 服务：大肥鱼的 IndexTTS 在游戏模式下
+   会被主动停掉让显存，而且一次合成要 2~6 秒，播报等不起。
+   播报规则参考同类工具的量产经验：每张新截图判断一次，同一句至少隔 3.5 秒，
+   内容变了才播；优先级「到了 / 掉头 / 走不通」>「30 米内的拐弯」>「方向 + 剩余距离」。 */
+const VOICE = {
+  on: false,
+  pack: null,          // id -> {text,dur}
+  ctx: null,           // AudioContext
+  buffers: {},         // id -> AudioBuffer
+  fetching: {},        // id -> Promise
+  sources: [],         // 正在播的节点
+  text: '',
+  playing: false,
+  lastText: '',
+  lastAt: 0,
+  ready: false
+};
+const VOICE_GAP_MS = 55;
+// 播报节奏（用户反馈「语音太频繁」，这三个数是关键）：
+//   VOICE_MIN_GAP_MS    任意两句话之间的最小间隔 —— 8 秒，走两步就念叨一句很烦
+//   VOICE_BUCKET_M      距离分档 —— 同一个方向词，剩余距离变了 20 米才换一句
+//   VOICE_REPEAT_MS     同一条 key 的重播间隔（现在 voiceSpeak 里同 key 直接不重播，留着当兜底）
+const VOICE_REPEAT_MS = 12000;
+const VOICE_MIN_GAP_MS = 8000;
+const VOICE_BUCKET_M = 20;
+const VOICE_ARRIVE_M = 10;
+const VOICE_TURN_M = 35;
+const VOICE_WAYPOINT_M = 7;
+const VOICE_NUM_BUCKETS = [100, 120, 150, 180, 200, 250, 300, 350, 400, 450, 500, 600, 700, 800, 900];
+// 整句分段的距离档：和 tools/gen_voice_pack.py 的 SEG_METERS 必须一致，改一处要一起改。
+const VOICE_PHRASE_M = [1, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 60, 70, 80, 90, 100, 150, 200, 300];
+const VOICE_PHRASE_DIR = {
+  'd-front': 'front', 'd-frontleft': 'frontleft', 'd-left': 'left', 'd-backleft': 'backleft',
+  'd-back': 'back', 'd-backright': 'backright', 'd-right': 'right', 'd-frontright': 'frontright'
+};
+const VOICE_PHRASE_TXT = {
+  front: '正前方', frontleft: '左前方', left: '左边', backleft: '左后方',
+  back: '身后', backright: '右后方', right: '右边', frontright: '右前方'
+};
+
+// 方向 + 距离能用整句就用整句（一段音频，没有拼接缝）；差太多就回退三段拼。
+// 30 米以内允许 ±3 米误差（走两步就报下一档），更远按相对误差 12% 放。
+function voicePhrase(dclip, m) {
+  const dir = VOICE_PHRASE_DIR[dclip];
+  if (!dir) return null;
+  let best = 0;
+  for (const v of VOICE_PHRASE_M) {
+    if (Math.abs(v - m) < Math.abs(best - m)) best = v;
+  }
+  const tol = Math.max(3, m * 0.12);
+  if (Math.abs(best - m) > tol) return null;
+  return {
+    id: 'p-' + dir + '-' + best,
+    say: VOICE_PHRASE_TXT[dir] + '，还有' + best + '米。',
+    meter: best
+  };
+}
+// 片段 id → 中文，只在片段播不出来、退到系统语音时用
+const VOICE_SAY = {
+  'd-front': '正前方', 'd-frontleft': '左前方', 'd-left': '左边', 'd-backleft': '左后方',
+  'd-back': '身后', 'd-backright': '右后方', 'd-right': '右边', 'd-frontright': '右前方'
+};
+
+function voicePackLoad() {
+  if (VOICE.pack) return Promise.resolve(VOICE.pack);
+  return fetch('voice/pack.json', { cache: 'no-cache' }).then(r => r.ok ? r.json() : null).then(list => {
+    const pack = {};
+    for (const it of (list || [])) pack[it.id] = it;
+    VOICE.pack = pack;
+    VOICE.ready = Object.keys(pack).length > 0;
+    return pack;
+  }).catch(() => { VOICE.pack = {}; return VOICE.pack; });
+}
+
+// 掉头有两种说法，每次随机挑一个：同一句反复播会腻，也能掩盖单版的句尾残余
+const VOICE_UTURN = ['a-uturn', 'a-uturn2'];
+function pickUturnClip() {
+  return VOICE_UTURN[Math.floor(Math.random() * VOICE_UTURN.length)];
+}
+
+// 米数落到已有的片段上：99 以内取 5 的倍数，再大就挑最近的整百档
+// v1.1.30：片段本身就是整句「十二米。」，不再拼 a-meter 后缀
+function voiceNumId(m) {
+  const n = Math.max(1, Math.round(m));
+  if (n <= 10) return 'n' + n;
+  if (n <= 99) return 'n' + Math.round(n / 5) * 5;
+  let best = VOICE_NUM_BUCKETS[0];
+  for (const b of VOICE_NUM_BUCKETS) if (Math.abs(b - n) < Math.abs(best - n)) best = b;
+  return 'n' + best;
+}
+
+function voiceCtx() {
+  if (!VOICE.ctx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return null;
+    try { VOICE.ctx = new AC(); } catch (e) { return null; }
+  }
+  return VOICE.ctx;
+}
+
+// 片段解码缓存：同一段第二次播直接命中，不再走网络
+function voiceBuffer(id) {
+  if (VOICE.buffers[id]) return Promise.resolve(VOICE.buffers[id]);
+  if (!VOICE.fetching[id]) {
+    const ctx = voiceCtx();
+    VOICE.fetching[id] = fetch('voice/' + id + '.ogg', { cache: 'force-cache' })
+      .then(r => { if (!r.ok) throw new Error('clip ' + id); return r.arrayBuffer(); })
+      .then(buf => new Promise((ok, no) => ctx.decodeAudioData(buf, ok, no)))
+      .then(dec => { VOICE.buffers[id] = dec; return dec; })
+      .catch(() => null)
+      .then(dec => { delete VOICE.fetching[id]; return dec; });
+  }
+  return VOICE.fetching[id];
+}
+
+function voiceStopPlaying() {
+  for (const node of VOICE.sources) { try { node.stop(); } catch (e) {} }
+  VOICE.sources = [];
+  VOICE.playing = false;
+}
+
+// 用 WebAudio 拼接播放：解码后按时间轴排开（间隙固定 VOICE_GAP_MS），比逐个等 onended 更连贯，
+// 而且 AudioContext 只要被用户手势放行过一次，之后从 setInterval 里触发也能出声。
+function voicePlay(clips) {
+  const ctx = voiceCtx();
+  if (!ctx) return Promise.reject(new Error('no audio context'));
+  const live = ctx.state === 'running' ? Promise.resolve() : ctx.resume();
+  return live.then(() => {
+    if (ctx.state !== 'running') throw new Error('audio suspended');   // 还没拿到用户手势
+    return Promise.all(clips.map(voiceBuffer)).then(bufs => {
+      voiceStopPlaying();
+      let at = ctx.currentTime + 0.03;
+      for (const b of bufs) {
+        if (!b) continue;
+        const node = ctx.createBufferSource();
+        node.buffer = b;
+        node.connect(ctx.destination);
+        node.start(at);
+        VOICE.sources.push(node);
+        at += b.duration + VOICE_GAP_MS / 1000;
+      }
+      VOICE.playing = VOICE.sources.length > 0;
+      return VOICE.playing;
+    });
+  });
+}
+
+function voiceSpeak(key, clips, say, force) {
+  if (!VOICE.on || !clips || !clips.length) return;
+  const now = Date.now();
+  // 「到了 / 掉头 / 不在这层」这三类靠当前坐标才成立，晚 10 秒说就没用了 ——
+  // 只受「同一句不重播」约束，不受整体节奏间隔约束。
+  const urgent = /^(arrive|uturn|otherfloor)/.test(key);
+  if (!force) {
+    // 同一句只说一次：站在原地说十遍「正前方 20 米」没有任何信息量。
+    if (key === VOICE.lastText) return;
+    if (!urgent && now - VOICE.lastAt < VOICE_MIN_GAP_MS) return;
+  }
+  VOICE.lastText = key;
+  VOICE.lastAt = now;
+  VOICE.text = say || '';
+  if (!VOICE.ready) { voicePackLoad().then(() => { if (VOICE.ready) voicePlay(clips).catch(voiceFallback); }); return; }
+  voicePlay(clips).catch(voiceFallback);
+}
+
+// 片段缺失或浏览器还没放行音频时退到系统语音（局域网/手机上一样能听到）
+function voiceFallback() {
+  if (!VOICE.on || !VOICE.text) return;
+  try {
+    if (!('speechSynthesis' in window)) return;
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(VOICE.text);
+    u.lang = 'zh-CN';
+    u.rate = 1.12;
+    u.pitch = 1;
+    const zh = (speechSynthesis.getVoices() || []).filter(v => /^zh/i.test(v.lang));
+    if (zh.length) u.voice = zh.find(v => /zh[-_]?CN/i.test(v.lang)) || zh[0];
+    speechSynthesis.speak(u);
+  } catch (e) { /* 播不出来就算了，不打断游戏 */ }
+}
+
+// 页面上任何一次点击/按键都顺手把 AudioContext 解冻（浏览器只认真实手势）
+function voiceUnlock() {
+  const ctx = voiceCtx();
+  if (ctx && ctx.state !== 'running') { const p = ctx.resume(); if (p && p.catch) p.catch(() => {}); }
+}
+
+// 当前朝向（图像坐标系，y 向下）：优先用轨迹里最近一次「真走动」的方向，没走动就用截图里的 Angle
+function voiceHeading() {
+  for (let i = track.length - 1; i > 0; i--) {
+    const a = track[i - 1], b = track[i];
+    if (a.f !== floorKey || b.f !== floorKey) continue;
+    const du = b.u - a.u, dv = b.v - a.v;
+    const len = Math.hypot(du, dv);
+    if (len > 1e-6) return { du: du / len, dv: dv / len, src: 'track' };
+    break;
+  }
+  const ang = (lastPosition && typeof lastPosition.Angle === 'number') ? lastPosition.Angle : null;
+  if (ang === null) return null;
+  const rad = ang * Math.PI / 180;
+  return { du: Math.sin(rad), dv: -Math.cos(rad), src: 'angle' };
+}
+
+// 相对朝向的方向词：rel > 0 表示目标在右手边（屏幕坐标 y 向下，顺时针为正）
+function voiceDirClip(rel) {
+  const a = ((rel % 360) + 540) % 360 - 180;
+  if (Math.abs(a) > 157.5) return 'd-back';
+  if (a >= -22.5 && a < 22.5) return 'd-front';
+  if (a >= 22.5 && a < 67.5) return 'd-frontright';
+  if (a >= 67.5 && a < 112.5) return 'd-right';
+  if (a >= 112.5) return 'd-backright';
+  if (a <= -22.5 && a > -67.5) return 'd-frontleft';
+  if (a <= -67.5 && a > -112.5) return 'd-left';
+  return 'd-backleft';
+}
+
+// 把当前 leg 的网格点换成图像坐标
+function voiceLegPoints(leg) {
+  const W = routeCalc.W, H = routeCalc.H;
+  return leg.pts.map(p => ({ u: (p[0] + 0.5) / W, v: (p[1] + 0.5) / H }));
+}
+
+// 算这一拍该播什么；返回 null 表示这拍不用说话
+// 别层目标的楼层片段。工厂是「地下 / 地面 / 二楼 / 三楼，实验室是「一层 / 二层 / 地下技术层」，
+// 只有这两种楼层名有对应语音（f-b / f-1..f-4）。其余图（破冰船 16 层）说不出来就返回 null。
+const FLOOR_CLIPS = [
+  { re: /^地下/, clip: 'f-b' },
+  { re: /^一层|^一楼/, clip: 'f-1' },
+  { re: /^二层|^二楼/, clip: 'f-2' },
+  { re: /^三层|^三楼/, clip: 'f-3' },
+  { re: /^四层|^四楼/, clip: 'f-4' }
+];
+function floorVoiceClips() {
+  const names = (routeCalc && routeCalc.otherFloorNames) || [];
+  const hit = names.find(n => FLOOR_CLIPS.some(f => f.re.test(n)));
+  if (!hit) return null;
+  const f = FLOOR_CLIPS.find(x => x.re.test(hit));
+  return { name: hit, clip: f.clip };
+}
+
+function voicePlan() {
+  if (!routeCalc || !lastPosition || !mapID) return null;
+  if (routeCalc.key !== navKey()) return null;
+  if (routeOn && routeCalc.broken && routeCalc.legs.every(l => !l.ok)) {
+    return { key: 'blocked', say: '这条路走不通，绕一下', clips: ['a-blocked'] };
+  }
+  const here = { u: lastPosition.U, v: lastPosition.V };
+  const legIdx = routeCalc.legs.findIndex(l => l.ok && metersBetween(currentMapObj, here, l.b) > VOICE_ARRIVE_M);
+  const leg = legIdx >= 0 ? routeCalc.legs[legIdx] : null;
+  if (!leg) {
+    const last = routeCalc.legs.filter(l => l.ok).pop();
+    const nearEnd = !last || metersBetween(currentMapObj, here, last.b) <= VOICE_ARRIVE_M;
+    // 这层的点走完了，但还有任务在别的楼层：提示换层，别让人在地图上找不存在的地方。
+    // 说得越具体越好：能确定是哪一层就报层名（工厂 二层 / 实验室 地下技术层），
+    // 说不清就退回原来的「先找楼梯」。
+    if (nearEnd && routeCalc.otherTasks > 0) {
+      const fc = floorVoiceClips();
+      if (fc) return { key: 'otherfloor', say: '目标在' + fc.name + '，去那边的楼梯', clips: ['a-target-in', fc.clip, 'a-stairs'], prio: 3 };
+      return { key: 'otherfloor', say: '目标不在这层，先找楼梯', clips: ['a-otherfloor'], prio: 3 };
+    }
+    if (nearEnd) return { key: 'arrive', say: '到了', clips: ['a-arrive'], prio: 3 };
+    return null;
+  }
+  const pts = voiceLegPoints(leg);
+  if (!pts.length) return null;
+  // 投影到折线上，找最近点所在段
+  let best = { seg: 0, t: 0, d: Infinity };
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1], b = pts[i];
+    const vx = b.u - a.u, vy = b.v - a.v;
+    const len2 = vx * vx + vy * vy;
+    if (len2 < 1e-12) continue;
+    let t = ((here.u - a.u) * vx + (here.v - a.v) * vy) / len2;
+    t = Math.min(1, Math.max(0, t));
+    const px = a.u + vx * t, py = a.v + vy * t;
+    const d = Math.hypot(here.u - px, here.v - py);
+    if (d < best.d) best = { seg: i, t, d };
+  }
+  const seg = pts[best.seg];
+  // 沿折线往前的剩余米数（米来自世界坐标，和面板上的数字一致）
+  let rest = metersBetween(currentMapObj, here, seg);
+  for (let i = best.seg; i < pts.length - 1; i++) rest += metersBetween(currentMapObj, pts[i], pts[i + 1]);
+  if (rest <= VOICE_ARRIVE_M) return { key: 'arrive', say: '到了', clips: ['a-arrive'], prio: 3 };
+  // 走到「下一个拐点」：沿折线前进到 7 米以外那个顶点
+  let acc = 0, next = pts.length - 1;
+  for (let i = best.seg; i < pts.length; i++) {
+    if (i > best.seg) acc += metersBetween(currentMapObj, pts[i - 1], pts[i]);
+    if (acc >= VOICE_WAYPOINT_M) { next = i; break; }
+  }
+  const target = pts[next];
+  const du = target.u - here.u, dv = target.v - here.v;
+  const tlen = Math.hypot(du, dv);
+  const head = voiceHeading();
+  let rel = null;
+  if (head && tlen > 1e-6) {
+    const tu = du / tlen, tv = dv / tlen;
+    const dot = head.du * tu + head.dv * tv;
+    const cross = head.du * tv - head.dv * tu;
+    rel = Math.atan2(cross, dot) * 180 / Math.PI;
+    if (Math.abs(rel) > 140) return { key: 'uturn', say: '目标在身后，掉头', clips: [pickUturnClip()], prio: 3 };
+  }
+  const turnDist = metersBetween(currentMapObj, here, target);
+  let turn = 0;
+  if (next < pts.length - 1) {
+    const inU = target.u - here.u, inV = target.v - here.v;
+    const outU = pts[next + 1].u - target.u, outV = pts[next + 1].v - target.v;
+    const inLen = Math.hypot(inU, inV), outLen = Math.hypot(outU, outV);
+    if (inLen > 1e-6 && outLen > 1e-6) {
+      const dot = (inU * outU + inV * outV) / (inLen * outLen);
+      const cross = (inU * outV - inV * outU) / (inLen * outLen);
+      const deg = Math.atan2(cross, dot) * 180 / Math.PI;
+      if (Math.abs(deg) >= 35) turn = deg > 0 ? 1 : -1;   // 屏幕坐标顺时针为正 → 右手边
+    }
+  }
+  if (turn && turnDist <= VOICE_TURN_M) {
+    const side = turn > 0 ? 'a-right' : 'a-left';
+    const word = turn > 0 ? '右转' : '左转';
+    return {
+      key: 'turn' + turn + '|' + Math.round(turnDist / VOICE_BUCKET_M),
+      say: Math.round(turnDist) + '米后' + word,
+      clips: [voiceNumId(turnDist), side], prio: 2
+    };
+  }
+  if (rel !== null) {
+    const dclip = voiceDirClip(rel);
+    const seg = voicePhrase(dclip, rest);
+    if (seg) {
+      return {
+        key: 'seg|' + seg.id + '|' + Math.round(rest / VOICE_BUCKET_M),
+        say: seg.say,
+        clips: [seg.id], prio: 1
+      };
+    }
+    return {
+      key: 'dir|' + dclip + '|' + Math.round(rest / VOICE_BUCKET_M),
+      say: (VOICE_SAY[dclip] || '') + Math.round(rest) + '米',
+      clips: [dclip, voiceNumId(rest)], prio: 1
+    };
+  }
+  const segF = voicePhrase('d-front', rest);
+  if (segF) {
+    return { key: 'seg|' + segF.id + '|' + Math.round(rest / VOICE_BUCKET_M), say: segF.say, clips: [segF.id], prio: 1 };
+  }
+  return {
+    key: 'rest|' + Math.round(rest / VOICE_BUCKET_M),
+    say: Math.round(rest) + '米',
+    clips: [voiceNumId(rest)], prio: 1
+  };
+}
+
+let lastStaleHintAt = 0;
+function voiceTick() {
+  if (!VOICE.on || !routeOn) return;
+  if (!lastPosition) return;
+  if (!lastTrackKey) return;
+  // 位置过期时不播「到了」/「掉头」这类必须靠当前坐标才成立的结论：
+  // 玩家没按截图，他还站在原地，坐标却停在最后一张上 —— 硬播「到了」会把人往反方向带。
+  // 方向和距离照旧给（那是有用的模糊提示），只把「到达」摘掉，并单独提醒一次去截图。
+  const stale = posStale();
+  if (stale && Date.now() - lastStaleHintAt > 60000) {
+    lastStaleHintAt = Date.now();
+    voiceSpeak('stale', ['a-nopos'], '先截一张图定位', true);
+  }
+  const plan = voicePlan();
+  if (!plan) return;
+  if (stale && (plan.key === 'arrive' || plan.key === 'turnback')) return;
+  if (!VOICE.ready) {   // 包还没加载好：先拉一次，加载完下一拍就会用片段播
+    voicePackLoad();
+    return;
+  }
+  voiceSpeak(plan.key, plan.clips, plan.say);
+  // 到了就把导航收掉：以前语音说「到了」，圈和线还挂在图上，10 秒一次的续期
+  // 一直把小地图那份数据推着，人以为还没到、地图也一直亮着。
+  // 只有真到（不是靠过期坐标推出来的）才收，并且顺手清掉小地图那边的「要连线」标记，
+  // 否则 /route-want 轮询 3 分钟窗口内会把路线又开回来。
+  if (plan.key === 'arrive' && routeOn) autoStandDownRoute();
+}
+
+// 到站后收线。标记成「不是用户关的」，所以不会触发 60 秒冷却，也不会写 routeClosedByUserAt。
+let standDownAt = 0;
+function autoStandDownRoute() {
+  if (Date.now() - standDownAt < 5000) return;
+  standDownAt = Date.now();
+  flashLog('🎯 到站了，导航已收起（要接着走就在路线面板点「再算一次」）。', 8000);
+  fetch('route-want?on=0', { method: 'POST' }).catch(() => {});
+  setRoute(false, true);
+}
+
+function setVoice(on) {
+  VOICE.on = !!on;
+  try { localStorage.setItem('voice-nav-on', VOICE.on ? '1' : '0'); } catch (e) {}
+  const btn = document.querySelector('#routevoice');
+  if (btn) {
+    btn.classList.toggle('on', VOICE.on);
+    btn.textContent = VOICE.on ? '语音 · 开' : '语音';
+  }
+  if (VOICE.on) {
+    voiceUnlock();
+    voicePackLoad().then(() => {
+      voiceSpeak('on', ['a-on'], '语音导航已打开', true);
+    });
+    if (!routeOn) setRoute(true);
+  } else {
+    voiceStopPlaying();
+    try { if ('speechSynthesis' in window) speechSynthesis.cancel(); } catch (e) {}
+  }
+}
+
+if (document.querySelector('#routevoice')) {
+  try { VOICE.on = !MINI_MODE && localStorage.getItem('voice-nav-on') === '1'; } catch (e) {}
+  document.querySelector('#routevoice').onclick = () => setVoice(!VOICE.on);
+  if (VOICE.on) {
+    const btn = document.querySelector('#routevoice');
+    btn.classList.add('on');
+    btn.textContent = '语音 · 开';
+    voicePackLoad();
+  }
+  document.addEventListener('pointerdown', voiceUnlock, true);
+  document.addEventListener('keydown', voiceUnlock, true);
+  // 每 1.2 秒评估一次：位置只在截图时更新，但走路时同一张截图也要能连续提醒
+  // 小地图（mini 模式）不播报：它和主页面放同一个声音就是双份回声。
+  if (!MINI_MODE) setInterval(voiceTick, 1200);
+// 摘要条上的「位置 N 秒未更新」得跟着走：那只在 refresh() 里画一次的话，
+// 秒数会永远停在第一次渲染那一格，看着像卡住了。
+setInterval(() => { if (lastPosition) renderSummary(); }, 1000);
+  window.__voice = VOICE;   // 排查用：控制台看 __voice.ready / .playing / .el.currentTime
 }
 
 function setRoute(on, byWant) {
@@ -3796,14 +5826,17 @@ function setRoute(on, byWant) {
 
 if (routeBtn) {
   routeBtn.onclick = () => setRoute(!routeOn);
-  document.querySelector('#routeagain').onclick = () => planRouteSoon(0);
-  document.querySelector('#routeoff').onclick = () => setRoute(false);
+  const againBtn = document.querySelector('#routeagain');
+  if (againBtn) againBtn.onclick = () => planRouteSoon(0);
+  const offBtn = document.querySelector('#routeoff');
+  if (offBtn) offBtn.onclick = () => setRoute(false);
 }
 
 // 小地图窗口和手机自己算不了路线：它们点「连线」会 POST /route-want，
 // 这里轮询到 want 就替它们把路线打开并算一次（算好的折线由 publishRoute 推回去）。
+// mini 模式本身就是被服务的那一端，不能既当作者又当消费者。
 let wantPollBusy = false;
-setInterval(async () => {
+if (!MINI_MODE) setInterval(async () => {
   if (wantPollBusy) return;
   wantPollBusy = true;
   try {
@@ -3923,6 +5956,12 @@ if (location.hostname === '127.0.0.1') {
       link.href = url;
       link.textContent = url;
       item.append(qr, link);
+      const panel = document.createElement('a');
+      panel.href = url.replace(/\/+$/, '') + '/phone/';
+      panel.textContent = '📱 开局面板：看要带什么 / 拿到的留不留 / 任务详情图';
+      panel.style.display = 'block';
+      panel.style.marginTop = '6px';
+      item.append(panel);
       links.append(item);
       if (window.QRCode) new QRCode(qr, {text:url, width:144, height:144});
     }
@@ -3931,15 +5970,334 @@ if (location.hostname === '127.0.0.1') {
       alt.textContent = '电脑 IP 换了也能打开（同一个 Wi-Fi）：' + HostURLs.join(' ');
       links.append(alt);
     }
+    // 手机插着无线调试时可以一键推过去：亮屏 + 打开面板，不用在手机上点。
+    const push = document.createElement('button');
+    push.textContent = '📲 直接在手机上打开面板（要连无线调试）';
+    const pushNote = document.createElement('p');
+    push.onclick = async () => {
+      push.disabled = true;
+      pushNote.textContent = '正在推到手机…';
+      try {
+        const r = await fetch('phone/open', {method: 'POST'});
+        const d = await r.json();
+        pushNote.textContent = d.ok ? '已推开：' + d.url : (d.error || '推送失败');
+      } catch (e) {
+        pushNote.textContent = '推送失败：' + e.message;
+      }
+      push.disabled = false;
+    };
+    links.append(push, pushNote);
   }).catch(() => {});
 }
 
 // ===== 显示器伽马 =====
 // 后端只改显示器查找表（gdi32 SetDeviceGammaRamp），这里只负责发参数和显示状态。
+
+/* ===== 小地图壳页的遥控通道（只有 mini 模式用）=====
+   mini.html 是壳：22px 标题条 + iframe(就是本页面 ?mini=1) + 27px 按钮栏。
+   壳上的按钮不重新实现渲染，只把动作发进来，由这份页面按主地图同一套代码执行。 */
+function bindMiniHost() {
+  if (!MINI_MODE) return;
+  window.addEventListener('message', ev => {
+    const d = ev.data;
+    if (!d || d.type !== 'tarkov-mini-cmd') return;
+    const w = screenEl.clientWidth || 1;
+    const h = screenEl.clientHeight || 1;
+    switch (d.cmd) {
+      case 'zoomIn': miniAutoFit = false; zoomAt(w / 2, h / 2, 1.45); if (miniFollow) centerOnArrow(0); break;
+      case 'zoomOut': miniAutoFit = false; zoomAt(w / 2, h / 2, 1 / 1.45); if (miniFollow) centerOnArrow(0); break;
+      case 'reset': miniAutoFit = true; miniFit(); break;
+      case 'center': miniAutoFit = false; centerOnArrow(Math.max(4, view.z)); break;
+      case 'follow':
+        miniFollow = !!d.on;
+        // 不再有 `view.z > 1.02` 那道门槛：整图塞进小窗时也要立刻把人拉到正中，
+        // 否则用户在边缘打开跟随，看起来像「点了没反应」。
+        if (miniFollow) centerOnArrow(0);
+        break;
+      case 'layer': {
+        // 壳上只有「任务 / 物资」两个粗粒度开关，落到主页面具体的图层上。
+        const on = !!d.on;
+        if (d.name === 'loot') { layerState.loot = on; renderAllLayers(); }
+        else {
+          layerState.tasksteps = on;
+          layerState.quests = on;
+          layerState.tasksteps = on;
+          layerState.showdonepoi = on ? layerState.showdonepoi : false;
+          refreshPoiLayers();
+          renderQuestMarks();
+          renderTasks();
+          updateCounts();
+        }
+        syncLayerBoxes();
+        break;
+      }
+      case 'route':
+        // 两条腿都要走：
+        //   1) /route-want 让主窗口也开路线（那边负责 publishRoute，小地图不写）；
+        //   2) 本页自己 setRoute + planRoute —— 小地图画的是自己的 routeCalc，
+        //      不自己算的话点了「连线」只有主界面有反应，小窗上什么都不出现。
+        askRouteWant(!!d.on);
+        setRoute(!!d.on);
+        break;
+      case 'refresh': centerOnArrow(0); break;
+      case 'alpha': {
+        // 小地图的浓淡：外壳（mini.html）算好两个系数发进来，落到**本页**的 documentElement 上。
+        // CSS 变量不跨 iframe 文档，所以不能指望外面的 :root 生效 —— 这也是老版本
+        // "滑块拉到头地图还是块不透明板"的原因（外面设的 --map-alpha 根本没进到这个文档）。
+        //   --panel-alpha：只压面板底色（#stage/#screen/#map/body），让游戏透出来
+        //   --fill-alpha ：只压底图填充（app.css 里 #mapsvg svg * 的 fill-opacity），
+        //                  墙线是 stroke、房间号是 text，都不吃这个值，保持清晰
+        const clamp01 = (v, dflt) => {
+          const n = Number(v);
+          if (!isFinite(n)) return dflt;
+          return n < 0 ? 0 : (n > 1 ? 1 : n);
+        };
+        const panel = clamp01(d.panel, 1);
+        const fill = clamp01(d.fill, 1);
+        const cur = document.documentElement.style;
+        cur.setProperty('--panel-alpha', String(panel));
+        cur.setProperty('--fill-alpha', String(fill));
+        backdropPanelAlpha = panel;
+        // 视口在窗口内的偏移：外壳的 iframe 不在 (0,0)，顶部压着 22px 标题条。
+        // 背景帧是**整个窗口**，贴图时要把这段偏移减掉，否则整体上移 22px。
+        const ox = Number(d.ox);
+        const oy = Number(d.oy);
+        if (isFinite(ox)) miniViewInsetX = ox;
+        if (isFinite(oy)) miniViewInsetY = oy;
+        // solid：外壳要了"实心点"（串流/远控环境，抓不到背后的游戏）→ 纯深色底，不再靠 canvas。
+        document.documentElement.classList.toggle('mini-solid', !!d.solid);
+        break;
+      }
+      case 'shift': {
+        if (window.__miniShift) window.__miniShift(Number(d.dx) || 0, Number(d.dy) || 0);
+        break;
+      }
+      case 'settle': {
+        if (window.__miniSettle) window.__miniSettle();
+        break;
+      }
+    }
+    miniPublish();
+  });
+  startBackdrop();
+  // 调试钩子：小地图里读视口/内容尺寸和当前 view（排查 fit 用）。
+  window.__miniDbg = () => ({
+    w: screenEl.clientWidth, h: screenEl.clientHeight,
+    mw: mapEl.offsetWidth, mh: mapEl.offsetHeight,
+    z: view.z, x: view.x, y: view.y, autoFit: miniAutoFit,
+  });
+  // 壳页面可能比这一帧晚加载好，先主动推一次状态。
+  miniPublish();
+  setInterval(miniPublish, 700);
+}
+// 小地图透明层：WebView2（runtime 154+）的合成面恒定不透明，页面透明处会被刷成主题底色，
+// 所以"窗口自己透"这条路走不通。改成：窗口对屏幕捕获隐身（主进程 excludeFromCapture），
+// /mini/backdrop.jpg 抓到的就是**窗口背后的游戏**；这里把这张图铺满最底层，
+// 再把面板色调按 --panel-alpha 压在上面，地图各层用真实 alpha 叠上去 —— 视觉上就是真透明。
+let backdropPanelAlpha = 1;
+// iframe 视口在**窗口**内的偏移（CSS px）：外壳 mini.html 的 #wrap 是 top:22px / bottom:27px，
+// 所以视口 = 420x451，而抓到的帧是整个窗口 420x500。
+// 贴图必须按帧的原始尺寸 1:1 画、再把这个偏移减掉；否则纵向被压 9.8%、底部错位 49px
+// —— 用户看到的就是"小地图里的背景和真实背景错位"。
+let miniViewInsetX = 0;
+let miniViewInsetY = 0;
+// 小地图透明层：WebView2（runtime 154+）的合成面恒定不透明，页面透明处会被刷成主题底色，
+// 所以"窗口自己透"这条路走不通。改成：窗口对屏幕捕获隐身（主进程 excludeFromCapture），
+// /mini/backdrop.jpg 抓到的就是**窗口背后的游戏**；这里把这张图铺满最底层，
+// 再把面板色调按 --panel-alpha 压在上面，地图各层用真实 alpha 叠在上面 —— 视觉上就是真透明。
+//
+// 拖动延迟：抓帧链路（BitBlt + HTTP + 解码）单帧 30ms 上下，直接等新帧会明显拖影。
+// 但窗口平移时"新位置背后的内容"= "旧帧按位移反向平移"（屏幕内容是静止的），
+// 所以拖动时先把缓存帧按位移即时平移画出来，零延迟；等真正的新帧到了再校正。
+// 位移模型：
+//   cum   = 从拖动开始累计的窗口位移（设备像素）
+//   anchor= 缓存帧对应的 cum（即该帧抓取时窗口的位置）
+//   paint 时平移 -(cum - anchor)，窗口静止时两者相等 → 自然为 0，无需特判。
+async function startBackdrop() {
+  if (!MINI_MODE || document.getElementById('miniBackdrop')) return;
+  // 只有窗口成功对屏幕捕获隐身，抓到的才是"背后的游戏"；否则抓到的是窗口自己（会自我叠加）。
+  try {
+    const cap = await (await fetch('/mini/backdrop', { cache: 'no-store' })).json();
+    if (!cap || !cap.excluded) {
+      // 窗口没能对捕获隐身（或本身处于"对外可见"模式）：抓不到背后的游戏，
+      // 这时透明底会露出 WebView2 的白，直接换实心深色面板 —— 地图照样看得清。
+      document.documentElement.classList.add('mini-solid');
+      return;
+    }
+  } catch (e) {
+    return;
+  }
+  const cv = document.createElement('canvas');
+  cv.id = 'miniBackdrop';
+  cv.style.cssText = 'position:fixed;left:0;top:0;width:100%;height:100%;z-index:-1;pointer-events:none';
+  document.body.appendChild(cv);
+  const ctx = cv.getContext('2d');
+  const cache = document.createElement('canvas');
+  const cctx = cache.getContext('2d');
+  let busy = false;
+  // 画布只覆盖 iframe 视口（420x451），而抓到的帧是**整个窗口**（420x500，含 22px 标题条 + 27px 底栏）。
+  // 早先把整帧拉伸铺进视口 → 纵向压掉 9.8%，底部错位 49px，用户看到"背景和真实背景错位"。
+  // 现在按原始比例贴图，再用外壳送来的 ox/oy 把帧的窗口原点挪到画布外（左上各减掉一条）。
+  // 视口偏移用模块级的 miniViewInsetX/Y（'alpha' 消息到达时更新），这里只读。
+  // 全部用**屏幕绝对坐标**算，不用"累计位移"：位移会累积误差，而且窗口可能被外部挪动。
+  //   winX/winY = 窗口此刻的屏幕坐标（外壳 shift 增量更新，服务端帧头校正）
+  //   frameX/frameY = 缓存帧对应的屏幕坐标（服务端帧头给出）
+  // 需要平移的量 = (winX - frameX, winY - frameY) × dpr。
+  let winX = null, winY = null;      // 窗口当前屏幕坐标（CSS px）
+  let frameX = null, frameY = null;  // 缓存帧的屏幕坐标（CSS px）
+  let lastShiftAt = 0;               // 上一次拖动增量的时间（用来判断"静止"以重新校准）
+  const dpr = () => Math.min(2, window.devicePixelRatio || 1);
+  const fit = () => {
+    const k = dpr();
+    const w = Math.max(1, Math.round(cv.clientWidth * k));
+    const h = Math.max(1, Math.round(cv.clientHeight * k));
+    if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+  };
+  const paint = () => {
+    if (!cv.width) fit();
+    const W = cv.width, H = cv.height;
+    ctx.clearRect(0, 0, W, H);
+    if (!cache.width) {
+      ctx.fillStyle = 'rgba(11,20,24,1)';
+      ctx.fillRect(0, 0, W, H);
+      return;
+    }
+    const k = dpr();
+    let sx = 0, sy = 0;
+    if (winX !== null && frameX !== null) {
+      sx = -Math.round((winX - frameX) * k);
+      sy = -Math.round((winY - frameY) * k);
+    }
+    // 帧是**整个窗口**（含 22px 标题条 / 27px 底栏），画布只是中间那块视口：
+    // 把帧的窗口原点挪到 (0-insetX, 0-insetY)，1:1 贴，不缩放。
+    // 缩放到视口高度会把纵向压掉 9.8%（500→451），那就是用户看到的"背景和真实背景错位"。
+    const dx = sx - Math.round(miniViewInsetX * k);
+    const dy = sy - Math.round(miniViewInsetY * k);
+    // 补边必须按"缓存帧实际落在画布哪儿"来算，不能拿 dx/dy 的正负当判据：
+    // 固定有 -22px 的视口偏移时，底边其实是**被帧盖住的**，旧写法会在那里贴一行拉伸的假内容。
+    const gapL = Math.max(0, dx);
+    const gapT = Math.max(0, dy);
+    const gapR = Math.max(0, W - (dx + cache.width));
+    const gapB = Math.max(0, H - (dy + cache.height));
+    if (gapL) ctx.drawImage(cache, 0, 0, 1, cache.height, 0, 0, gapL, H);
+    if (gapR) ctx.drawImage(cache, cache.width - 1, 0, 1, cache.height, dx + cache.width, 0, gapR, H);
+    if (gapT) ctx.drawImage(cache, 0, 0, cache.width, 1, 0, 0, W, gapT);
+    if (gapB) ctx.drawImage(cache, 0, cache.height - 1, cache.width, 1, 0, dy + cache.height, W, gapB);
+    ctx.drawImage(cache, dx, dy);
+    // 面板压色：这里压的是**真实游戏画面**，压多少就等于"看起来有多不透"。
+    // 早先 tint = --panel-alpha（滑块值）→ 45% 时游戏被盖掉 45%，用户说"这不是真透明，是块灰玻璃"。
+    // 改成三次方曲线：滑块在低段几乎不压（5% → 0.01%，游戏原样透出来 = 真透明），
+    // 只有拉到接近 100% 才堆成实心深板（那时用户本来就要看整张图）。
+    const t = backdropPanelAlpha <= 0 ? 0 : backdropPanelAlpha * backdropPanelAlpha * backdropPanelAlpha;
+    if (t > 0.002) {
+      ctx.fillStyle = 'rgba(11,20,24,' + t.toFixed(3) + ')';
+      ctx.fillRect(0, 0, W, H);
+    }
+  };
+  let okFrames = 0, missFrames = 0, failStreak = 0;
+  async function tick() {
+    if (!busy) {
+      busy = true;
+      // 记下"发请求那一刻"的窗口位置：抓到的帧就对应这个位置。
+      try {
+        const res = await fetch('/mini/backdrop.jpg?t=' + Date.now(), { cache: 'no-store' });
+        if (res.ok) {
+          const bmp = await createImageBitmap(await res.blob());
+          fit();
+          // 缓存**保持帧的原始尺寸**（整窗 420x500），绝不缩放到画布大小 ——
+          // 缩放到 420x451 会把纵向压掉 9.8%，那就是"背景和真实背景错位"。
+          if (cache.width !== bmp.width || cache.height !== bmp.height) {
+            cache.width = bmp.width; cache.height = bmp.height;
+          }
+          cctx.drawImage(bmp, 0, 0);
+          if (bmp.close) bmp.close();
+          // 响应头给出"抓这一帧时窗口在哪"，那就是这帧的锚点，精确到抓帧时刻；
+          // 靠请求时刻推算会差几十毫秒的位移，快速拖动时就是拖影。
+          const hx = Number(res.headers.get('X-Win-X'));
+          const hy = Number(res.headers.get('X-Win-Y'));
+          if (isFinite(hx) && isFinite(hy)) {
+            frameX = hx; frameY = hy;
+            // 静止时直接用服务端读数校准窗口坐标：拖动增量是累加的，久了会漂
+            // （DPR 取整、丢帧），漂了就整块画面错位。拖动中不能校准——那正是补偿在起作用。
+            if (winX === null || performance.now() - lastShiftAt > 220) { winX = hx; winY = hy; }
+          }
+          okFrames++;
+          missFrames = 0;
+          failStreak = 0;
+          paint();
+        } else {
+          missFrames++;
+          failStreak++;
+        }
+      } catch (e) {
+        missFrames++;
+        failStreak++;
+        if (failStreak === 3) flashLog('小地图背景抓不到（' + e.message + '）');
+      }
+      if (failStreak >= 5) {
+        // 连续抓不到就别再黑着：给一块深色，至少地图看得清。
+        if (!cache.width) {
+          fit();
+          ctx.fillStyle = 'rgba(11,20,24,1)';
+          ctx.fillRect(0, 0, cv.width, cv.height);
+        }
+      }
+      busy = false;
+    }
+    setTimeout(tick, 16);
+  }
+  // 外壳拖动时先平移缓存帧，立刻有画面（这是消除拖影的关键），随后到达的新帧再校正。
+  window.__miniShift = (dx, dy) => {
+    // 第一帧还没到时 winX 是空的：从缓存帧的坐标起算，否则会算出一个巨大的假位移。
+    if (winX === null) {
+      winX = frameX === null ? 0 : frameX;
+      winY = frameY === null ? 0 : frameY;
+    }
+    winX += dx; winY += dy;
+    lastShiftAt = performance.now();
+    paint();
+  };
+  // 拖动结束时把缓存帧重新对齐到当前位置，避免残留位移。
+  // 拖动结束：只重画一遍。绝不能把 frameX 直接改成 winX —— 那等于谎称
+  // "缓存帧就是当前位置的画面"，画面会先跳一下再被真帧拉回来。
+  // 帧的真实坐标由响应头给出，下一帧（≤33ms）自然归零。
+  window.__miniSettle = () => { paint(); };
+  window.addEventListener('resize', fit);
+  window.__miniBackdrop = () => ({
+    ok: okFrames, miss: missFrames, w: cv.width, h: cv.height, alpha: backdropPanelAlpha,
+    win: winX === null ? null : [winX, winY], frame: frameX === null ? null : [frameX, frameY],
+    dx: winX === null || frameX === null ? null : Math.round((winX - frameX) * dpr()),
+    dy: winY === null || frameY === null ? null : Math.round((winY - frameY) * dpr()),
+  });
+  tick();
+}
+
+// 壳上点了「连线」：走和小地图窗口同一条路（POST /route-want），由主页面去算。
+function askRouteWant(on) {
+  fetch('route-want' + (on ? '' : '?on=0'), { method: 'POST' }).catch(() => {});
+}
+// 小地图的「跟随」：位置没变就不动视口，免得和用户自己拖动打架；
+// 位置一变（新截图）才把箭头拉回中央。
+let miniFollowKey = '';
+function miniFollowTick() {
+  // 以前这里还有一条 `view.z <= 1.02` 就 return —— 意思是「整图塞进小窗时不用跟随」。
+  // 那条正是用户报的「贴地图边缘时箭头不居中」：小地图默认就是整图塞进去（z<1），
+  // 于是走到哪都不跟随，arrow 贴到边上就被夹在边缘。现在跟随在任何缩放级别都生效：
+  // clampView 给了半屏松弛，整图状态下也能把箭头挪到正中（代价是另一侧露出一块空白）。
+  if (!MINI_MODE || !miniFollow || !lastPosition || posStale()) return;
+  const key = lastPosition.U.toFixed(4) + ',' + lastPosition.V.toFixed(4) + ',' + view.z.toFixed(2);
+  if (key === miniFollowKey) return;
+  miniFollowKey = key;
+  centerOnArrow(0);
+}
+
+// 装上遥控通道：文件尾这一句必须有，否则壳上的按钮（缩放/复位/跟随/图层/连线）全都没人接。
+bindMiniHost();
+
+// ===== 显示器伽马 =====
 (function () {
   const box = document.querySelector('#gpresets');
   const status = document.querySelector('#gstatus');
-  const hotkey = document.querySelector('#gHotkey');
   if (!box || !status) return;
   const sliders = {
     gamma: document.querySelector('#gGamma'),
@@ -3987,7 +6345,6 @@ if (location.hostname === '127.0.0.1') {
       b.onclick = () => apply({preset: preset.id});
       box.append(b);
     }
-    if (hotkey) hotkey.checked = !!state.hotkeys;
     status.classList.remove('bad');
     if (state.error) {
       status.textContent = '失败：' + state.error;
@@ -4051,24 +6408,208 @@ if (location.hostname === '127.0.0.1') {
   for (const key of Object.keys(sliders)) {
     if (sliders[key]) sliders[key].oninput = showLabels;
   }
-  if (hotkey) hotkey.onchange = async () => {
+  load();
+// ===== 全局快捷键面板 =====
+// 动作表在 hotkeys.go（hotkeyActions），页面只负责渲染和提交。
+// 「改键」用 keydown 抓一次组合键：按下时只看修饰键状态，主键取 event.key，
+// 这样和 Go 那边的 keyCode() 名字能对上（字母/数字/F1~F12）。
+(function () {
+  const listEl = document.querySelector('#hkList');
+  const statusEl = document.querySelector('#hkstatus');
+  const resetEl = document.querySelector('#hkReset');
+  const enableEl = document.querySelector('#hkEnable');
+  if (!listEl) return;
+  let data = null;
+  let listening = '';   // 正在录制的动作 id
+
+  function note(text, bad) {
+    if (!statusEl) return;
+    statusEl.textContent = text || '';
+    statusEl.classList.toggle('bad', !!bad);
+  }
+
+  function keyName(e) {
+    const k = e.key;
+    if (!k) return '';
+    if (k.length === 1) {
+      const up = k.toUpperCase();
+      if (/^[0-9A-Z]$/.test(up)) return up;
+      return '';
+    }
+    if (/^F([1-9]|1[0-2])$/.test(k)) return k.toUpperCase();
+    return '';
+  }
+
+  function render() {
+    if (!data) return;
+    if (enableEl) enableEl.checked = !!data.enabled;
+    listEl.innerHTML = '';
+    for (const a of data.actions || []) {
+      const row = document.createElement('div');
+      row.className = 'hkrow' + (listening === a.id ? ' listening' : '');
+      const name = document.createElement('span');
+      name.className = 'hkname';
+      name.textContent = a.name;
+      name.title = a.name;
+      const key = document.createElement('span');
+      key.className = 'hkk' + (a.key ? '' : ' none');
+      key.textContent = listening === a.id ? '按下组合键…' : (a.label || '未设置');
+      const rec = document.createElement('button');
+      rec.type = 'button';
+      rec.textContent = listening === a.id ? '取消' : '改键';
+      rec.onclick = () => {
+        listening = listening === a.id ? '' : a.id;
+        if (listening) note('按下组合键（要字母/数字/F1~F12，可带 Ctrl/Alt/Shift）…');
+        else note('');
+        render();
+      };
+      const clr = document.createElement('button');
+      clr.type = 'button';
+      clr.textContent = '清除';
+      clr.onclick = () => save(a.id, {ctrl: false, alt: false, shift: false, key: ''});
+      const def = document.createElement('span');
+      def.className = 'hkdef';
+      def.textContent = a.changed ? '默认 ' + a.default : '';
+      row.append(name, key, rec, clr, def);
+      listEl.append(row);
+    }
+    if ((data.conflicts || []).length) {
+      note('有重复绑定：' + data.conflicts.join('；') + '（重复时只有靠前的那条会触发）', true);
+    } else if (!listening) {
+      note('改完立刻生效，存在 ' + (data.file || 'hotkeys.json') + '。');
+    }
+  }
+
+  async function save(id, combo) {
     try {
-      const res = await fetch('gamma/hotkey', {
+      const res = await fetch('hotkeys', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({enabled: hotkey.checked}),
+        body: JSON.stringify(Object.assign({id}, combo)),
       });
-      if (res.ok) take(await res.json());
+      const body = await res.json().catch(() => null);
+      if (!res.ok) { note((body && body.error) || ('HTTP ' + res.status), true); return; }
+      if (body) data = Object.assign(data || {}, body);
+      listening = '';
+      render();
+    } catch (e) {
+      note('保存失败：' + e.message, true);
+    }
+  }
+
+  async function loadHotkeys() {
+    try {
+      const res = await fetch('hotkeys', {cache: 'no-store'});
+      if (res.ok) { data = await res.json(); render(); }
     } catch (e) {}
+  }
+
+  // 总开关原来挂在「显示器提亮」那一节的 #gHotkey 上，靠 POST gamma/hotkey 写。
+  // 那个接口和 /hotkeys 的 enable 分支写的是同一个值，两个入口保留一个就够。
+  if (enableEl) enableEl.onchange = async () => {
+    try {
+      const res = await fetch('hotkeys', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({enable: enableEl.checked}),
+      });
+      const body = await res.json().catch(() => null);
+      if (!res.ok) { note((body && body.error) || ('HTTP ' + res.status), true); return; }
+      if (body) data = Object.assign(data || {}, body);
+      render();
+    } catch (e) {
+      note('保存失败：' + e.message, true);
+    }
   };
-  load();
+
+  document.addEventListener('keydown', ev => {
+    if (!listening) return;
+    const k = keyName(ev);
+    if (!k) return;   // 只按修饰键时不动，等主键
+    ev.preventDefault();
+    ev.stopPropagation();
+    save(listening, {ctrl: ev.ctrlKey, alt: ev.altKey, shift: ev.shiftKey, key: k});
+  }, true);
+
+  if (resetEl) resetEl.onclick = async () => {
+    try {
+      const res = await fetch('hotkeys', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({reset: true}),
+      });
+      const body = await res.json().catch(() => null);
+      if (body) data = Object.assign(data || {}, body);
+      listening = '';
+      render();
+      note('已恢复默认。');
+    } catch (e) {
+      note('恢复失败：' + e.message, true);
+    }
+  };
+
+  loadHotkeys();
+})();
   // 任务步骤的悬停卡片：这一步的文字 + 实拍攻略图（guide-images/，gen-task-steps.py 按文字匹配出的 g 字段）
 stepTipEl = document.getElementById('stepTip');
+// 攻略图的盒子高度：图全是 640x360（实测 2084 张里 2082 张是 16:9），
+// 以前 `object-fit:cover` + 固定 max-height 会把左右裁掉一截 —— 这就是"图看不全"。
+// 现在按窗口剩余空间算盒子高度，`object-fit:contain` 原样装进去：空间够就满宽 16:9，不够就等比缩小，绝不裁。
+const STEP_IMG_RATIO = 9 / 16;   // 高 / 宽
+const STEP_IMG_MIN = 54;         // 再矮就只剩一条缝，宁可少贴一张
+const STEP_IMG_GAP = 8;
+let lastTipEv = null;            // 最近一次悬停事件，图加载完要按同一个位置重排
+function stepTipFit() {
+  if (!stepTipEl) return;
+  const imgs = Array.prototype.slice.call(stepTipEl.querySelectorAll('img'));
+  if (!imgs.length) return;
+  const maxH = Math.max(140, innerHeight - 20);
+  const cs = getComputedStyle(stepTipEl);
+  const padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+  const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+  const boxW = Math.max(80, stepTipEl.clientWidth - padX);
+  // 把图摘出布局量一次，剩下的就是纯文字高度（必须先把卡片显示出来，hidden 时量到的是 0）
+  imgs.forEach(im => { im.style.display = 'none'; });
+  const textH = Math.max(0, stepTipEl.offsetHeight - padY);
+  imgs.forEach(im => { im.style.display = ''; });
+  const avail = maxH - padY - textH - 2;
+  const natural = Math.round(boxW * STEP_IMG_RATIO);
+  let keep = imgs.length;
+  let h = Math.min(natural, Math.floor((avail - STEP_IMG_GAP * keep) / keep));
+  // 两张挤不下就先减到一张，而不是把两张都压成细条
+  while (keep > 1 && h < STEP_IMG_MIN) {
+    keep--;
+    h = Math.min(natural, Math.floor((avail - STEP_IMG_GAP * keep) / keep));
+  }
+  if (keep < imgs.length) {
+    for (let i = keep; i < imgs.length; i++) imgs[i].remove();
+    // stepTipShow 在 pics>2 时已经写过「另有 N 张」，这里只在没写过时补一句，别叠两行
+    if (!/攻略图|在图里看/.test(stepTipEl.textContent)) {
+      const note = document.createElement('div');
+      note.className = 'st-meta';
+      note.textContent = '窗口太窄，另有 ' + (imgs.length - keep) + ' 张在图里看';
+      stepTipEl.append(note);
+    }
+  }
+  if (h < 60) {
+    // 连一张都塞不下（小窗被压得很矮时）：干脆不贴图，留一句话，别给一条看不清的缝
+    Array.prototype.slice.call(stepTipEl.querySelectorAll('img')).forEach(im => im.remove());
+    const note = document.createElement('div');
+    note.className = 'st-meta';
+    note.textContent = '窗口太小，攻略图请在任务树里看';
+    stepTipEl.append(note);
+    return;
+  }
+  stepTipEl.style.setProperty('--st-img-h', Math.round(h) + 'px');
+}
 function stepTipPlace(ev) {
   if (!stepTipEl) return;
+  if (ev) lastTipEv = ev;
+  const src = ev || lastTipEv;
+  if (!src) return;
   const w = stepTipEl.offsetWidth, h = stepTipEl.offsetHeight;
-  let x = ev.clientX + 18, y = ev.clientY + 16;
-  if (x + w > innerWidth - 10) x = ev.clientX - w - 16;
+  let x = src.clientX + 18, y = src.clientY + 16;
+  if (x + w > innerWidth - 10) x = src.clientX - w - 16;
   if (y + h > innerHeight - 10) y = Math.max(10, innerHeight - h - 10);
   stepTipEl.style.left = x + 'px';
   stepTipEl.style.top = y + 'px';
@@ -4125,7 +6666,8 @@ function stepTipShow(g, ev) {
       const body = document.createElement('div');
       body.className = 'st-step';
       const seq = p.k && p.tt ? ' · 本图第 ' + p.k + '/' + p.tt + ' 个点' : '';
-      body.textContent = '第 ' + p.i + ' 步' + (p.d ? '：' + p.d : '') + seq;
+      // 和 stepTip 同一口径（stepHeadText）：没有步骤号就不写「第 undefined 步」。
+      body.textContent = (stepHeadText(p) || '（没有步骤文字）') + seq;
       stepTipEl.append(body);
       const meta = [];
       if (p.o) meta.push('可选');
@@ -4160,7 +6702,12 @@ function stepTipShow(g, ev) {
     stepTipEl.append(rest);
   }
   stepTipEl.hidden = false;
+  stepTipFit();
   stepTipPlace(ev);
+  // 图解码完再量一次：webp 还没拿到固有尺寸时盒子高度可能被算小
+  Array.prototype.slice.call(stepTipEl.querySelectorAll('img')).forEach(im => {
+    if (!im.complete) im.addEventListener('load', () => { stepTipFit(); stepTipPlace(lastTipEv || ev); }, { once: true });
+  });
 }
 
 // 任务步骤的悬停：不再靠 DOM 命中（几个点挨在一起时，鼠标一动就在两个 <g> 之间跳，
@@ -4248,6 +6795,12 @@ function stepTipShow(g, ev) {
   // 指针离开窗口就收掉
   document.addEventListener('pointerleave', () => { stepHoverSig = ''; hoverTasks = []; refreshLight(); stepTipEl.hidden = true; });
   window.addEventListener('blur', () => { stepHoverSig = ''; hoverTasks = []; refreshLight(); stepTipEl.hidden = true; });
+  // 窗口尺寸变了（小地图拖拽改尺寸、主界面缩放）要按新空间重排图高，否则图会顶出卡片
+  window.addEventListener('resize', () => {
+    if (!stepTipEl || stepTipEl.hidden) return;
+    stepTipFit();
+    stepTipPlace(null);
+  });
 
   // 点一下点：锁定这个任务的整条路线（不需要一直指着）；点空白处解锁。
   // 拖地图不算点击：按下到抬起位移超过 5px 就当拖拽。
@@ -4269,5 +6822,7 @@ function stepTipShow(g, ev) {
     refreshLight();
   }, {passive: true});
 })();
-setInterval(load, 8000);
+// 亮度（gamma）状态每 8 秒对一次盘：小地图不参与，它不是这份数据的主人。
+if (!MINI_MODE) setInterval(load, 8000);
+
 })();

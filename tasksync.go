@@ -170,7 +170,7 @@ func applyShot(path, exeDir string) {
 		}
 		// 有几个任务同名（例如 PVP/PVE 两版，或「新起点」这种章节复用），
 		// 截图只给名字，所以先认当前状态里已经记着的那个；都没有才全都写。
-		for _, id := range pickTaskIDs(cands, done, ids) {
+		for _, id := range pickTaskIDs(cands, done, ids, m.Status == "done") {
 			if m.Status == "done" {
 				if !done[id] {
 					finished++
@@ -198,7 +198,7 @@ func applyShot(path, exeDir string) {
 	seeds := map[string]bool{}
 	weak := map[string]bool{}
 	for _, m := range matches {
-		for _, id := range pickTaskIDs(byName[m.Name], done, ids) {
+		for _, id := range pickTaskIDs(byName[m.Name], done, ids, m.Status == "done") {
 			seeds[id] = true
 			if m.Dist > 0 {
 				weak[id] = true
@@ -223,6 +223,22 @@ func applyShot(path, exeDir string) {
 	}
 	state.IDs = keysOf(ids)
 	state.Done = keysOf(done)
+	// 截图认出来的记成 shot：转生清理旧代时同样保留 —— 那是玩家当下这一屏的真实状态。
+	shotAt := questNowStamp()
+	shotGen := questCurrentGen()
+	for _, m := range matches {
+		for _, id := range pickTaskIDs(byName[m.Name], done, ids, m.Status == "done") {
+			if _, ok := state.Sources[id]; !ok || state.Sources[id] == srcPrereq {
+				state.Sources[id] = srcShot
+			}
+			state.Gens[id] = shotGen
+			state.At[id] = shotAt
+		}
+	}
+	for _, id := range prereqAdded {
+		markSource(&state, id, srcPrereq, shotAt)
+		state.Gens[id] = shotGen
+	}
 	if err := saveTaskState(state); err != nil {
 		setTaskSyncMsg("保存失败：" + firstLine(err.Error()))
 		return
@@ -249,33 +265,61 @@ func setTaskSyncMsg(msg string) {
 	taskSync.mu.Unlock()
 }
 
-// pickTaskIDs 在「同名任务」的候选里挑出这次该更新的 id：
-// 已经出现在 done 里的优先，其次已经接取的，都没有才是全部（首次见到）。
-func pickTaskIDs(cands []string, done, active map[string]bool) []string {
-	var inDone, inActive []string
-	for _, id := range cands {
-		if done[id] {
-			inDone = append(inDone, id)
-		}
-		if active[id] {
-			inActive = append(inActive, id)
-		}
+// taskLevelByID 记每个任务的等级。同名任务里有的其实是不同等级的不同章节
+// （「新起点」就有 25/30/35/40 四段），靠等级才能挑出玩家此刻该做的那一段。
+var taskLevelByID = map[string]int{}
+
+// pickTaskIDs 在「同名任务」的候选里挑出这次该更新的**一个** id。
+//
+// 以前这里首次见到就把所有同名 id 全写进去：游戏里只显示一个「新起点」，
+// 程序里却多出 3 个进行中；主界面任务列表跟游戏对不上、新增数量也虚高。
+// 截图只给名字，所以现在按下面顺序只挑一个：
+//  1. 已经在进行中的（同一页反复扫到时保持稳定）；
+//  2. 截图显示「进行中」：不在已完成里、等级最低的那个（链式任务当前段）；
+//  3. 截图显示「已完成」：等级最低的那个（最早那段最可能刚做完）。
+func pickTaskIDs(cands []string, done, active map[string]bool, wantDone bool) []string {
+	if len(cands) == 0 {
+		return nil
 	}
-	if len(inDone) > 0 {
-		return inDone
+	lowest := func(list []string) string {
+		best := list[0]
+		for _, id := range list[1:] {
+			if taskLevelByID[id] < taskLevelByID[best] {
+				best = id
+			}
+		}
+		return best
+	}
+	var inDone, inActive, rest []string
+	for _, id := range cands {
+		switch {
+		case active[id]:
+			inActive = append(inActive, id)
+		case done[id]:
+			inDone = append(inDone, id)
+		default:
+			rest = append(rest, id)
+		}
 	}
 	if len(inActive) > 0 {
-		return inActive
+		return []string{lowest(inActive)}
 	}
-	return cands
+	if !wantDone && len(rest) > 0 {
+		return []string{lowest(rest)}
+	}
+	if len(inDone) > 0 {
+		return []string{lowest(inDone)}
+	}
+	return []string{lowest(rest)}
 }
 
 // taskNameIndex 读 tasks.json，返回任务名列表和「名字 → id 列表」映射（用于写回）。
 func taskNameIndex(dir string) ([]string, map[string][]string) {
 	var payload struct {
 		Tasks []struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
+			ID    string `json:"id"`
+			Name  string `json:"name"`
+			Level int    `json:"level"`
 		} `json:"tasks"`
 	}
 	if err := json.Unmarshal(loadTasks(dir), &payload); err != nil {
@@ -284,6 +328,7 @@ func taskNameIndex(dir string) ([]string, map[string][]string) {
 	seen := make(map[string]bool, len(payload.Tasks))
 	names := make([]string, 0, len(payload.Tasks))
 	byName := make(map[string][]string, len(payload.Tasks))
+	levels := make(map[string]int, len(payload.Tasks))
 	for _, t := range payload.Tasks {
 		if strings.TrimSpace(t.Name) == "" {
 			continue
@@ -293,7 +338,9 @@ func taskNameIndex(dir string) ([]string, map[string][]string) {
 			names = append(names, t.Name)
 		}
 		byName[t.Name] = append(byName[t.Name], t.ID)
+		levels[t.ID] = t.Level
 	}
+	taskLevelByID = levels
 	sort.Strings(names)
 	return names, byName
 }

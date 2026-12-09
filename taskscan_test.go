@@ -1,4 +1,4 @@
-﻿package main
+package main
 
 import (
 	"os"
@@ -14,11 +14,57 @@ func TestNormOCR(t *testing.T) {
 		"撇 离 点":         "撤离点",
 		"  找到撤离点 ":     "找到撤离点",
 		"ZB-1012":       "zb1012",
+		"湿 活 - ２":      "湿活2",
+		"惩罚者 - ５":      "惩罚者5",
+		"１２３":          "123",
 	}
 	for in, want := range cases {
 		if got := normOCR(in); got != want {
 			t.Fatalf("normOCR(%q)=%q want %q", in, got, want)
 		}
+	}
+}
+
+// 全角编号是「整行静默丢掉」的老病根：stripDigits/dropFakeDashes 只认 ASCII，
+// 于是「湿活 - ２」洗成「湿活２」，多一个字符 → 容差 0 → 不匹配。
+func TestFullwidthDigitsMatch(t *testing.T) {
+	names := []string{"湿活 - 1", "湿活 - 2", "惩罚者 - 5", "化学品 - 3"}
+	lines := []string{"湿 活 - ２", "惩 罚 者 - ５", "化学品 - ３"}
+	matches, unknown := matchTasks(lines, names)
+	if len(unknown) != 0 {
+		t.Fatalf("全角编号被丢了：unknown=%v", unknown)
+	}
+	got := map[string]bool{}
+	for _, m := range matches {
+		got[m.Name] = true
+	}
+	for _, want := range []string{"湿活 - 2", "惩罚者 - 5", "化学品 - 3"} {
+		if !got[want] {
+			t.Fatalf("missed %q, matches=%v", want, matches)
+		}
+	}
+	if got["湿活 - 1"] {
+		t.Fatalf("全角２被认成了 - 1：matches=%v", matches)
+	}
+}
+
+func TestDigitValueFolding(t *testing.T) {
+	for _, r := range "０１２３４５６７８９" {
+		if d := digitValue(r); d < 0 || d > 9 {
+			t.Fatalf("digitValue(%q)=%d", r, d)
+		}
+	}
+	if digitValue('０') != 0 || digitValue('９') != 9 || digitValue('5') != 5 {
+		t.Fatalf("数字折值不对")
+	}
+	if digitValue('中') != -1 || digitValue('Ⅱ') != -1 {
+		t.Fatalf("非十进制数字不该折")
+	}
+	if got := stripDigits("湿活 - ２"); got != "湿活 - " {
+		t.Fatalf("stripDigits 没洗掉全角：%q", got)
+	}
+	if got := dropFakeDashes("湿活一２"); got != "湿活２" {
+		t.Fatalf("dropFakeDashes 没认全角数字：%q", got)
 	}
 }
 
@@ -168,5 +214,98 @@ func TestOCRRowStatusImage(t *testing.T) {
 	t.Logf("unknown: %v", unknown)
 	if len(matches) < 4 || done < 2 || active < 2 {
 		t.Fatalf("matches=%d done=%d active=%d", len(matches), done, active)
+	}
+}
+
+// 同名任务只写一个 id：以前首次见到就把所有同名候选全勾上，
+// 「新起点」一条能变成四条进行中，主界面跟游戏对不上、新增数量也虚高。
+func TestPickTaskIDsPicksSingleLowestLevel(t *testing.T) {
+	old := taskLevelByID
+	defer func() { taskLevelByID = old }()
+	taskLevelByID = map[string]int{"a25": 25, "a30": 30, "a35": 35}
+	cands := []string{"a25", "a30", "a35"}
+
+	done := map[string]bool{"a25": true}
+	active := map[string]bool{}
+	got := pickTaskIDs(cands, done, active, false)
+	if len(got) != 1 || got[0] != "a30" {
+		t.Fatalf("进行中应挑等级最低的未完成段 a30，得到 %v", got)
+	}
+
+	// 已经勾着 35 段时保持稳定，不要被改回 30。
+	active = map[string]bool{"a35": true}
+	got = pickTaskIDs(cands, done, active, false)
+	if len(got) != 1 || got[0] != "a35" {
+		t.Fatalf("已勾选的应保持，得到 %v", got)
+	}
+
+	// 截图显示已完成：挑等级最低那段（最早做的）。
+	got = pickTaskIDs(cands, map[string]bool{}, map[string]bool{}, true)
+	if len(got) != 1 || got[0] != "a25" {
+		t.Fatalf("已完成应挑等级最低 a25，得到 %v", got)
+	}
+
+	// 同名同等级的重复条目（PVP/PVE 两版）也只挑一个。
+	got = pickTaskIDs([]string{"dup1", "dup2"}, map[string]bool{}, map[string]bool{}, false)
+	if len(got) != 1 {
+		t.Fatalf("同名重复条目只能写一个，得到 %v", got)
+	}
+}
+
+// TestBestNameInPrefersNumberedSegment 是「编号被吃掉」那条兜底的单测：
+// 游戏里写「惩罚者 - 1」，OCR 只认出「惩罚者」，以前整行被当成没认出来（界面上少一个任务）。
+// 现在要求：编号还在时挑编号对得上的那条；编号丢了就按等级最低的分段认。
+func TestBestNameInPrefersNumberedSegment(t *testing.T) {
+	oldLevels := taskLevelByName
+	taskLevelByName = map[string]int{
+		"惩罚者 - 1": 0,
+		"惩罚者 - 2": 10,
+		"湿活 - 5":   8,
+	}
+	defer func() { taskLevelByName = oldLevels }()
+
+	names := []string{"惩罚者 - 1", "惩罚者 - 2", "湿活 - 5"}
+	norm := make([]string, len(names))
+	for i, n := range names {
+		norm[i] = normOCR(n)
+	}
+
+	// 编号还在：必须认成 - 1，不能被「惩罚者」这种前缀抢走。
+	idx, _ := bestNameIn(normOCR("惩 罚 者 - 1"), names, norm)
+	if idx != 0 {
+		t.Fatalf("「惩罚者 - 1」应命中第 0 条，得到 %d", idx)
+	}
+
+	// 编号被吃掉：兜底挑等级最低的 - 1，而不是当成没认出来。
+	idx, _ = bestNameIn(normOCR("惩 罚 者"), names, norm)
+	if idx != 0 {
+		t.Fatalf("编号丢失时应兜底到等级最低的「惩罚者 - 1」，得到 %d", idx)
+	}
+
+	// 库里还有别的带编号名字，不能把「湿活」误认成「惩罚者」系列。
+	idx, _ = bestNameIn(normOCR("湿 活"), names, norm)
+	if idx != 2 {
+		t.Fatalf("「湿活」应兜底到「湿活 - 5」，得到 %d", idx)
+	}
+}
+
+// TestBestNameInFakeDash OCR 把「湿活 - 1」的连字符读成汉字「一」，多出一个字，
+// 短名字容差是 0，以前直接判不中（页面里那条任务永远扫不到）。这里钉住这个修复。
+func TestBestNameInFakeDash(t *testing.T) {
+	names := []string{"湿活 - 1", "湿活 - 2", "临行密密缝 - 1"}
+	norm := make([]string, len(names))
+	for i, n := range names {
+		norm[i] = normOCR(n)
+	}
+	for _, line := range []string{"湿 活 一 1", "湿 活 — 1", "湿 活 - 1"} {
+		idx, _ := bestNameIn(normOCR(line), names, norm)
+		if idx != 0 {
+			t.Fatalf("%q 应命中「湿活 - 1」，得到 %d", line, idx)
+		}
+	}
+	// 名字里真有「一」的不能被删坏：两位数编号读成「一 1」时不参与（那是「11」还是「- 1」说不清）。
+	idx, _ := bestNameIn(normOCR("临 行 密 密 缝 一 1"), names, norm)
+	if idx != 2 {
+		t.Fatalf("「临行密密缝一1」应命中第 2 条，得到 %d", idx)
 	}
 }

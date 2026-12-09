@@ -21,7 +21,6 @@ import (
 	"path/filepath"
 	"sync"
 	"syscall"
-	"time"
 	"unsafe"
 )
 
@@ -33,6 +32,7 @@ const (
 
 	vkControl = 0x11
 	vkMenu    = 0x12
+	vkShift   = 0x10
 )
 
 var (
@@ -398,32 +398,9 @@ func keyDown(vk int) bool {
 	return int16(r) < 0
 }
 
-// startGammaHotkeys 轮询热键：Ctrl+Alt+1..7 切预设，Ctrl+Alt+0 还原。
-// 不用 RegisterHotKey 是因为那要挂在有消息循环的窗口线程上；这里只在按下瞬间触发，
-// 40ms 一次的轮询对 CPU 没有可见影响，也不需要改造现有窗口消息处理。
+// startGammaHotkeys 保留旧入口只为兼容调用点；真正的轮询已经搬到 hotkeys.go 的
+// startHotkeys（同一套 GetAsyncKeyState 轮询，但组合键可配、动作可扩展）。
+// 两套同时跑会让同一个键触发两次，所以这里只做一次转调。
 func startGammaHotkeys() {
-	go func() {
-		var prev [8]bool
-		for {
-			time.Sleep(40 * time.Millisecond)
-			gammaState.Lock()
-			enabled := gammaState.hotkeys
-			gammaState.Unlock()
-			if !enabled || !keyDown(vkControl) || !keyDown(vkMenu) {
-				prev = [8]bool{}
-				continue
-			}
-			for i := 0; i < 8; i++ {
-				down := keyDown(0x30 + i) // '0'..'7'
-				if down && !prev[i] {
-					if i == 0 {
-						gammaReset()
-					} else if i-1 < len(gammaPresets) {
-						gammaApplyPreset(gammaPresets[i-1].ID)
-					}
-				}
-				prev[i] = down
-			}
-		}
-	}()
+	startHotkeys()
 }

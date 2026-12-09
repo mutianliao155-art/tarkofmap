@@ -21,15 +21,17 @@
 
   <div class="pane on" data-pane="map">
     <label id="map-choice" hidden>地图 <select id="manual"><option value="">自动切图</option></select></label>
+    <div id="mapstrip" hidden role="group" aria-label="切图"></div>
     <div id="raidsum" hidden></div>
     <p id="status" role="status">正在读取截图文件夹…</p>
     <p id="detail"></p>
+    <p id="logstate" role="status" hidden></p>
     <div id="sideswitch"><span class="lab">本局阵营</span><button type="button" data-side="pmc" title="PMC 局：路线只算 PMC 专用和共用的撤离点">PMC</button><button type="button" data-side="scav" title="Scav 局：路线只算 Scav 专用和共用的撤离点">Scav</button><span class="hint">路线与「最近的撤离点」按这个筛（日志里没读到阵营）</span></div>
     <section id="routepanel" hidden>
       <h2>路线 <span id="routemeta"></span></h2>
       <ol id="routelist"></ol>
       <p id="routenote"></p>
-      <div id="routeacts"><button type="button" id="routeagain">重新规划</button><button type="button" id="routeoff">收起路线</button></div>
+      <div id="routeacts"><button type="button" id="routeagain">重新规划</button><button type="button" id="routevoice" title="用大肥鱼语音播报方向、剩余距离和拐弯">语音</button><button type="button" id="routeoff">收起路线</button></div>
     </section>
     <section id="nearby" hidden><h2>最近的撤离点</h2><ol id="nearlist"></ol></section>
     <section id="keys" hidden><h2>这张图需要的钥匙</h2><ul id="keylist"></ul></section>
@@ -40,7 +42,7 @@
         <label><input type="checkbox" data-layer="extracts"><span>撤离点</span><b class="cnt" data-count="extracts"></b></label>
         <label><input type="checkbox" data-layer="transits"><span>转移点</span><b class="cnt" data-count="transits"></b></label>
         <label><input type="checkbox" data-layer="doors"><span>钥匙门</span><b class="cnt" data-count="doors"></b></label>
-        <label><input type="checkbox" data-layer="quests"><span>任务点</span><b class="cnt" data-count="quests"></b></label>
+        <label title="任务目标的大范围区域框（只画屏幕上够大的框；具体落点看下面的「任务点位」圆圈）。别的楼层有目标时用虚线框提示"><input type="checkbox" data-layer="quests"><span>任务区域框</span><b class="cnt" data-count="quests"></b></label>
         <label><input type="checkbox" data-layer="track"><span>本局轨迹</span><b class="cnt" data-count="track"></b></label>
         <div class="lg">可互动</div>
         <label><input type="checkbox" data-layer="loot"><span>资源点（箱子·背包）</span><b class="cnt" data-count="loot"></b></label>
@@ -49,16 +51,16 @@
         <label><input type="checkbox" data-layer="weapons"><span>固定武器</span><b class="cnt" data-count="weapons"></b></label>
         <div class="lg">出生点</div>
         <label><input type="checkbox" data-layer="spawns"><span>出生点</span><b class="cnt" data-count="spawns"></b></label>
-        <div class="lg" title="点位整理自塔科夫滢汐助手（滢汐）">滢汐点位</div>
+        <div class="lg" title="提前画在地图上的固定点位：地图标注、钥匙刷点、文件档案、BOSS、刷新点">静态点位</div>
         <label><input type="checkbox" data-layer="yxpoi"><span>全部点位</span><b class="cnt" data-count="yxpoi"></b></label>
+        <label class="sub" title="地名直接写在地图上（新加油站 / 宿舍区 / 4S店 / 警察局…）。跟任务圈挤在一起时自动换到圆点的另一侧，不会被藏掉；只有同名又几乎重合的重复录入才折成一条。关掉只留圆点。"><input type="checkbox" data-layer="yx_label"><span>地名文字</span></label>
         <label class="sub"><input type="checkbox" data-layer="yx_mark"><span>地图标注</span></label>
         <label class="sub"><input type="checkbox" data-layer="yx_key"><span>钥匙与刷点</span></label>
         <label class="sub"><input type="checkbox" data-layer="yx_doc"><span>文件档案</span></label>
         <label class="sub"><input type="checkbox" data-layer="yx_boss"><span>BOSS 与守卫</span></label>
         <label class="sub"><input type="checkbox" data-layer="yx_side"><span>PMC / Scav 刷新</span></label>
         <label class="sub"><input type="checkbox" data-layer="yx_misc"><span>其它（开关·武器·炸药）</span></label>
-        <label title="她的任务目标点（817 个，每个都挂着任务编号）：鼠标停上去能看到任务名和目标说明"><input type="checkbox" data-layer="yxtask"><span>任务点位（滢汐）</span><b class="cnt" data-count="yxtask"></b></label>
-        <label title="我们自己的任务步骤点位：每个任务每一步要去的地方都画一块区域加一个点，鼠标停上去能看到是哪个任务的第几步、这一步要做什么"><input type="checkbox" data-layer="tasksteps"><span>任务步骤（每一步）</span><b class="cnt" data-count="tasksteps"></b></label>
+        <label title="任务目标点（1100 多个，合并了两份数据：我们自己的目标区域 + 补齐的任务点与楼层）。鼠标停上去能看到任务名、楼层和这一步要做什么；点开的任务卡片里还能逐个跳过去"><input type="checkbox" data-layer="tasksteps"><span>任务点位（每一步）</span><b class="cnt" data-count="tasksteps"></b></label>
         <label title="默认不画：已完成的任务（在任务面板里标成完成的）不再占地图。想回看自己做过的任务时打开它。"><input type="checkbox" data-layer="showdonepoi"><span>显示已完成任务的点位</span></label>
       </div>
       <p id="legend" hidden><span><i class="dot"></i>仅 PMC</span><span><i class="dot scav"></i>仅 Scav</span><span><i class="dot shared"></i>PMC / Scav 共用</span></p>
@@ -71,7 +73,8 @@
     <div id="scanbar"><div class="btns"><button id="taskreload" type="button" title="重新读一遍任务进度：程序在后台从截图识别出来的结果，点一下立刻显示">刷新进度</button><button id="taskscan" type="button" title="在游戏主界面按 K 打开任务界面 → 按一下截图键 → 点这里：把截图上的任务名认出来并勾成「进行中」">扫任务</button><button id="taskscanall" type="button" title="整张列表自动扫：游戏里打开任务界面 → 把鼠标停在任务列表中间 → 点这个按钮 → 4 秒内切回游戏别动。程序会自己按截图键、往下滚一页、再截，直到翻到底；扫完自动把列表滚回顶部">全扫任务</button></div><span id="scanmsg">任务界面按截图键 → 点这里；整张列表点「全扫任务」</span></div>
     <section id="tasks" hidden><h2>任务 / 剧情目标 <span id="taskmeta"></span><button id="taskoverview" type="button" title="打开任务总览：全部任务 + 主线剧情章节（快捷键 O）">任务总览</button><button id="taskclear" hidden>清空勾选</button></h2>
       <input id="tasksearch" type="search" placeholder="搜索当前地图任务 / 剧情">
-      <p id="taskhint">按前置依赖自动排：可接的排在上面，未解锁的收在下面。点「进行」会先把没完成的前置自动标完成，点「完成」解锁后续任务。勾选 = 进行中，地图上用彩色框和编号标出目标区域，状态同步给手机。</p>
+      <div id="scanlost" hidden><button id="scanlostbar" type="button" aria-expanded="false"><span id="scanlostmsg"></span><i>展开</i></button><div id="scanlostlist"></div></div>
+      <p id="taskhint">按前置依赖自动排：进行中的直接列出来，「未接取」「未解锁」「已完成」都折在下面的小标题里，点开才铺。点「进行」会先把没完成的前置自动标完成，点「完成」解锁后续任务。勾选 = 进行中，地图上用彩色框和编号标出目标区域，状态同步给手机。</p>
       <div id="tasklist"></div>
       <details id="gear" hidden><summary>本图要带什么<span class="gmeta" id="gearmeta"></span><button id="gearCopy" class="gcopy" type="button" title="把这份清单复制到剪贴板">复制</button></summary><div id="gearlist"></div></details>
       <div id="taskcard" hidden></div></section>
@@ -112,10 +115,16 @@
       <label class="asrow gslider">色温 <input type="range" id="gTemperature" min="-100" max="100" step="5" value="0"><b id="gTemperatureVal">0.00</b></label>
       <p class="duhint" style="margin:4px 0">伽马越大暗部越亮（1.00 = 不处理）；色温负偏冷、正偏暖。</p>
       <div class="btns"><button type="button" id="gApply">按滑块应用</button><button type="button" id="gReset">还原</button></div>
-      <label class="asrow"><input type="checkbox" id="gHotkey" checked><span>热键 Ctrl+Alt+0~7（0 = 还原）</span></label>
+    </details>
+    <details id="hotkeys">
+      <summary>全局快捷键</summary>
+      <p class="duhint">按住组合键里的三个修饰键再点字母/数字键就触发，游戏在前台也有效（靠轮询键状态，不注册系统热键，所以不需要管理员权限，也不会被游戏抢走）。改完立刻生效，存在程序目录的 hotkeys.json 里。</p>
+      <label class="asrow"><input type="checkbox" id="hkEnable"><span>启用全局快捷键</span></label>
+      <div id="hkList"></div>
+      <p id="hkstatus" role="status"></p>
+      <div class="btns"><button type="button" id="hkReset">全部恢复默认</button></div>
     </details>
   </div>
-
   <div class="pane" data-pane="data">
     <details id="dataupdate">
       <summary>数据更新</summary>
@@ -127,7 +136,7 @@
     <details id="about">
       <summary>底图与数据来源</summary>
       <p class="duhint">每次游戏内截图更新一次。标签按阵营着色（绿＝仅 PMC、橙＝仅 Scav、青＝共用），悬停撤离点标签可看需求（开关 / 需要携带的道具 / 合作撤离），有开关的会画出到开关的虚线；实际可用出口以战局内列表为准。</p>
-      <p class="duhint">底图 <a href="https://github.com/the-hideout/tarkov-dev-svg-maps">SVG：Shebuka / the-hideout</a> · <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a> · 瓦片：Tarkov.dev / TarkovBOT.eu。点位整理自塔科夫滢汐助手（滢汐），物品与任务数据来源 tarkov.dev。</p>
+      <p class="duhint">底图 <a href="https://github.com/the-hideout/tarkov-dev-svg-maps">SVG：Shebuka / the-hideout</a> · <a href="https://creativecommons.org/licenses/by-nc-sa/4.0/">CC BY-NC-SA 4.0</a> · 瓦片：Tarkov.dev / TarkovBOT.eu。任务点位由地图目标区域与整理数据合并生成，物品与任务数据来源 tarkov.dev。</p>
     </details>
   </div>
 </aside>
@@ -168,16 +177,31 @@
         <option value="flea">跳蚤价（高→低）</option>
         <option value="slot">每格价值（高→低）</option>
         <option value="sell">商人收价（高→低）</option>
+        <option value="need">还有没有用（任务/兑换/制造）</option>
+        <option value="keep">交完任务也别扔（任务 + 藏身处都要）</option>
         <option value="weight">重量（轻→重）</option>
         <option value="name">名称</option>
       </select>
-      <label title="价格按 PVE 存档显示；不勾是 PVP"><input type="checkbox" id="io-pve">PVE 价格</label>
+      <label title="价格按 PVE 存档显示（默认勾上）；取消勾选看 PVP 存档"><input type="checkbox" id="io-pve" checked>PVE 价格</label>
+      <details id="io-house" title="填你藏身处各设施建到几级：填了只算「已经建到的那几级」，不填按全量算（电线 124 件是全建满的数）">
+        <summary id="io-house-sum">藏身处等级</summary>
+        <div id="io-house-body">
+          <p class="io-house-tip">填了只算<b>已经建到的那几级</b>；留空 0 = 还没盖，不参与统计。<b>一项都不填就是全量</b>（老样子）。</p>
+          <div id="io-house-list"></div>
+          <div class="io-house-act">
+            <button type="button" id="io-house-save">保存</button>
+            <button type="button" id="io-house-clear">全清（改回全量）</button>
+            <span id="io-house-note"></span>
+          </div>
+        </div>
+      </details>
       <button class="io-close" id="io-close" type="button">关闭</button>
     </header>
     <div class="io-body">
       <div id="io-list" role="list"></div>
       <section id="io-detail"><p class="io-empty">左边点一件物品看详情：价格、商人报价、兑换、制造、藏身处产出、需要它的任务。</p></section>
     </div>
+    <div id="io-hover" hidden></div>
   </div>
 </div>
 <div id="stepTip" hidden></div>
@@ -207,6 +231,7 @@
 </div>
 </div>
 </div>
+<div id="trlight" hidden><img id="trlightimg" alt=""><button type="button" id="trlightclose" title="关闭（Esc / 点空白）">✕</button></div>
 <script src="qr.js"></script>
 <script src="ui-shell.js"></script>
 <script src="app.js"></script>

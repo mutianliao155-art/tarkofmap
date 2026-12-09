@@ -189,22 +189,33 @@ type scanReply struct {
 	Millis  int64       `json:"ms"`
 }
 
+// taskLevelByName 是任务名 → 等级，专给「编号被 OCR 吃掉」时挑段落用。
+// 例：游戏里写着「惩罚者 - 1」，OCR 只认出「惩罚者」，这个名字在库里只对应分段的几条，
+// 取等级最低的那段（玩家一般从第一段开始做），总比整条丢掉、界面上少一个任务强。
+var taskLevelByName = map[string]int{}
+
 // taskNames 从 tasks.json 里取任务名（与页面用同一份数据，程序目录的文件优先）。
 func taskNames(dir string) []string {
 	var payload struct {
 		Tasks []struct {
-			Name string `json:"name"`
+			Name  string `json:"name"`
+			Level int    `json:"level"`
 		} `json:"tasks"`
 	}
 	if err := json.Unmarshal(loadTasks(dir), &payload); err != nil {
 		return nil
 	}
+	levels := make(map[string]int, len(payload.Tasks))
 	names := make([]string, 0, len(payload.Tasks))
 	for _, t := range payload.Tasks {
 		if strings.TrimSpace(t.Name) != "" {
 			names = append(names, t.Name)
+			if old, ok := levels[t.Name]; !ok || t.Level < old {
+				levels[t.Name] = t.Level
+			}
 		}
 	}
+	taskLevelByName = levels
 	sort.Strings(names)
 	return names
 }
@@ -215,9 +226,60 @@ var ocrFix = strings.NewReplacer(
 	"〇", "0", "Ｏ", "0", "ｌ", "1", "丨", "1",
 )
 
+// foldDigits 把全角数字（０-９）和其它 Unicode 十进制数字统一折成半角 ASCII。
+// 任务名里的编号被 OCR 认成全角时，stripDigits 与 dropFakeDashes 都按 ASCII 判，
+// 折不掉就会多出字符 → 容差 0 → 整行静默丢掉（「湿活 - ２」就是这么丢的）。
+func foldDigits(s string) string {
+	if !strings.ContainsFunc(s, func(r rune) bool { return r > 0x7f && unicode.IsDigit(r) }) {
+		return s
+	}
+	return strings.Map(func(r rune) rune {
+		if r >= '0' && r <= '9' {
+			return r
+		}
+		if r > 0x7f && unicode.IsDigit(r) {
+			// 只有 0-9 十个数字有 ASCII 对应物；罗马数字、上标等不算编号，也一并折掉。
+			if d := digitValue(r); d >= 0 {
+				return '0' + rune(d)
+			}
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// digitValue 取一个 Unicode 十进制数字的值（'０'→0、'５'→5）；非十进制数字返回 -1。
+// unicode 包没有 DigitValue，只能自己按 unicode.Digit 的块表反推：每个数字块的起始就是 0。
+func digitValue(r rune) int {
+	if r >= '0' && r <= '9' {
+		return int(r - '0')
+	}
+	if r < 0x80 || !unicode.IsDigit(r) {
+		return -1
+	}
+	for _, t := range []*unicode.RangeTable{unicode.Digit} {
+		for _, rt := range t.R16 {
+			if rt.Stride == 1 && r >= rune(rt.Lo) && r <= rune(rt.Hi) {
+				if v := int(r - rune(rt.Lo)); v < 10 {
+					return v
+				}
+			}
+		}
+		for _, rt := range t.R32 {
+			if rt.Stride == 1 && r >= rune(rt.Lo) && r <= rune(rt.Hi) {
+				if v := int(r - rune(rt.Lo)); v < 10 {
+					return v
+				}
+			}
+		}
+	}
+	return -1
+}
+
 // normOCR 归一化：只留文字和数字并转小写（OCR 会在汉字间插空格、把标点认成杂符）。
 func normOCR(s string) string {
 	s = ocrFix.Replace(s)
+	s = foldDigits(s)
 	var b strings.Builder
 	for _, r := range s {
 		if unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r) {
@@ -327,7 +389,7 @@ func matchTasks(lines, names []string) ([]scanMatch, []string) {
 		if runeLen(line) < 2 {
 			continue
 		}
-		idx, dist := bestNameIn(line, normNames)
+		idx, dist := bestNameIn(line, names, normNames)
 		if idx < 0 {
 			if !seenUnknown[line] {
 				seenUnknown[line] = true
@@ -358,7 +420,15 @@ func matchTasks(lines, names []string) ([]scanMatch, []string) {
 
 // bestNameIn 在一串归一化文字里找最像的任务名，返回任务名下标和编辑距离；找不到返回 -1。
 // 先看包含关系（OCR 常把任务名和等级/地点粘在一行），再用编辑距离兜底。
-func bestNameIn(line string, normNames []string) (int, int) {
+func bestNameIn(line string, names, normNames []string) (int, int) {
+	// OCR 经常把任务名里的连字符认成汉字「一」：「湿活 - 1」→「湿活一1」。
+	// 多出来一个字，编辑距离就从 0 变成 1，短名字（容差 0）直接判不中，
+	// 界面上就凭空少一条任务。先把「数字前面那个假一」去掉再比。
+	if alt := dropFakeDashes(line); alt != line {
+		if i, d := bestNameIn(alt, names, normNames); i >= 0 {
+			return i, d
+		}
+	}
 	idx, best := -1, 1<<30
 	for i, nn := range normNames {
 		if nn == "" {
@@ -367,7 +437,7 @@ func bestNameIn(line string, normNames []string) (int, int) {
 		// 名字里的编号必须对得上。Windows OCR 会把「化学品 - 3」读成「化 学 品」，
 		// 数字直接吃掉；这时候按编辑距离「化学品」离「化学品 - 1/2/3/4」都是 1，
 		// 于是随机挑中一章（踩过：「化学品 - 3」被写成「化学品 - 1」，
-		// 界面上的进度就永远对不上）。缺编号一律当没认出来。
+		// 界面上的进度就永远对不上）。缺编号的严格比对放到下面的兜底里单独处理。
 		if !digitsAgree(line, nn) {
 			continue
 		}
@@ -380,20 +450,80 @@ func bestNameIn(line string, normNames []string) (int, int) {
 		} else {
 			dist = editDistance(line, nn, limit)
 		}
-		if dist <= limit && dist < best {
+		// 距离一样时挑名字更长的那个：「惩 罚 者 - 1」这一格既能被「惩罚者」包含，
+		// 也能和「惩罚者 - 1」完全相等；先到先得会让没有编号的那条抢走，
+		// 于是游戏里在做 - 1，界面上勾成了别的段。
+		if dist <= limit && (dist < best || (dist == best && runeLen(nn) > runeLen(normNames[idx]))) {
 			idx, best = i, dist
 		}
 	}
-	return idx, best
+	if idx >= 0 {
+		return idx, best
+	}
+	// 兜底：整条编号被吃掉（「惩罚者 - 1」读成「惩罚者」）。严格比对会把这一行当没认出来，
+	// 界面上就凭空少一个任务 —— 这正是「扫一遍能漏掉几条」的来源。
+	// 这里按「去掉数字后同名」找候选：有分段就取等级最低的一段（玩家一般从第一段做起）。
+	ls := stripDigits(line)
+	if ls == "" || ls != line {
+		return -1, best
+	}
+	cand, candLevel := -1, 0
+	for i, nn := range normNames {
+		if nn == "" || len(digitRuns(nn)) == 0 {
+			continue
+		}
+		if stripDigits(nn) != ls {
+			continue
+		}
+		lv := taskLevelByName[names[i]]
+		if cand < 0 || lv < candLevel {
+			cand, candLevel = i, lv
+		}
+	}
+	if cand >= 0 {
+		return cand, 1
+	}
+	return -1, best
+}
+
+// stripDigits 去掉字符串里的阿拉伯数字（含 OCR 认回来的全角数字，normOCR 已归一化成半角）。
+func stripDigits(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r >= '0' && r <= '9' {
+			return -1
+		}
+		if d := digitValue(r); d >= 0 {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+// dropFakeDashes 去掉「紧跟着数字的那个一」——OCR 把「湿活 - 1」的连字符读成汉字「一」，
+// 于是「湿活一1」既不是「湿活1」也不在容差内。只删「一 后面紧跟数字」这一种，
+// 名字里真有的「一」（first blood 那类）不会被误伤。
+func dropFakeDashes(s string) string {
+	rs := []rune(s)
+	out := make([]rune, 0, len(rs))
+	for i, r := range rs {
+		if r == '一' || r == '—' || r == '–' || r == '－' {
+			if i+1 < len(rs) && digitValue(rs[i+1]) >= 0 {
+				continue
+			}
+		}
+		out = append(out, r)
+	}
+	return string(out)
 }
 
 // digitRuns 把字符串里每一段连续数字切出来（「ab12c3」→ ["12","3"]）。
+// 全角数字按数值折成半角再切，否则「１２」会被当成没编号，让 digitsAgree 放行。
 func digitRuns(s string) []string {
 	var runs []string
 	var cur []rune
 	for _, r := range s {
-		if r >= '0' && r <= '9' {
-			cur = append(cur, r)
+		if d := digitValue(r); d >= 0 {
+			cur = append(cur, '0'+rune(d))
 			continue
 		}
 		if len(cur) > 0 {
@@ -610,7 +740,7 @@ func matchRowTasks(rows []ocrRow, names []string) ([]scanMatch, []string) {
 			if runeLen(line) < 2 {
 				continue
 			}
-			idx, dist := bestNameIn(line, normNames)
+			idx, dist := bestNameIn(line, names, normNames)
 			if idx < 0 {
 				continue
 			}

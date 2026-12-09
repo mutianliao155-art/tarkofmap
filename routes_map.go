@@ -88,7 +88,8 @@ func registerMapRoutes(mux *http.ServeMux, env *appEnv) {
 		}
 		mapChoice.Unlock()
 		if manual != "" {
-			active = raid{ID: manual, Raid: active.Raid, Since: active.Since, Side: active.Side}
+			// 只换图，别把战局阶段/会话模式/time 一起丢掉（那几项只由日志决定）。
+			active.ID = manual
 			logError = nil
 		}
 		previous := false
@@ -101,8 +102,9 @@ func registerMapRoutes(mux *http.ServeMux, env *appEnv) {
 			}
 		}
 		m, supported := maps[active.ID]
+		var shotAt time.Time
 		if supported && logError == nil && !previous {
-			position, err = latest(env.folder, m, active.Since)
+			position, shotAt, err = latestWithTime(env.folder, m, active.Since)
 			if position != nil {
 				m.Projection = m.floor(position.Y)
 				updateLatestShot(position.Name)
@@ -146,7 +148,11 @@ func registerMapRoutes(mux *http.ServeMux, env *appEnv) {
 			Raid                                      string
 			Previous                                  bool
 			Side                                      string
-		}{position, m, active.ID, message, visiblePath(env.folder, env.mobile), visiblePath(env.logs, env.mobile), logMessage, manual, m.Image, floorKey(m.Projection), manualFloor, m.Floors, active.Raid, previous, active.Side})
+			Phase, Session                            string
+			RaidStarted, RaidEnded                    int64
+			ShotAt                                    int64
+		}{position, m, active.ID, message, visiblePath(env.folder, env.mobile), visiblePath(env.logs, env.mobile), logMessage, manual, m.Image, floorKey(m.Projection), manualFloor, m.Floors, active.Raid, previous, active.Side,
+			active.Phase, active.Session, unixMilli(active.Started), unixMilli(active.Ended), unixMilli(shotAt)})
 	})
 
 	// /route 只做转发：主页面把算好的路线折线 POST 上来，小地图 GET 同一份画出来（手机也一样）。

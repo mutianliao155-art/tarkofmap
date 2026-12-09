@@ -21,6 +21,7 @@ import (
 	"unsafe"
 
 	webview "github.com/jchv/go-webview2"
+	"github.com/jchv/go-webview2/pkg/edge"
 )
 
 const (
@@ -92,6 +93,8 @@ var (
 	procGetCursorPos             = user32.NewProc("GetCursorPos")
 	procSetWindowPos             = user32.NewProc("SetWindowPos")
 	procFindWindowW              = user32.NewProc("FindWindowW")
+	procGetParent                = user32.NewProc("GetParent")
+	procClientToScreen           = user32.NewProc("ClientToScreen")
 	procGetSystemMetrics         = user32.NewProc("GetSystemMetrics")
 	procDestroyMenu              = user32.NewProc("DestroyMenu")
 	procEnumWindows              = user32.NewProc("EnumWindows")
@@ -557,28 +560,44 @@ func createWebview(dataPath string, width, height int) (win webview.WebView, err
 	return win, nil
 }
 
-var enumWindowsCallback uintptr
+// enumWindowsCallback 只建一次：syscall.NewCallback 在 runtime 里占全局槽位
+// （上限 2000，用完直接 throw），而闭包捕获变量会让每次调用都变成新的 funcval、
+// 每次都吃一个新槽位。这里把捕获值挪到包级变量，回调指针用 sync.Once 缓存。
+var (
+	enumWindowsOnce     sync.Once
+	enumWindowsCallback uintptr
+	enumWindowsPid      uintptr
+	enumWindowsOrphans  []uintptr
+)
+
+func enumWindowsOncePtr() uintptr {
+	enumWindowsOnce.Do(func() {
+		enumWindowsCallback = syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
+			var owner uint32
+			procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&owner)))
+			if uintptr(owner) != enumWindowsPid {
+				return 1
+			}
+			var class [64]uint16
+			n, _, _ := procGetClassNameW.Call(hwnd, uintptr(unsafe.Pointer(&class[0])), uintptr(len(class)))
+			if n > 0 && syscall.UTF16ToString(class[:n]) == "webview" {
+				enumWindowsOrphans = append(enumWindowsOrphans, hwnd)
+			}
+			return 1
+		})
+	})
+	return enumWindowsCallback
+}
 
 // destroyOrphanWindows 收拾上一次失败尝试留下的空窗口：
 // 库是先建窗口再嵌入内核的，嵌入失败时那个窗口没人管，会留一个白框在桌面上。
 func destroyOrphanWindows() {
 	pid, _, _ := procGetCurrentProcessId.Call()
-	var orphans []uintptr
-	enumWindowsCallback = syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
-		var owner uint32
-		procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&owner)))
-		if uintptr(owner) != pid {
-			return 1
-		}
-		var class [64]uint16
-		n, _, _ := procGetClassNameW.Call(hwnd, uintptr(unsafe.Pointer(&class[0])), uintptr(len(class)))
-		if n > 0 && syscall.UTF16ToString(class[:n]) == "webview" {
-			orphans = append(orphans, hwnd)
-		}
-		return 1
-	})
-	procEnumWindows.Call(enumWindowsCallback, 0)
-	enumWindowsCallback = 0
+	enumWindowsPid = pid
+	enumWindowsOrphans = nil
+	procEnumWindows.Call(enumWindowsOncePtr(), 0)
+	orphans := enumWindowsOrphans
+	enumWindowsOrphans = nil
 	// 枚举结束后再销毁：DestroyWindow 会泵消息，在回调里调用会把
 	// 别处挂着的 COM 完成回调提前放出来，撞上未初始化完的 Chromium。
 	for _, hwnd := range orphans {
@@ -786,6 +805,7 @@ const (
 	swpNoSize      = 0x0001
 	swpNoMove      = 0x0002
 	swpNoActivate  = 0x0010
+	swpFrameChanged = 0x0020
 	swpShowWindow  = 0x0040
 	hwndTopmost    = ^uintptr(0) // (HWND)-1
 	createNoWindow = 0x08000000
@@ -803,6 +823,10 @@ func miniDataPaths() []string {
 	return paths
 }
 
+// miniCompositionWin 是小地图的视觉托管窗口句柄载体：
+// 视觉托管下页面收不到系统鼠标消息，得由 miniWindowWndProc 转发给它。
+var miniCompositionWin webview.WebView
+
 func createMiniWebview(dataPath string) (win webview.WebView, err error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -817,10 +841,41 @@ func createMiniWebview(dataPath string) (win webview.WebView, err error) {
 			Width:  420,
 			Height: 500,
 			Center: true,
+			// 无边框：叠在游戏画面上的小窗不能带系统标题栏。
+			// 有标题栏时窗口顶部会多出约 32px 的浅色系统条（跟着主题走），正好压在
+			// 页面自己的 #title 上面 —— 用户看到的就是"多出一层，连标题栏一起在闪"。
+			Frameless: true,
+			// 视觉托管实测也压不住白底（158 起 Composition 与 windowed 的合成面都
+			// 是不透明底色，微软 issue #5752），所以改走"窗口色键"：需要窗口带
+			// 重定向表面，也就是必须用 windowed 控制器，不能开视觉托管。
+			Composition: true,
 		},
 	})
 	if win == nil {
 		return nil, fmt.Errorf("webview2 初始化失败，用户数据目录不可用: %s", dataPath)
+	}
+	// 控制器在这一步已经就绪（Embed 是同步泵消息的），可以把控件底色改成全透明：
+	// 页面自己的透明像素才能真的透出下面的游戏画面。
+	//
+	// 两条路都要走，原因：
+	//  1. SetTransparentBackground（ICoreWebView2Controller2.PutDefaultBackgroundColor）
+	//     —— windowed controller 下 alpha 会被运行时忽略，实测滑块拉小只是"变白"，
+	//     透出的是 WebView2 的白色画布而不是游戏。留着它只为兼容旧运行时。
+	//  2. SetTransparentBackgroundViaCDP（CDP Emulation.setDefaultBackgroundColorOverride）
+	//     —— 直接改渲染器默认底色，windowed controller 下同样生效，这才是真透明。
+	if c := webview.Chromium(win); c != nil {
+		if err := c.SetTransparentBackground(); err != nil {
+			logEvent("mini webview transparent background: %v", err)
+		} else {
+			logEvent("mini webview transparent background enabled")
+		}
+		if err := c.SetTransparentBackgroundViaCDP(); err != nil {
+			logEvent("mini webview CDP transparent background: %v", err)
+		} else {
+			logEvent("mini webview CDP transparent background enabled")
+		}
+	} else {
+		logEvent("mini webview transparent background: no chromium backend")
 	}
 	return win, nil
 }
@@ -839,6 +894,7 @@ func runMiniWindow(base string) (ok bool) {
 		return false
 	}
 	destroyOrphanWindows()
+	edge.CompositionLog = func(msg string) { logEvent("composition: %s", msg) }
 	var win webview.WebView
 	var lastErr error
 	usedPath := ""
@@ -859,6 +915,10 @@ func runMiniWindow(base string) (ok bool) {
 	}
 
 	hwnd := uintptr(win.Window())
+	// 视觉托管下 WebView2 不再自己吃鼠标，窗口过程要把它转发进页面。
+	miniCompositionWin = win
+	// 让本窗口对屏幕捕获隐身：主进程抓"窗口背后的游戏"，页面拿它当底。
+	excludeFromCapture(hwnd)
 	if icon := iconFromAssets(32); icon != 0 {
 		procSendMessageW.Call(hwnd, wmSetIcon, iconBig, icon)
 	}
@@ -877,8 +937,15 @@ func runMiniWindow(base string) (ok bool) {
 
 	win.Navigate(base + "/mini")
 	go watchMainServer(base, win)
-	// 透明度/穿透跟着主进程的状态走（主进程是唯一写者），顺带挂 Ctrl+Alt+M。
-	go loopMiniWindowState(base, hwnd)
+	// 逐像素透明：把合成方式从"整窗一个 alpha"换成 UpdateLayeredWindow。
+	// 必须在 win.Run() 之后：Run 才是消息循环，WebView2 的子窗是消息循环跑起来
+	// 之后才异步建出来的；在它之前切，PrintWindow 抓到的永远是空壳，抓帧失败
+	// 后 miniLayeredOn 根本置不了位。所以挪进 goroutine，让循环自己按 tick 重试。
+	go func() {
+		initLayered(hwnd)
+		// 透明度/穿透跟着主进程的状态走（主进程是唯一写者），顺带挂 Ctrl+Alt+M。
+		loopMiniWindowState(base, hwnd)
+	}()
 	win.Run()
 	return true
 }

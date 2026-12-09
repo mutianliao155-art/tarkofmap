@@ -1,5 +1,5 @@
 /* ===== 物品库：4993 件物品的跳蚤价、每格价值、商人报价、兑换、制造、藏身处产出 =====
-   数据来自 items.json（tools/convert-yx-items.py 从滢汐助手转出），图标走 /item-icons/。
+   数据来自 items.json（由 tools/convert-yx-items.py 转出），图标走 /item-icons/。
    这块单独一个文件，不改 app.js 那 3600 行。 */
 (() => {
   const el = document.querySelector('#itemover');
@@ -17,8 +17,10 @@
   let data = null, loading = null, visible = false;
   let rows = [], shown = 0, cur = '';
   const barterIdx = new Map(), craftIdx = new Map();
+  // needs：物品 id → 需求画像（来自 /item-needs，启动时程序已经在后台建好索引）。
+  let needs = null, needsLoading = null;
 
-  const num = n => (n === 0 || n == null) ? '—' : Number(n).toLocaleString('zh-CN');
+const num = n => (n === 0 || n == null) ? '—' : Number(n).toLocaleString('zh-CN');
   const mode = () => (pveEl.checked ? 'pve' : 'pv');
   const pvOf = it => it[mode()] || it.pv || it.pve || {};
   const priceOf = it => { const p = pvOf(it); return p.f || p.av || p.b || 0; };
@@ -33,6 +35,54 @@
     return s.length ? Math.max.apply(null, s.map(x => x.p || 0)) : 0;
   };
   const iconOf = id => (data && data.items[id] && data.items[id].ic) ? '/item-icons/' + data.items[id].ic : '';
+  // -------- 需求画像 --------
+  // 一边整理背包一边看「这东西还有没有人要」：任务要不要、能不能换/造、是不是材料。
+  // 索引是贪心的：某个物品一旦有精确的任务引用（items.json 的 q），就不再叠加模糊匹配，
+  // 所以这里只管展示，不再二次判断。
+  function needOf(id) { return (needs && needs[id]) || null; }
+  function needScore(id) {
+    const n = needOf(id);
+    if (!n) return 0;
+    return (n.task ? n.task.length * 2 : 0) + (n.barter ? n.barter.length : 0) +
+      (n.craft ? n.craft.length : 0) + (n.usedIn ? n.usedIn.length : 0);
+  }
+  // keepScore：「交完任务也别扔」——任务要、藏身处也要，交完就扔等于白捡。
+  // 只按藏身处要的总件数排，件数多的（电线 124 件）排最前。
+  // 注意：/item-needs 回来的 hideout 是**字符串数组**（"武器架 2 级 ×10"），
+  // 只有 /task-needs 那份才是 {设施:[{st,lv,qty}]}。这里只管前者，别混。
+  function houseQty(id) {
+    const n = needOf(id);
+    let q = 0;
+    for (const line of (n && n.hideout) || []) {
+      const m = /×\s*(\d+)/.exec(line);
+      if (m) q += +m[1];
+    }
+    return q;
+  }
+  function keepScore(id) {
+    const n = needOf(id);
+    if (!n || !n.houseTask || !n.houseTask.length) return -1;
+    return houseQty(id);
+  }
+  function houseTaskOf(id) {
+    const n = needOf(id);
+    return (n && n.houseTask) || null;
+  }
+
+  function loadNeeds() {
+    if (needs) return Promise.resolve(needs);
+    if (needsLoading) return needsLoading;
+    needsLoading = fetch('item-needs', {cache: 'no-store'}).then(r => {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    }).then(d => {
+      const map = Object.create(null);
+      (d.items || []).forEach(x => { map[x.id] = x; });
+      needs = map;
+      return needs;
+    }).catch(() => { needs = Object.create(null); return needs; });
+    return needsLoading;
+  }
 
   function node(tag, cls, text) {
     const n = document.createElement(tag);
@@ -91,6 +141,8 @@
       slot: (a, b) => perSlot(b[1]) - perSlot(a[1]),
       sell: (a, b) => bestSell(b[1]) - bestSell(a[1]),
       weight: (a, b) => (a[1].w || 0) - (b[1].w || 0),
+      need: (a, b) => needScore(b[0]) - needScore(a[0]),
+      keep: (a, b) => keepScore(b[0]) - keepScore(a[0]),
       name: (a, b) => String(a[1].n || '').localeCompare(String(b[1].n || ''), 'zh-CN')
     }[sort] || ((a, b) => priceOf(b[1]) - priceOf(a[1]));
     out.sort(cmp);
@@ -124,9 +176,111 @@
     const numEl = node('div', 'io-num', price ? num(price) + ' ₽' : '无价');
     const ps = perSlot(it);
     numEl.append(node('small', '', ps ? '每格 ' + num(ps) : (slotArea(it) ? '' : '不可堆')));
+    const need = needOf(id);
+    if (need) {
+      const tasks = (need.task || []).length;
+      numEl.append(node('small', 'io-need', tasks ? '要 ' + tasks + ' 个任务' : '还有用'));
+    }
+    const keepQty = keepScore(id);
+    if (keepQty > 0) {
+      const tag = node('small', 'io-keep', '别扔 · 藏身处还要 ' + keepQty + '');
+      tag.title = (houseTaskOf(id) || []).join('\n');
+      numEl.append(tag);
+    }
     row.append(numEl);
     row.onclick = () => { cur = id; renderDetail(id); markOn(); };
+    // 悬停看配方：兑换/制造在详情里要点进去才看得见，这里在列表上直接给一眼。
+    row.addEventListener('mouseenter', () => showHover(id, it, row));
+    row.addEventListener('mouseleave', hideHover);
     return row;
+  }
+
+  // -------- 悬停小卡 --------
+  // 只说「用什么换/造 + 成本」，完整明细还是点进详情看。
+  // 数据全都已经索引好了（barterIdx / craftIdx），hover 不发请求。
+  const hoverEl = document.querySelector('#io-hover');
+  let hoverT = 0;
+
+  function hideHover() {
+    clearTimeout(hoverT);
+    if (hoverEl) hoverEl.hidden = true;
+  }
+
+  function hoverRow(box, left, right, cls) {
+    const r = node('div', 'io-hv-row' + (cls ? ' ' + cls : ''));
+    r.append(node('span', 'l', left));
+    if (right != null) r.append(node('span', 'r', right));
+    box.append(r);
+  }
+
+  function showHover(id, it, row) {
+    if (!hoverEl || visible === false) return;
+    const bar = barterIdx.get(id) || [];
+    const cr = craftIdx.get(id) || [];
+    const need = needOf(id);
+    const hide = data && data.hideout && data.hideout[id];
+    const needTask = (need && need.task) || [];
+    const keepQty = keepScore(id);
+    if (!bar.length && !cr.length && !needTask.length && !(hide && hide.src && hide.src.length) && !(keepQty > 0)) {
+      hideHover();
+      return;
+    }
+    clearTimeout(hoverT);
+    const box = document.createDocumentFragment();
+    const title = node('div', 'io-hv-sec');
+
+    if (bar.length) {
+      const h = node('div', 'io-hv-sec');
+      h.append(node('h6', '', '兑换 · ' + bar.length + ' 条配方'));
+      bar.slice(0, 3).forEach(b => {
+        const mats = (b.m || []).map(m => m.n + ' ×' + m.c).join(' + ');
+        hoverRow(h, (b.t || '商人') + '：' + (mats || '—'), b.cost ? num(b.cost) + ' ₽' : '');
+      });
+      if (bar.length > 3) h.append(node('div', 'io-hv-more', '还有 ' + (bar.length - 3) + ' 条，点开看'));
+      title.append(h);
+    }
+
+    if (cr.length) {
+      const h = node('div', 'io-hv-sec');
+      h.append(node('h6', '', '制造 · ' + cr.length + ' 条配方'));
+      cr.slice(0, 3).forEach(c => {
+        const mats = (c.m || []).map(m => m.n + ' ×' + m.c).join(' + ');
+        hoverRow(h, (c.st || '工作站') + (c.lv ? ' ' + c.lv : '') + '：' + (mats || '—'),
+          c.cost ? num(c.cost) + ' ₽' : '');
+      });
+      if (cr.length > 3) h.append(node('div', 'io-hv-more', '还有 ' + (cr.length - 3) + ' 条，点开看'));
+      title.append(h);
+    }
+
+    if (hide && hide.src && hide.src.length) {
+      const h = node('div', 'io-hv-sec');
+      h.append(node('h6', '', '藏身处产出 · 每小时 ' + num(hide.tot)));
+      hide.src.slice(0, 3).forEach(x => hoverRow(h, x.st + ' ' + x.lv + ' 级', x.c + ' /时'));
+      title.append(h);
+    }
+
+    if (needTask.length || keepQty > 0) {
+      const h = node('div', 'io-hv-sec');
+      h.append(node('h6', '', '还有用'));
+      if (needTask.length) hoverRow(h, needTask.length + ' 个任务要这件', '');
+      if (keepQty > 0) hoverRow(h, '交完任务也别扔（藏身处还要 ' + keepQty + '）', '');
+      title.append(h);
+    }
+
+    box.append(title);
+    hoverEl.textContent = '';
+    hoverEl.append(box);
+    hoverEl.hidden = false;
+
+    // 贴着行右侧显示；右边放不下就翻到左边，上下夹回视口。
+    const rect = row.getBoundingClientRect();
+    const bw = hoverEl.offsetWidth, bh = hoverEl.offsetHeight;
+    let left = rect.right + 10;
+    if (left + bw > window.innerWidth - 8) left = Math.max(8, rect.left - bw - 10);
+    let top = rect.top;
+    if (top + bh > window.innerHeight - 8) top = Math.max(8, window.innerHeight - bh - 8);
+    hoverEl.style.left = left + 'px';
+    hoverEl.style.top = top + 'px';
   }
 
   function appendRows() {
@@ -283,7 +437,38 @@
       detailEl.append(s);
     }
 
-    if (it.q && it.q.length) {
+    const need = needOf(id);
+    if (need) {
+      // 交完任务也别扔：任务和藏身处同时要的东西，先说这一条 —— 它比「还能换/造」更容易吃亏。
+      const kq = keepScore(id);
+      if (kq > 0) {
+        const k = sec('交完任务也别扔', '藏身处还要 ' + kq + ' 件');
+        (houseTaskOf(id) || []).forEach(x => k.append(itemLine('', x)));
+        const hs = (need.hideout || []).slice();
+        if (hs.length) k.append(node('div', 'io-note', '藏身处需求：' + hs.join('、')));
+        detailEl.append(k);
+      }
+      const s = sec('还有没有用', '别扔错了');
+      if (need.task && need.task.length) {
+        s.append(node('div', 'io-note', '有 ' + need.task.length + ' 处任务点名要它（×N 是数量）'));
+        need.task.forEach(x => s.append(itemLine('', x)));
+      }
+      if (need.barter && need.barter.length) {
+        s.append(node('div', 'io-note', '能换到手 ' + need.barter.length + ' 种'));
+        need.barter.forEach(x => s.append(itemLine('', x)));
+      }
+      if (need.craft && need.craft.length) {
+        s.append(node('div', 'io-note', '藏身处能造'));
+        need.craft.forEach(x => s.append(itemLine('', x)));
+      }
+      if (need.usedIn && need.usedIn.length) {
+        s.append(node('div', 'io-note', '当材料用掉'));
+        need.usedIn.forEach(x => s.append(itemLine('', x)));
+      }
+      detailEl.append(s);
+    }
+
+    if (!need && it.q && it.q.length) {
       const s = sec('需要它的任务', it.q.length + ' 个');
       it.q.forEach(x => {
         const line = node('div', 'io-line');
@@ -302,11 +487,119 @@
     }
   }
 
+  // -------- 藏身处等级 --------
+  // 为什么要这一块：items.json 的 hideout 需求是逐级累加的，全量算出来是「全建满要多少」
+  // （电线 124 件）。玩家通常只建到 2~3 级，那个数对他没意义 —— 他要「我这一级还差几件」。
+  //
+  // 语义（和后端 hideoutlevels.go 对齐）：一项都不填 = 不过滤，照旧全量；
+  // 填了就只算「级 <= 已建」的需求，没列出来的设施当 0 级（还没盖）。
+  let houseLevels = Object.create(null);   // {设施名: 等级}
+  let houseStations = [];
+  let houseFiltering = false;
+
+  function houseSum() {
+    const n = Object.keys(houseLevels).filter(k => houseLevels[k] > 0).length;
+    if (!n) return '藏身处等级';
+    return '藏身处等级 · 已填 ' + n;
+  }
+
+  function syncHouseSum() {
+    const sum = document.querySelector('#io-house-sum');
+    if (sum) sum.textContent = houseSum();
+  }
+
+  function renderHouseList() {
+    const body = document.querySelector('#io-house-list');
+    if (!body) return;
+    body.textContent = '';
+    for (const st of houseStations) {
+      const row = node('label', 'io-house-row');
+      const name = node('span', 'io-house-name', st);
+      const sel = document.createElement('select');
+      sel.dataset.station = st;
+      for (let lv = 0; lv <= 6; lv++) {
+        sel.add(new Option(lv ? lv + ' 级' : '—', String(lv)));
+      }
+      sel.value = String(houseLevels[st] || 0);
+      sel.addEventListener('change', () => {
+        const v = +sel.value || 0;
+        if (v > 0) houseLevels[st] = v; else delete houseLevels[st];
+        syncHouseSum();
+      });
+      row.append(name, sel);
+      body.append(row);
+    }
+  }
+
+  // 拉一次设置（藏身处等级 + 设施清单）。失败就当没设过。
+  function loadHouse() {
+    if (houseLoaded) return Promise.resolve();
+    if (housePending) return housePending;
+    housePending = fetch('hideout-levels', {cache: 'no-store'}).then(r => {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    }).then(d => {
+      houseStations = (d && d.stations) || [];
+      houseLevels = Object.create(null);
+      const lv = (d && d.levels) || {};
+      for (const k in lv) if (lv[k] > 0) houseLevels[k] = lv[k];
+      houseFiltering = !!(d && d.filtering);
+      houseLoaded = true;
+      renderHouseList();
+      syncHouseSum();
+    }).catch(() => {
+      houseLoaded = true;          // 别每次开面板都重试一遍
+      houseStations = [];
+      renderHouseList();
+      syncHouseSum();
+    });
+    return housePending;
+  }
+
+  let houseLoaded = false;
+  let housePending = null;
+
+  function saveHouse() {
+    const note = document.querySelector('#io-house-note');
+    const body = {levels: {}};
+    for (const st of houseStations) {
+      const v = houseLevels[st] || 0;
+      if (v > 0) body.levels[st] = v;
+    }
+    fetch('hideout-levels', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body),
+    }).then(r => r.json()).then(d => {
+      if (d && d.error) throw new Error(d.error);
+      houseLevels = Object.create(null);
+      const lv = (d && d.levels) || {};
+      for (const k in lv) if (lv[k] > 0) houseLevels[k] = lv[k];
+      houseFiltering = !!(d && d.filtering);
+      // 需求画像要重取：后端已经按新等级过滤过 /item-needs 了。
+      needs = null; needsLoading = null;
+      if (note) note.textContent = houseFiltering
+        ? '已保存 · 只算已建等级' : '已保存 · 全量';
+      syncHouseSum();
+      return loadNeeds();
+    }).then(() => {
+      compute();
+      if (cur) renderDetail(cur);
+    }).catch(e => { if (note) note.textContent = '保存失败：' + e.message; });
+  }
+
+  function clearHouse() {
+    for (const st of Object.keys(houseLevels)) delete houseLevels[st];
+    renderHouseList();
+    saveHouse();
+  }
+
   // -------- 开关 --------
   function open() {
     visible = true;
     el.hidden = false;
-    load().then(() => {
+    loadHouse();
+    Promise.all([load(), loadNeeds()]).then(() => {
       if (!data) return;
       compute();
       if (!cur || !data.items[cur]) {
@@ -344,6 +637,7 @@
     if (!visible) return;
     visible = false;
     el.hidden = true;
+    hideHover();
     if (btn) btn.focus();
   }
 
@@ -354,10 +648,17 @@
   catEl.addEventListener('change', compute);
   sortEl.addEventListener('change', compute);
   pveEl.addEventListener('change', () => { compute(); if (cur) renderDetail(cur); });
+  const houseSaveEl = document.querySelector('#io-house-save');
+  const houseClearEl = document.querySelector('#io-house-clear');
+  const houseEl = document.querySelector('#io-house');
+  if (houseEl) houseEl.addEventListener('toggle', () => { if (houseEl.open) loadHouse(); });
+  if (houseSaveEl) houseSaveEl.addEventListener('click', saveHouse);
+  if (houseClearEl) houseClearEl.addEventListener('click', clearHouse);
   searchEl.addEventListener('keydown', e => {
     if (e.key === 'Enter') { e.preventDefault(); compute(); }
   });
   listEl.addEventListener('scroll', () => {
+    hideHover();
     if (listEl.scrollTop + listEl.clientHeight > listEl.scrollHeight - 240 && shown < rows.length) {
       const more = listEl.querySelector('.io-more');
       if (more) { more.remove(); appendRows(); }

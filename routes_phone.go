@@ -1,0 +1,252 @@
+package main
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+)
+
+// routes_phone.go —— 手机「行动面板」的接口与页面。
+//
+// 页面走 /phone/（带斜杠）：这样页面里所有 fetch 都能写成相对路径 board / snap / find，
+// 桌面端是 /phone/board，手机端是 /<token>/phone/board，同一份 HTML 两边都能用。
+// 别忘了 /phone/ 是子树匹配，具体接口要各自注册，Go 1.22 的 mux 会优先挑更长的模式。
+
+// phoneBoardCache 把一屏数据缓存 3 秒：手机每 3 秒轮询一次，而一屏要解析 tasks/items/guides
+// 三份大 JSON，不缓存会让单核一直烧着。detectRaid 本来也是每 3 秒扫一次新日志，这个间隔对得上。
+var phoneBoardCache struct {
+	sync.Mutex
+	key  string
+	at   time.Time
+	data phoneBoard
+}
+
+func registerPhoneRoutes(mux *http.ServeMux, env *appEnv) {
+	mux.HandleFunc("/phone/", func(w http.ResponseWriter, r *http.Request) {
+		// 清单文件必须和页面同源同目录：手机「添加到主屏幕」后按 standalone 打开，
+		// 就没有地址栏那一条了。
+		if r.URL.Path == "/phone/manifest.webmanifest" {
+			page, err := assets.ReadFile("manifest.webmanifest")
+			if err != nil {
+				http.Error(w, "manifest 缺失", 500)
+				return
+			}
+			w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			w.Write(page)
+			return
+		}
+		if r.URL.Path != "/phone/" {
+			http.NotFound(w, r)
+			return
+		}
+		page, err := assets.ReadFile("phone.html")
+		if err != nil {
+			http.Error(w, "phone.html 缺失", 500)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Write(page)
+	})
+
+	mux.HandleFunc("/phone", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "phone/", http.StatusFound)
+	})
+
+	mux.HandleFunc("/phone/board", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		mapID := strings.TrimSpace(r.URL.Query().Get("map"))
+		key := mapID
+		phoneBoardCache.Lock()
+		if key != "" && phoneBoardCache.key == key && time.Since(phoneBoardCache.at) < 3*time.Second {
+			data := phoneBoardCache.data
+			phoneBoardCache.Unlock()
+			json.NewEncoder(w).Encode(data)
+			return
+		}
+		phoneBoardCache.Unlock()
+		data := buildPhoneBoard(env, mapID)
+		phoneBoardCache.Lock()
+		phoneBoardCache.key = key
+		phoneBoardCache.at = time.Now()
+		phoneBoardCache.data = data
+		phoneBoardCache.Unlock()
+		json.NewEncoder(w).Encode(data)
+	})
+
+	// 「抓一张」：按一次游戏截图键 → OCR → 判留不留。整条链路在电脑上跑，手机只拿结果。
+	mux.HandleFunc("/phone/snap", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", 405)
+			return
+		}
+		if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host {
+			http.Error(w, "Invalid origin", 403)
+			return
+		}
+		path, rows, err := phoneSnap(env.folder)
+		if err != nil {
+			json.NewEncoder(w).Encode(phoneSnapReply{OK: false, Error: err.Error(), At: time.Now().Unix()})
+			return
+		}
+		var raidID string
+		if active, err := detectRaid(env.logs); err == nil {
+			raidID = active.Raid
+		}
+		reply := ingestPhoneRows(raidID, rows, parsePhoneTasks(), loadTaskState())
+		reply.File = path[strings.LastIndexAny(path, `\/`)+1:]
+		if reply.Total == 0 && reply.Rows > 0 {
+			reply.Error = "这张图上没有物品名：背包格子只显示图标。抓图请在能看到名字的界面用（改装、交易、查看物品），平时直接点清单里的「＋1」。"
+		}
+		json.NewEncoder(w).Encode(reply)
+	})
+
+	// 手动记账：已在清单里点 +1 / 删掉 / 清空 / 勾「已带上」。
+	mux.HandleFunc("/phone/loot", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method == http.MethodGet {
+			json.NewEncoder(w).Encode(loadPhoneLoot())
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", 405)
+			return
+		}
+		if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host {
+			http.Error(w, "Invalid origin", 403)
+			return
+		}
+		var body struct {
+			Action string `json:"action"`
+			ID     string `json:"id"`
+			Name   string `json:"name"`
+			Count  int    `json:"count"`
+			TaskID string `json:"taskId"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<14)).Decode(&body); err != nil {
+			http.Error(w, "Invalid body", 400)
+			return
+		}
+		data := loadPhoneLoot()
+		if data.Packed == nil {
+			data.Packed = map[string][]string{}
+		}
+		switch body.Action {
+		case "add":
+			if body.Name == "" {
+				http.Error(w, "缺少 name", 400)
+				return
+			}
+			n := body.Count
+			if n <= 0 {
+				n = 1
+			}
+			found := false
+			for i := range data.Items {
+				if data.Items[i].ID == body.ID && data.Items[i].Name == body.Name {
+					data.Items[i].Count += n
+					data.Items[i].At = time.Now().Unix()
+					found = true
+					break
+				}
+			}
+			if !found {
+				data.Items = append(data.Items, phoneLootSaved{ID: body.ID, Name: body.Name, Count: n, At: time.Now().Unix()})
+			}
+		case "del":
+			out := data.Items[:0]
+			removed := false
+			for _, it := range data.Items {
+				if !removed && it.ID == body.ID && it.Name == body.Name {
+					removed = true
+					continue
+				}
+				out = append(out, it)
+			}
+			data.Items = out
+		case "clear":
+			data.Items = []phoneLootSaved{}
+			data.Baseline = false
+		case "pack", "unpack":
+			if body.TaskID == "" || body.Name == "" {
+				http.Error(w, "缺少 taskId/name", 400)
+				return
+			}
+			list := data.Packed[body.TaskID]
+			next := make([]string, 0, len(list)+1)
+			hit := false
+			for _, n := range list {
+				if n == body.Name {
+					hit = true
+					if body.Action == "unpack" {
+						continue
+					}
+				}
+				next = append(next, n)
+			}
+			if body.Action == "pack" && !hit {
+				next = append(next, body.Name)
+			}
+			data.Packed[body.TaskID] = next
+		default:
+			http.Error(w, "未知 action", 400)
+			return
+		}
+		if err := savePhoneLoot(data); err != nil {
+			http.Error(w, "保存失败: "+err.Error(), 500)
+			return
+		}
+		phoneBoardCache.Lock()
+		phoneBoardCache.at = time.Time{}
+		phoneBoardCache.Unlock()
+		json.NewEncoder(w).Encode(data)
+	})
+
+	mux.HandleFunc("/phone/find", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		q := r.URL.Query().Get("q")
+		rows := phoneFindItems(parsePhoneTasks(), loadTaskState(), q, 8)
+		if rows == nil {
+			rows = []phoneLootRow{}
+		}
+		json.NewEncoder(w).Encode(struct {
+			Query string         `json:"q"`
+			Rows  []phoneLootRow `json:"rows"`
+		}{q, rows})
+	})
+
+	// 在手机上打开面板：靠无线调试（adb）把 URL 直接推到手机浏览器，
+	// 顺便点亮屏幕、让屏幕别自动灭。电脑和手机都不用动手点。
+	mux.HandleFunc("/phone/open", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", 405)
+			return
+		}
+		if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host {
+			http.Error(w, "Invalid origin", 403)
+			return
+		}
+		url := phonePanelURL
+		if url == "" {
+			json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "没有可用的局域网地址（手机端地址还没算出来）"})
+			return
+		}
+		out, err := phoneOpenOnDevice(url)
+		if err != nil {
+			json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error(), "output": out, "url": url})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"ok": true, "url": url, "output": out})
+	})
+}

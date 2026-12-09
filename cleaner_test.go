@@ -21,7 +21,9 @@ func touchShot(t *testing.T, dir, name string, mod time.Time) string {
 
 func TestIsAutoShotWindow(t *testing.T) {
 	dir := t.TempDir()
+	old := exeFolder
 	exeFolder = dir
+	defer func() { exeFolder = old }()
 	shotMarks.Lock()
 	shotMarks.loaded = false
 	shotMarks.times = nil
@@ -51,7 +53,9 @@ func TestIsAutoShotWindow(t *testing.T) {
 
 func TestRunShotCleanKeepsNewestAndSkipsManual(t *testing.T) {
 	dir := t.TempDir()
+	old := exeFolder
 	exeFolder = dir
+	defer func() { exeFolder = old }()
 	shotMarks.Lock()
 	shotMarks.loaded = false
 	shotMarks.times = nil
@@ -98,7 +102,9 @@ func TestRunShotCleanKeepsNewestAndSkipsManual(t *testing.T) {
 
 func TestRunShotCleanDisabled(t *testing.T) {
 	dir := t.TempDir()
+	old := exeFolder
 	exeFolder = dir
+	defer func() { exeFolder = old }()
 	shotMarks.Lock()
 	shotMarks.loaded = false
 	shotMarks.times = nil

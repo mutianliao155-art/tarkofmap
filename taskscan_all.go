@@ -39,21 +39,28 @@ type allScanState struct {
 	files   []string
 	matches map[string]scanMatch
 	unknown int
-	err     string
+	// unknowns 留下没对上的原始行（最多 unknownKeep 条）。只报个数的话，
+	// 「丢了一条真任务」和「一堆筛选标签噪声」在界面上长得一模一样，没法判断。
+	unknowns []string
+	err      string
+}
+
+// unknownKeep 是保留的原始没对上行的上限，防止整屏噪声把响应撑大。
+const unknownKeep = 120
+
+type allScanReply struct {
+	Running  bool        `json:"running"`
+	Phase    string      `json:"phase"`
+	Page     int         `json:"page"`
+	Shots    int         `json:"shots"`
+	Files    []string    `json:"files"`
+	Matches  []scanMatch `json:"matches"`
+	Unknown  int         `json:"unknown"`
+	Unknowns []string    `json:"unknowns"`
+	Error    string      `json:"error"`
 }
 
 var allScan = &allScanState{matches: map[string]scanMatch{}}
-
-type allScanReply struct {
-	Running bool        `json:"running"`
-	Phase   string      `json:"phase"`
-	Page    int         `json:"page"`
-	Shots   int         `json:"shots"`
-	Files   []string    `json:"files"`
-	Matches []scanMatch `json:"matches"`
-	Unknown int         `json:"unknown"`
-	Error   string      `json:"error"`
-}
 
 // start 抢占一次全扫；已经在跑就返回 false。
 func (s *allScanState) start(phase string) bool {
@@ -69,6 +76,7 @@ func (s *allScanState) start(phase string) bool {
 	s.files = nil
 	s.matches = map[string]scanMatch{}
 	s.unknown = 0
+	s.unknowns = nil
 	s.err = ""
 	return true
 }
@@ -117,6 +125,26 @@ func (s *allScanState) addUnknown(n int) {
 	s.mu.Unlock()
 }
 
+// addUnknownRows 记下没对上的原始行（去重、封顶 unknownKeep）。
+func (s *allScanState) addUnknownRows(rows []string) {
+	if len(rows) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	seen := make(map[string]bool, len(s.unknowns)+len(rows))
+	for _, r := range s.unknowns {
+		seen[r] = true
+	}
+	for _, r := range rows {
+		if seen[r] || len(s.unknowns) >= unknownKeep {
+			continue
+		}
+		seen[r] = true
+		s.unknowns = append(s.unknowns, r)
+	}
+}
+
 func (s *allScanState) finish(errText string) {
 	s.mu.Lock()
 	s.running = false
@@ -141,14 +169,15 @@ func (s *allScanState) snapshot() allScanReply {
 	}
 	files := append([]string(nil), s.files...)
 	return allScanReply{
-		Running: s.running,
-		Phase:   s.phase,
-		Page:    s.page,
-		Shots:   s.shots,
-		Files:   files,
-		Matches: out,
-		Unknown: s.unknown,
-		Error:   s.err,
+		Running:  s.running,
+		Phase:    s.phase,
+		Page:     s.page,
+		Shots:    s.shots,
+		Files:    files,
+		Matches:  out,
+		Unknown:  s.unknown,
+		Unknowns: append([]string(nil), s.unknowns...),
+		Error:    s.err,
 	}
 }
 
@@ -195,6 +224,11 @@ func runAllTaskScan(folder, dir string) {
 	}
 
 	down, idle := 0, 0
+	// 一次滚 5 格：任务列表一屏大约 9 行，滚少一点宁可重叠，也不能跨过整行——
+	// 跨行就等于把那几行任务整个漏掉，扫完还是少任务。
+	step := 5
+	prevSet := map[string]bool{}
+	noMove := 0
 	for page := 1; page <= allScanMaxPages; page++ {
 		allScan.setPhase(fmt.Sprintf("第 %d 页：截图", page))
 		pressShotKey()
@@ -220,6 +254,30 @@ func runAllTaskScan(folder, dir string) {
 			}
 		}
 		allScan.addUnknown(len(unknown))
+		allScan.addUnknownRows(unknown)
+
+		cur := map[string]bool{}
+		for _, m := range matches {
+			cur[m.Name] = true
+		}
+		// 和上一页认出的完全一样：不是「翻到头了」，是滚轮没落到任务列表上。
+		// 以前的写法把这种情况当成「没有新任务」，第二页就收工，整张列表只扫了开头。
+		// 现在重试一次；还是不动就直接报出来，让人把鼠标挪到任务列表上再点。
+		if page > 1 && len(cur) > 0 && sameNameSet(cur, prevSet) {
+			noMove++
+			if noMove >= 2 {
+				allScan.finish("翻页没反应：把鼠标停到游戏里任务列表那一列上再点「全扫」")
+				return
+			}
+			allScan.setPhase(fmt.Sprintf("第 %d 页没翻动，重试", page))
+			scrollWheel(-step)
+			down += step
+			time.Sleep(700 * time.Millisecond)
+			page-- // 这一页作废，重拍
+			continue
+		}
+		noMove = 0
+		prevSet = cur
 
 		// 连续两页都没有新任务，说明到头了（或卡住了），停。
 		if page > 1 && added == 0 {
@@ -231,8 +289,8 @@ func runAllTaskScan(folder, dir string) {
 			break
 		}
 
-		scrollWheel(-2)
-		down += 2
+		scrollWheel(-step)
+		down += step
 		time.Sleep(700 * time.Millisecond)
 		allScan.setPhase(fmt.Sprintf("第 %d 页：往下翻", page))
 		if !foregroundTarkov() && !waitForeground(30*time.Second) {
@@ -246,4 +304,18 @@ func runAllTaskScan(folder, dir string) {
 		scrollWheel(down)
 	}
 	allScan.finish("")
+}
+
+// sameNameSet 两页认出的是不是同一批任务：用来判断滚轮到底把这页翻动了没有。
+// 只比名字，不比状态——同一行在两次截图里状态不会变，能当「同一页」的指纹。
+func sameNameSet(a, b map[string]bool) bool {
+	if len(a) == 0 || len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if !b[k] {
+			return false
+		}
+	}
+	return true
 }

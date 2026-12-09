@@ -5,6 +5,7 @@ package main
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -22,7 +23,11 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Write(loadTasks(exeFolder))
 	})
-	for _, name := range []string{"doors.json", "loot.json", "caches.json", "spawns.json", "switches.json", "transits.json", "weapons.json", "mapinfo.json", "extracts.json", "task-guides.json", "quest-locale.json", "yx-markers.json", "yx-taskpoints.json", "items.json", "yx-tree.json", "yx-tasks.json", "task-steps.json"} {
+	// 白名单：前端会 fetch、或者 Go 内部走 loadLayerFile 取的 JSON。
+	// task-steps.json / yx-taskpoints.json 已从这里摘掉 —— 它们是 tools/gen_point_merge.py
+	// 的输入（只读磁盘），不是运行期数据；留在白名单里等于把 302 KB 白嵌进二进制，
+	// 还提供一个没人调、内容还可能是旧版的接口。
+	for _, name := range []string{"doors.json", "loot.json", "caches.json", "spawns.json", "switches.json", "transits.json", "weapons.json", "mapinfo.json", "extracts.json", "task-guides.json", "quest-locale.json", "yx-markers.json", "items.json", "yx-tree.json", "yx-tasks.json", "task-points.json", "task-fir.json", "task-unlock.json", "extract-switchneed.json"} {
 		name := name
 		mux.HandleFunc("/"+name, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -103,6 +108,36 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 		}
 		state.Done = keysOf(doneSet)
 		state.IDs = keysOf(activeSet)
+		// 手动勾选是玩家自己点的，比任何自动来源都权威：记上来源和「此刻是哪一代」，
+		// 以后转生清理旧代时**不会**动这些。
+		gen := questCurrentGen()
+		now := questNowStamp()
+		// 把账本挂到「列表里真正存在的 id」上，而不是本次差异集：
+		// 老用户的进度是在来源账本上线之前写进去的，来源为空。第一次走这个接口时
+		// 如果只标记差异，整份老数据永远是「来源不明」—— 那转生时就分不清哪些是
+		// 应该清掉的日志结论。这里按当前列表补一次：手点保存过的都算 manual。
+		for _, id := range state.IDs {
+			markSource(&state, id, srcManual, now)
+			if _, ok := state.Gens[id]; !ok || state.Gens[id] == genUnknown {
+				state.Gens[id] = gen
+			}
+		}
+		for _, id := range state.Done {
+			markSource(&state, id, srcManual, now)
+			if _, ok := state.Gens[id]; !ok || state.Gens[id] == genUnknown {
+				state.Gens[id] = gen
+			}
+		}
+		for id := range seeds {
+			markSource(&state, id, srcManual, now)
+			state.Gens[id] = gen
+		}
+		for _, id := range added {
+			markSource(&state, id, srcPrereq, now)
+			if _, ok := state.Gens[id]; !ok || state.Gens[id] == genUnknown {
+				state.Gens[id] = gen
+			}
+		}
 		data, _ := json.Marshal(state)
 		if err := os.WriteFile(selectedTasksPath(), data, 0o644); err != nil {
 			http.Error(w, "Cannot save", 500)
@@ -167,6 +202,12 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 		}
 		state.Done = keysOf(done)
 		state.IDs = keysOf(active)
+		now := questNowStamp()
+		gen := questCurrentGen()
+		for _, id := range added {
+			markSource(&state, id, srcPrereq, now)
+			state.Gens[id] = gen
+		}
 		if err := saveTaskState(state); err != nil {
 			http.Error(w, "Cannot save", 500)
 			return
@@ -177,6 +218,170 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 		}
 		json.NewEncoder(w).Encode(result)
 	})
+	// /quest-events：日志里的任务事件（交完 / 失败），网页每 3 秒拉一次。
+	// 带 ?apply=1 时顺手把完成/失败写进 tasks-selected.json，返回这次改了哪些。
+	mux.HandleFunc("/quest-events", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host {
+			http.Error(w, "Invalid origin", 403)
+			return
+		}
+		if env.logs == "" {
+			json.NewEncoder(w).Encode(map[string]any{"error": "没找到游戏日志目录", "events": []questEvent{}})
+			return
+		}
+		if r.Method == http.MethodPost || r.URL.Query().Get("apply") != "" {
+			result := questSyncApply(env.logs)
+			if result.Added == nil {
+				result.Added = []questEvent{}
+			}
+			if result.Failed == nil {
+				result.Failed = []questEvent{}
+			}
+			json.NewEncoder(w).Encode(result)
+			return
+		}
+		events := questEvents(env.logs)
+		if events == nil {
+			events = []questEvent{}
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"events": events,
+			"count":  len(events),
+			"file":   limitedPath(env.logs),
+		})
+	})
+
+	// /item-needs：每个物品「还有没有用」的画像（任务要不要、能不能换/造、是不是材料）。
+	// 数据全在本地 items.json + tasks.json，第一次请求时建一次索引（约 5000 物品 × 3 个名字）。
+	// 带 ?id=1 只出 id 列表，给前端做「有用的物品」集合用，省流量。
+	mux.HandleFunc("/item-needs", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host {
+			http.Error(w, "Invalid origin", 403)
+			return
+		}
+		rows := loadItemNeedRows()
+		rows = applyHideoutLevels(rows, loadHideoutLevels())
+		if r.URL.Query().Get("id") != "" {
+			ids := make([]string, 0, len(rows))
+			for _, row := range rows {
+				ids = append(ids, row.ID)
+			}
+			json.NewEncoder(w).Encode(map[string]any{"ids": ids, "count": len(ids)})
+			return
+		}
+		if rows == nil {
+			rows = []itemNeedRow{}
+		}
+		json.NewEncoder(w).Encode(map[string]any{"items": rows, "count": len(rows)})
+	})
+
+
+	// /task-points：合并后的任务点位库（我们自己 + 另一份现成数据）的元信息。
+	// 全量点位用静态文件 /task-points.json（走上面的白名单），这里只给「有几张图、各几个点」，
+	// 免得 2 万多个点的 JSON 每次刷新都过一遍 Go 的编码器。
+	mux.HandleFunc("/task-points", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host {
+			http.Error(w, "Invalid origin", 403)
+			return
+		}
+		tp := loadTaskPoints()
+		info := tp.info()
+		if taskID := r.URL.Query().Get("task"); taskID != "" {
+			// ?task=<id> 只回这个任务的点，前端打开任务卡片时用。
+			rows := tp.pointsOf(taskID, r.URL.Query().Get("map"))
+			if rows == nil {
+				rows = []*taskPoint{}
+			}
+			json.NewEncoder(w).Encode(map[string]any{"task": taskID, "name": tp.taskPointName(taskID), "points": rows})
+			return
+		}
+		json.NewEncoder(w).Encode(info)
+	})
+
+	// /task-needs?id=<任务id>：这个任务要捡什么（物品名字 + 数量 + 在哪一步）。
+	// 不带 id 时回全部任务的 id 列表，前端做「有物品清单」的角标用。
+	mux.HandleFunc("/task-needs", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host {
+			http.Error(w, "Invalid origin", 403)
+			return
+		}
+		if taskID := r.URL.Query().Get("id"); taskID != "" {
+			name := loadTaskPoints().taskPointName(taskID)
+			if lib := loadQuestLibrary(exeFolder); lib.name[taskID] != "" {
+				name = lib.name[taskID]
+			}
+			json.NewEncoder(w).Encode(taskNeedsOf(taskID, name))
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"ids": taskNeedsWithItems()})
+	})
+
+	// /hideout-levels：玩家藏身处各设施已建到几级。
+	// GET 回 {stations:[全部设施名], levels:{已设的}, filtering}；
+	// POST {levels:{武器架:3,…}} 整份覆盖（没列的设施 = 0 级 = 不参与统计）。
+	// 传空 {} = 回到「不过滤，显示全量」（老行为）。
+	mux.HandleFunc("/hideout-levels", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host {
+			http.Error(w, "Invalid origin", 403)
+			return
+		}
+		if r.Method == http.MethodPost {
+			var body struct {
+				Levels map[string]int `json:"levels"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body); err != nil {
+				http.Error(w, "bad json", 400)
+				return
+			}
+			if err := saveHideoutLevels(body.Levels); err != nil {
+				json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+				return
+			}
+		}
+		levels := loadHideoutLevels()
+		json.NewEncoder(w).Encode(hideoutLevelView{
+			Stations:  hideoutStations(),
+			Levels:    levels,
+			Filtering: hideoutFilterOn(levels),
+		})
+	})
+
+	// /task-fir?item=<物品id>：这件东西有没有任务要求「战局中找到」（FIR）。
+	// 物价页拿它给物品打「必须自己带出来」的标 —— 买来的是不能用交任务的。
+	// 不带 item 时回元信息（几个任务、几对），排查用。
+	mux.HandleFunc("/task-fir", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host {
+			http.Error(w, "Invalid origin", 403)
+			return
+		}
+		loadTaskFIR()
+		if itemID := r.URL.Query().Get("item"); itemID != "" {
+			json.NewEncoder(w).Encode(map[string]any{
+				"item":  itemID,
+				"fir":   len(taskFIRStore.byItem[itemID]) > 0,
+				"tasks": firTaskNames(itemID, 0),
+			})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"tasks": taskFIRStore.tasks,
+			"pairs": taskFIRStore.pairs,
+			"items": len(taskFIRStore.byItem),
+		})
+	})
+
 	mux.HandleFunc("/scan-tasks", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")

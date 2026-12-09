@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -19,13 +20,30 @@ import (
 // doors/loot/caches/spawns/switches/transits/weapons/mapinfo/keys/tasks 这些文件，
 // 写进程序目录，页面刷新即可用。整个过程在后台跑，页面轮询 /update-status。
 const dataEndpoint = "https://json.tarkov.dev/regular/"
+
+// dataTaskEndpoint 是任务数据专用的源：PVE 版。
+//
+// 为什么任务单独走 pve：用户只玩 PVE，而 regular（PVP）数据集里混着一批
+// PVE 根本没有的条目 —— 23 个带「（PVP）」/「[PVP ZONE]」的赛季任务、
+// 以及 4 段「新起点」（New_Beginning_(Prestige_1..4)）声望任务。
+// 两边 wikiLink 一一配对，目标（objectives）逐条比对完全一致，
+// 差别只在名字后缀和「PVE 版多出来的 23 条」（PVP 版没有）。
+// 所以取 pve 那份就等于自动剔除 PVP 专属条目，不需要维护黑名单。
+//
+// 地图 / 物品 / 商人仍走 regular：id 与 normalizedName 两边一致，
+// 换源只会让 9MB 的地图数据白下一遍。
+const dataTaskEndpoint = "https://json.tarkov.dev/pve/"
 const dataUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
 var dataClient = &http.Client{Timeout: 150 * time.Second}
 
 type updateStatus struct {
-	Running bool     `json:"running"`
-	Done    bool     `json:"done"`
+	Running bool `json:"running"`
+	Done    bool `json:"done"`
+	// Percent 是这一次更新整体走到百分之几（0-100，Done 时固定 100）。
+	// 只有 Step 一句话时，9MB 的地图数据下到一半和卡死长得一模一样 ——
+	// 用户没法判断该等还是该重开。按阶段权重算，下载阶段再按字节细分。
+	Percent int      `json:"percent"`
 	Step    string   `json:"step"`
 	Error   string   `json:"error"`
 	Updated string   `json:"updated"`
@@ -49,6 +67,21 @@ func setUpdateStep(step string) {
 	updateMu.Unlock()
 }
 
+// setUpdatePercent 只在值前进时写，避免并发阶段回退（下载回落成 0 会看着像重来一遍）。
+func setUpdatePercent(p int) {
+	if p < 0 {
+		p = 0
+	}
+	if p > 100 {
+		p = 100
+	}
+	updateMu.Lock()
+	if p > updateState.Percent {
+		updateState.Percent = p
+	}
+	updateMu.Unlock()
+}
+
 func addUpdateMsg(msg string) {
 	updateMu.Lock()
 	updateState.Msgs = append(updateState.Msgs, msg)
@@ -61,8 +94,20 @@ func resetUpdateState() {
 	updateMu.Unlock()
 }
 
-func fetchData(kind string, v any) error {
-	req, err := http.NewRequest(http.MethodGet, dataEndpoint+kind, nil)
+// fetchTaskData 从 PVE 源取任务相关数据（见 dataTaskEndpoint 的说明）。
+func fetchTaskData(kind string, v any) error {
+	return fetchFrom(dataTaskEndpoint, kind, v)
+}
+
+func fetchFrom(base, kind string, v any) error {
+	return fetchFromP(base, kind, v, nil)
+}
+
+// fetchFromP 和 fetchFrom 一样，但会把「已收到多少字节 / 总共多少字节」回调出去。
+// 下载阶段不报进度，9MB 的地图数据和卡死在下拉框里长得一模一样；total 为 -1 表示
+// 服务端没给 Content-Length（chunked），这时只报已收字节数，百分比交给阶段权重。
+func fetchFromP(base, kind string, v any, onBytes func(got, total int64)) error {
+	req, err := http.NewRequest(http.MethodGet, base+kind, nil)
 	if err != nil {
 		return err
 	}
@@ -76,14 +121,54 @@ func fetchData(kind string, v any) error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("%s：HTTP %d", kind, resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 96<<20))
-	if err != nil {
-		return fmt.Errorf("%s：%v", kind, err)
+	var body []byte
+	if onBytes == nil {
+		body, err = io.ReadAll(io.LimitReader(resp.Body, 96<<20))
+		if err != nil {
+			return fmt.Errorf("%s：%v", kind, err)
+		}
+	} else {
+		total := resp.ContentLength
+		var buf bytes.Buffer
+		buf.Grow(int(min64(total, 4<<20)))
+		chunk := make([]byte, 64<<10)
+		var got int64
+		last := time.Now()
+		for {
+			n, rerr := resp.Body.Read(chunk)
+			if n > 0 {
+				got += int64(n)
+				if got > 96<<20 {
+					return fmt.Errorf("%s：超过 96 MB 上限", kind)
+				}
+				buf.Write(chunk[:n])
+				// 每 120ms 报一次就够了：报得太密反而把主线程刷满。
+				if time.Since(last) > 120*time.Millisecond {
+					onBytes(got, total)
+					last = time.Now()
+				}
+			}
+			if rerr == io.EOF {
+				break
+			}
+			if rerr != nil {
+				return fmt.Errorf("%s：%v", kind, rerr)
+			}
+		}
+		onBytes(got, total)
+		body = buf.Bytes()
 	}
 	if err := json.Unmarshal(body, v); err != nil {
 		return fmt.Errorf("%s：%v", kind, err)
 	}
 	return nil
+}
+
+func min64(a, b int64) int64 {
+	if a < 0 || a > b {
+		return b
+	}
+	return a
 }
 
 // ---- 官方数据（json.tarkov.dev）的结构 ----
@@ -446,32 +531,74 @@ func prettifyTaskID(t srcTask, id string) string {
 	return strings.Join(out, " ")
 }
 
+// 更新各阶段的进度区间（百分比）。加起来的权重按实测耗时分配：
+// 下载占大头（9MB 地图 + 任务数据），重算点位第二，重建清单第三。
+// 只在阶段之间给百分比，阶段内部靠字节数细分，这样进度条不会长时间不动。
+var (
+	updateStageDownloadMaps  = [2]int{0, 30}
+	updateStageDownloadItems = [2]int{30, 34}
+	updateStageDownloadTasks = [2]int{34, 52}
+	updateStageCalibrate     = [2]int{52, 58}
+	updateStageRecalc        = [2]int{58, 86}
+	updateStageRebuild       = [2]int{86, 97}
+)
+
+// stageProgress 返回一个把 0..1 的完成度映射到阶段区间内的回调。
+func stageProgress(stage [2]int) func(float64) {
+	lo, hi := stage[0], stage[1]
+	return func(frac float64) {
+		if frac < 0 {
+			frac = 0
+		}
+		if frac > 1 {
+			frac = 1
+		}
+		setUpdatePercent(lo + int(math.Round(frac*float64(hi-lo))))
+	}
+}
+
+// byteProgress 把字节数映射成阶段内完成度；没有 Content-Length 时返回 0（只有阶段起点）。
+func byteProgress(stage [2]int) func(got, total int64) {
+	apply := stageProgress(stage)
+	return func(got, total int64) {
+		if total <= 0 {
+			apply(0)
+			return
+		}
+		apply(float64(got) / float64(total))
+	}
+}
+
 // runDataUpdate 拉数据、重新生成全部图层文件。出错就返回错误，成功的文件已经落盘。
 func runDataUpdate(dir string) error {
 	setUpdateStep("下载地图数据（约 9 MB）…")
+	stageProgress(updateStageDownloadMaps)(0)
 	var mapsPayload srcMapsPayload
-	if err := fetchData("maps", &mapsPayload); err != nil {
+	if err := fetchFromP(dataEndpoint, "maps", &mapsPayload, byteProgress(updateStageDownloadMaps)); err != nil {
 		return err
 	}
 	setUpdateStep("下载中文物品名…")
+	stageProgress(updateStageDownloadItems)(0)
 	var itemsZh srcItemsZh
-	if err := fetchData("items_zh", &itemsZh); err != nil {
+	if err := fetchFromP(dataEndpoint, "items_zh", &itemsZh, byteProgress(updateStageDownloadItems)); err != nil {
 		return err
 	}
 	setUpdateStep("下载任务数据…")
+	stageProgress(updateStageDownloadTasks)(0)
 	var tasksPayload srcTasksPayload
-	if err := fetchData("tasks", &tasksPayload); err != nil {
+	if err := fetchFromP(dataTaskEndpoint, "tasks", &tasksPayload, byteProgress(updateStageDownloadTasks)); err != nil {
 		return err
 	}
 	var tasksZh srcItemsZh
-	if err := fetchData("tasks_zh", &tasksZh); err != nil {
+	if err := fetchFromP(dataTaskEndpoint, "tasks_zh", &tasksZh, byteProgress(updateStageDownloadTasks)); err != nil {
 		return err
 	}
 	var tradersPayload srcTradersPayload
-	if err := fetchData("traders", &tradersPayload); err != nil {
+	if err := fetchFromP(dataEndpoint, "traders", &tradersPayload, byteProgress(updateStageDownloadTasks)); err != nil {
 		return err
 	}
 	setUpdateStep("读取本程序的标定…")
+	stageProgress(updateStageCalibrate)(0)
 	ours, err := readOurMaps(dir)
 	if err != nil {
 		return err
@@ -481,6 +608,7 @@ func runDataUpdate(dir string) error {
 		byName[strings.ToLower(m.NormalizedName)] = m
 	}
 	setUpdateStep("重新计算点位…")
+	stageProgress(updateStageRecalc)(0)
 
 	doors := map[string][]doorPoint{}
 	loot := map[string][]lootPoint{}
@@ -499,7 +627,13 @@ func runDataUpdate(dir string) error {
 		return "未知钥匙"
 	}
 
+	recalcTotal := len(ours)
+	recalcDone := 0
+	recalcStep := stageProgress(updateStageRecalc)
 	for key, m := range ours {
+		recalcDone++
+		// 每张图报一次（12 张图，够细也不会刷屏）
+		recalcStep(float64(recalcDone) / float64(recalcTotal))
 		norm := dataAlias[key]
 		if norm == "" {
 			norm = key
@@ -647,11 +781,20 @@ func runDataUpdate(dir string) error {
 	}
 	ourTaskName := map[string]string{}
 	tasks := make([]taskOut, 0, len(tasksPayload.Data.Tasks))
+	rebuildStep := stageProgress(updateStageRebuild)
+	rebuildTodo := len(tasksPayload.Data.Tasks)*2 + 10   // 每任务两遍 + 10 个落盘文件
+	rebuildDone := 0
+	rebuildTick := func() {
+		rebuildDone++
+		rebuildStep(float64(rebuildDone) / float64(rebuildTodo))
+	}
 	for id := range tasksPayload.Data.Tasks {
-		ourTaskName[id] = tasksZh.Data[id+" name"]
+		ourTaskName[id] = stripPveSuffix(tasksZh.Data[id+" name"])
+		rebuildTick()
 	}
 
 	for id, t := range tasksPayload.Data.Tasks {
+		rebuildTick()
 		objectives := make([]taskObjOut, 0, len(t.Objectives))
 		mapSet := map[string]bool{}
 		if key := officialToOurs[officialName[t.Map]]; key != "" {
@@ -706,6 +849,7 @@ func runDataUpdate(dir string) error {
 		})
 	}
 	for i := range tasks {
+		rebuildTick()
 		t := tasksPayload.Data.Tasks[tasks[i].ID]
 		var pre []prereqOut
 		for _, r := range t.TaskRequirements {
@@ -750,6 +894,7 @@ func runDataUpdate(dir string) error {
 		{"weapons.json", func() ([]byte, error) { return marshalByKey(weapons) }},
 	}
 	for _, w := range writers {
+		rebuildTick()
 		data, err := w.build()
 		if err != nil {
 			return fmt.Errorf("%s：%v", w.name, err)
@@ -783,6 +928,7 @@ func runDataUpdate(dir string) error {
 	addUpdateMsg(fmt.Sprintf("钥匙门 %d 个 · 资源点 %d 个 · 彩蛋点 %d 个", sumLen(doors), sumLen(loot), sumLen(caches)))
 	addUpdateMsg(fmt.Sprintf("出生点 %d 个 · 开关 %d 个 · 转移点 %d 个 · 固定武器 %d 个", sumLen(spawns), sumLen(switches), sumLen(transits), sumLen(weapons)))
 	addUpdateMsg(fmt.Sprintf("钥匙清单 %d 张图 · 任务 %d 条", len(keyNames), len(tasks)))
+	setUpdatePercent(100)
 	return nil
 }
 
@@ -794,8 +940,23 @@ func sumLen[T any](m map[string][]T) int {
 	return total
 }
 
-func numberOrZero(v any) (float64, bool) {
-	if f, ok := v.(float64); ok {
+// stripPveSuffix 去掉官方 PVE 数据集里加在任务名后的「（PVE）」。
+//
+// pve 源的 tasks_zh 名字长这样：「赚点快钱 - 1（PVE）」「天降大礼（PVE）」。
+// 我们只在 PVE 里跑，后缀没有信息量，留着会污染扫任务匹配
+// （扫任务容差按字数算，多 5 个字直接改变容差档）和手机面板上的显示宽度。
+// 只删末尾的「（PVE）」，中间的不动 —— 「天降大礼 [PVP ZONE]」这类在 pve 源里已不存在。
+func stripPveSuffix(name string) string {
+	name = strings.TrimSpace(name)
+	for _, suf := range []string{"（PVE）", "(PVE)", "［PVE］", "[PVE]"} {
+		if strings.HasSuffix(name, suf) {
+			return strings.TrimSpace(strings.TrimSuffix(name, suf))
+		}
+	}
+	return name
+}
+
+func numberOrZero(v any) (float64, bool) {	if f, ok := v.(float64); ok {
 		return f, true
 	}
 	return 0, false

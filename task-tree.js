@@ -1,5 +1,5 @@
 /*
- * 任务树 + 任务详情（数据来自滢汐助手，tools/convert-yx-tasks.py 转成 yx-tree.json / yx-tasks.json）
+ * 任务树 + 任务详情（数据由 tools/convert-yx-tasks.py 转成 yx-tree.json / yx-tasks.json）
  *
  * 树：848 张任务卡的绝对坐标 + 117 条依赖连线 + 商人区块框，画布可拖拽缩放。
  * 详情：点卡片在右侧看目标、上交需求、攻略步骤（含配图）、前置链、对白。
@@ -13,6 +13,10 @@
   var tree = null;
   var tasks = null;
   var stories = null;
+  // 商人好感 / 声望解锁门槛：task-unlock.json（tools/gen-task-unlock.py 从 json.tarkov.dev
+  // 的 traderRequirements 生成）。yx-tasks.json 里 "uc" 只有 1 条，游戏里那 100 多条
+  // 「医生 好感 >= 2 级」全靠这个文件补 —— 没它就等于不显示。
+  var unlock = {};
   var built = false;
   var loading = null;
 
@@ -54,11 +58,14 @@
     if (loading) return loading;
     loading = Promise.all([
       fetch('yx-tree.json').then(function (r) { return r.json(); }),
-      fetch('yx-tasks.json').then(function (r) { return r.json(); })
+      fetch('yx-tasks.json').then(function (r) { return r.json(); }),
+      // 门槛数据缺了不能连累整棵树：catch 成空对象，只是少一段「解锁门槛」。
+      fetch('task-unlock.json').then(function (r) { return r.json(); }).catch(function () { return null; })
     ]).then(function (res) {
       tree = res[0];
       tasks = (res[1] && res[1].tasks) || {};
       stories = (res[1] && res[1].stories) || [];
+      unlock = (res[2] && res[2].tasks) || {};
       fillSelects();
       build();
       fit();
@@ -427,9 +434,16 @@
       h.push('</div>');
     }
 
-    if (t.uc && t.uc.length) {
+    // 解锁条件 = yx-tasks 的 uc（滢汐那边只有 1 条）+ task-unlock 的商人好感/声望门槛。
+    // 后者是游戏里真正卡人的那一句「该商人 XX 级好感才能接」，所以单独标出来、放前面。
+    var lk = unlock[id] || [];
+    if (lk.length || (t.uc && t.uc.length)) {
       h.push('<div class="tr-sec"><h5>解锁条件</h5>');
-      t.uc.forEach(function (u) {
+      lk.forEach(function (u) {
+        h.push('<p class="tr-p tr-lock">◆ ' + esc(u.txt || '') +
+          (u.t === 'reputation' ? '<i>声望门槛</i>' : '<i>商人好感门槛</i>') + '</p>');
+      });
+      (t.uc || []).forEach(function (u) {
         var txt = u.d || (u.t ? u.t + (u.k === 'loyalty' ? ' 忠诚度' : '') : u.k);
         h.push('<p class="tr-p">' + esc(txt) + '</p>');
       });
@@ -481,7 +495,7 @@
     }
 
     if (t.poster) {
-      h.push('<div class="tr-sec"><h5>任务图</h5><img src="' + esc(imgSrc(t.poster)) + '" alt="" loading="lazy" style="width:100%;border-radius:8px;display:block">');
+      h.push('<div class="tr-sec"><h5>任务图</h5><img class="tr-poster" src="' + esc(imgSrc(t.poster)) + '" alt="" loading="lazy" title="点一下看大图">');
       h.push('</div>');
     }
 
@@ -509,6 +523,11 @@
 
     detail.innerHTML = h.join('');
     detail.scrollTop = 0;
+    // 任务图 / 攻略配图：点开看大图。原来只是一张压成 100% 宽的小图，
+    // 任务图里的手写标注根本认不出，等于没有。
+    Array.prototype.forEach.call(detail.querySelectorAll('.tr-poster, .tr-step img'), function (el) {
+      el.addEventListener('click', function () { lightbox(el.getAttribute('src')); });
+    });
     Array.prototype.forEach.call(detail.querySelectorAll('.tr-item'), function (el) {
       el.addEventListener('click', function () {
         var iid = el.getAttribute('data-item') || '';
@@ -623,7 +642,36 @@
   }
 
   function close() {
+    lightClose();
     over.hidden = true;
+  }
+
+  // 任务图灯箱：点图看大图，点空白 / 点 ✕ / 按 Esc 关。
+  // 它盖在任务树上面（z-index 360 > 330），所以 Esc 必须先关它 —— 见下面的 keydown。
+  var light = document.getElementById('trlight');
+  var lightImg = document.getElementById('trlightimg');
+
+  function lightOpen(src) {
+    if (!light || !lightImg || !src) return;
+    lightImg.src = src;
+    light.hidden = false;
+  }
+
+  function lightClose() {
+    if (!light) return;
+    light.hidden = true;
+    if (lightImg) lightImg.removeAttribute('src');
+  }
+
+  function lightbox(src) { lightOpen(src); }
+
+  if (light) {
+    light.addEventListener('click', function (e) {
+      if (e.target === light || e.target === lightImg || (e.target && e.target.id === 'trlightclose')) lightClose();
+    });
+    if (lightImg) lightImg.addEventListener('click', lightClose);
+    var lc = document.getElementById('trlightclose');
+    if (lc) lc.addEventListener('click', lightClose);
   }
 
   document.getElementById('tr-close').addEventListener('click', close);
@@ -636,6 +684,11 @@
   });
 
   document.addEventListener('keydown', function (e) {
+    if (e.key === 'Escape' && light && !light.hidden) {
+      e.stopPropagation();
+      lightClose();
+      return;
+    }
     if (over.hidden) return;
     if (e.key === 'Escape') {
       e.stopPropagation();

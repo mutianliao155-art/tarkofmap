@@ -285,13 +285,21 @@ func tryAutoShot() (bool, string) {
 	return true, ""
 }
 
-// inRaidNow 用日志缓存判断是否在局内。detectRaid 自带缓存，轮询很便宜。
+// inRaidNow 用日志缓存判断是否在局内。detectRaid 只解析新追加的行，轮询很便宜。
 func inRaidNow() bool {
 	if shotLogs == "" {
 		return false
 	}
 	active, err := detectRaid(shotLogs)
 	if err != nil || active.ID == "" {
+		return false
+	}
+	// 日志能明确读到阶段时以阶段为准：回到菜单（PrepareSelectedProfileLocally）就停，
+	// 不用再等 70 分钟兜底。读不到阶段（老版本日志）仍旧按时间猜。
+	switch active.Phase {
+	case phaseRaid:
+		return true
+	case phaseMenu:
 		return false
 	}
 	// 没有可靠的「退出战局」日志信号，用地图时长兜底：超过 70 分钟就不再自动发，

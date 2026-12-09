@@ -1,4 +1,4 @@
-$ErrorActionPreference = 'Stop'
+﻿$ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 Add-Type -AssemblyName System.Runtime.WindowsRuntime | Out-Null
 $null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
@@ -45,13 +45,28 @@ $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
 if (-not $engine) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }
 if (-not $engine) { throw 'no ocr engine' }
 $res = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
+
+# ============================================================================
+# 坑（v1.1.82）：**这个文件必须存成 UTF-8 with BOM**。
+# PowerShell 5.1 在没有 BOM 时按系统 ANSI(GBK) 解码脚本，中文全变乱码；脚本不报错，
+# 但行为跑偏 —— 实测症状是 ROWS 段一行都不输出（TEXT 段却正常），非常难查。
+# 用任何工具改完这个文件，都要确认头三字节是 EF BB BF。
+#
+# 顺带两个 WinRT 坑：
+#  - OcrResult.Lines / OcrLine.Words 是 IReadOnlyList，PowerShell 里 .Count 会做
+#    「成员枚举」返回每元素 .Count 组成的数组（全是 1），`-eq 0` 因此判真、
+#    整行被 continue 掉。必须先 @() 摊平成普通数组再取 .Count。
+#  - 摊平后的数组可以反复遍历；直接对 IReadOnlyList 反复 foreach 在 5.1 上不可靠。
+# ============================================================================
+$lines = @($res.Lines)
 Write-Output '---TEXT---'
-foreach ($line in $res.Lines) { Write-Output $line.Text }
+foreach ($line in $lines) { Write-Output $line.Text }
 Write-Output '---ROWS---'
-foreach ($line in $res.Lines) {
-  if ($line.Words.Count -eq 0) { continue }
+foreach ($line in $lines) {
+  $words = @($line.Words)
+  if ($words.Count -eq 0) { continue }
   $x1 = 1e9; $y1 = 1e9; $x2 = -1.0; $y2 = -1.0
-  foreach ($word in $line.Words) {
+  foreach ($word in $words) {
     $r = $word.BoundingRect
     if ($r.X -lt $x1) { $x1 = $r.X }
     if ($r.Y -lt $y1) { $y1 = $r.Y }

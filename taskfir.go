@@ -1,0 +1,160 @@
+package main
+
+// 「这件东西必须**战局中找到**（FIR，found in raid）才算数」的判定表。
+//
+// 为什么要单独一张表：`items.json` 的 `q` 只有 `{t(任务), c(数量), o(可选), n(任务名)}`，
+// **没有 FIR 标记**（实测 2218 条一条都没有）；`task-guides.json` 的 686 条 goal 里
+// 只有 13 条文字提到「战局中找到」。于是「这玩意要不要留」在 FIR 任务上是判错的 ——
+// 买来的 Salewa 交不了「急救措施」，但页面上和带出来的一模一样。
+//
+// 数据来源：`json.tarkov.dev/{regular,pve}/tasks` 的 `objectives[]`，
+// 只有 giveItem / findItem / plantItem / sellItem 四种目标带 `foundInRaid` 字段
+// （实测 regular 506 任务：这类目标 583 条、其中 350 条为 true）。
+// 生成脚本：一次性拉两个模式，取 foundInRaid===true 的 (任务 id, 物品 id) 对，
+// 只保留本地任务库里存在的任务，落成 `task-fir.json`（约 30KB，1007 对 / 86 个任务）。
+//
+// 取舍：`pve` 与 `regular` 的 FIR 集合取**并集**。两个模式的任务需求几乎一致，
+// 并集最多让某个物品多出一句「需战局中找到」，不会漏掉真的需要的（宁可多说，不可漏说）。
+//
+// 读不到 / 文件坏了就整表为空 → 判据退化成「不知道」，前端不显示 FIR 标，不影响其它功能。
+
+import (
+	"encoding/json"
+	"sort"
+	"strings"
+	"sync"
+)
+
+type taskFIRFile struct {
+	Updated string              `json:"updated"`
+	Source  string              `json:"source"`
+	Pairs   map[string][]string `json:"pairs"` // 任务 id → 需要「战局中找到」的物品 id
+}
+
+var taskFIRStore struct {
+	sync.Once
+	// byTask 是原始形状（任务 → 物品集合），查「这个任务里这件要不要 FIR」用它。
+	byTask map[string]map[string]bool
+	// byItem 是反过来的（物品 → 任务名列表），物价页/物品详情用它直接显示。
+	byItem map[string][]string
+	tasks  int
+	pairs  int
+}
+
+// loadTaskFIR 建索引，只建一次。
+func loadTaskFIR() {
+	taskFIRStore.Do(func() {
+		buildTaskFIR()
+	})
+}
+
+func buildTaskFIR() {
+	byTask := map[string]map[string]bool{}
+	byItem := map[string][]string{}
+	tasks, pairs := 0, 0
+
+	raw := loadLayerFile(exeFolder, "task-fir.json")
+	var f taskFIRFile
+	if err := json.Unmarshal(raw, &f); err == nil && len(f.Pairs) > 0 {
+		// 任务名要靠 tasks.json 翻：表里只存 id，名字一处维护，改任务库不会不同步。
+		names := taskNamesByID()
+		for tid, items := range f.Pairs {
+			if byTask[tid] == nil {
+				byTask[tid] = map[string]bool{}
+			}
+			label := strings.TrimSpace(names[tid])
+			if label == "" {
+				label = "任务 " + tid
+			}
+			got := 0
+			for _, iid := range items {
+				if iid == "" || byTask[tid][iid] {
+					continue
+				}
+				byTask[tid][iid] = true
+				got++
+			}
+			if got > 0 {
+				tasks++
+				pairs += got
+				for iid := range byTask[tid] {
+					byItem[iid] = append(byItem[iid], label)
+				}
+			}
+		}
+	} else if len(raw) > 0 && string(raw) != "{}" {
+		logEvent("task fir: task-fir.json 解析失败（%d 字节），FIR 标记不可用", len(raw))
+	}
+
+	for iid := range byItem {
+		list := byItem[iid]
+		sort.Strings(list)
+		// 同一物品被多个任务要，名字去重后按长度降序 —— 前端只用前两条，先给信息量大的。
+		seen := map[string]bool{}
+		out := list[:0]
+		for _, n := range list {
+			if seen[n] {
+				continue
+			}
+			seen[n] = true
+			out = append(out, n)
+		}
+		sort.SliceStable(out, func(i, j int) bool {
+			if len(out[i]) != len(out[j]) {
+				return len(out[i]) > len(out[j])
+			}
+			return out[i] < out[j]
+		})
+		byItem[iid] = out
+	}
+
+	taskFIRStore.byTask = byTask
+	taskFIRStore.byItem = byItem
+	taskFIRStore.tasks = tasks
+	taskFIRStore.pairs = pairs
+	if tasks > 0 {
+		logEvent("task fir: %d 个任务 / %d 条 (任务,物品) 要求战局中找到", tasks, pairs)
+	}
+}
+
+// needFIR 报告「这个任务的这件东西是不是必须战局中找到」。
+func needFIR(taskID, itemID string) bool {
+	loadTaskFIR()
+	if taskID == "" || itemID == "" {
+		return false
+	}
+	return taskFIRStore.byTask[taskID][itemID]
+}
+
+// firTaskNames 返回「要求战局中找到这件东西」的任务名（最多 n 条），物价页/物品详情用。
+func firTaskNames(itemID string, n int) []string {
+	loadTaskFIR()
+	list := taskFIRStore.byItem[itemID]
+	if len(list) == 0 {
+		return nil
+	}
+	if n > 0 && len(list) > n {
+		return append([]string(nil), list[:n]...)
+	}
+	return append([]string(nil), list...)
+}
+
+// taskNamesByID 从 tasks.json 拿 id → 名字。loadTasks 内部按 mtime/size 缓存，不用自己管。
+func taskNamesByID() map[string]string {
+	out := map[string]string{}
+	var doc struct {
+		Tasks []struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"tasks"`
+	}
+	if err := json.Unmarshal(loadTasks(exeFolder), &doc); err != nil {
+		return out
+	}
+	for _, t := range doc.Tasks {
+		if t.ID != "" && strings.TrimSpace(t.Name) != "" {
+			out[t.ID] = t.Name
+		}
+	}
+	return out
+}

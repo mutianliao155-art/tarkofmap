@@ -193,6 +193,11 @@ var shotClean struct {
 	Folder  string
 	Scanned time.Time
 	Running bool
+
+	// 删不掉时留给用户双击的那份批处理。三个字段只描述「待清理」，不是已释放的量。
+	PendingBat   string
+	PendingCount int
+	PendingBytes int64
 }
 
 // shotCleanView 是 /shotclean 的响应。
@@ -207,6 +212,13 @@ type shotCleanView struct {
 	Last    string `json:"last"`
 	Error   string `json:"error"`
 	Running bool   `json:"running"`
+
+	// 火绒一类 HIPS 拦住本进程树时，程序自己删不动，只能把清单写成 bat 让用户点一下。
+	// blocked 为 true 时前端要把 pendingBat / pendingCount / pendingBytes 显示出来。
+	Blocked      bool   `json:"blocked"`
+	PendingBat   string `json:"pendingBat,omitempty"`
+	PendingCount int    `json:"pendingCount,omitempty"`
+	PendingBytes int64  `json:"pendingBytes,omitempty"`
 }
 
 func shotCleanSnapshot(dir string) shotCleanView {
@@ -225,6 +237,11 @@ func shotCleanSnapshot(dir string) shotCleanView {
 		Last:    shotClean.Last,
 		Error:   shotClean.Error,
 		Running: shotClean.Running,
+
+		Blocked:      shotClean.PendingCount > 0,
+		PendingBat:   shotClean.PendingBat,
+		PendingCount: shotClean.PendingCount,
+		PendingBytes: shotClean.PendingBytes,
 	}
 	return view
 }
@@ -279,19 +296,59 @@ func runShotClean(dir string, force bool) (deleted int, freed int64, err error) 
 		}
 	}
 	if len(auto) <= cfg.Keep {
+		// 已经回到保留线以内：上一轮攒下的「待清理」提示不再成立，清掉它。
+		// 这一条不能漏——否则用户双击跑完 bat、自动截图降到 keep 以下，
+		// 下一轮直接在这里 return，页面会一直挂着「还有 30 张删不动」的假警报。
+		clearPendingPurge()
 		return 0, 0, nil
 	}
 	cut := time.Now().Add(-shotMinAge)
+	var blocked []shotFile // os.Remove 删不掉的，写成批处理等用户双击
 	for _, f := range auto[:len(auto)-cfg.Keep] {
 		if f.Mod.After(cut) {
 			continue
 		}
-		if os.Remove(filepath.Join(dir, f.Name)) == nil {
+		full := filepath.Join(dir, f.Name)
+		if os.Remove(full) == nil {
 			deleted++
 			freed += f.Size
+			continue
 		}
+		// 删不掉基本只有一种原因：HIPS 拦了本程序的进程树（见 cleaner_purge.go 顶部注释）。
+		// 这里不逐张尝试别的 API——实测那几条路全被拦，只是白花时间。
+		blocked = append(blocked, f)
+	}
+	if len(blocked) > 0 {
+		paths := make([]string, 0, len(blocked))
+		var sum int64
+		for _, f := range blocked {
+			paths = append(paths, filepath.Join(dir, f.Name))
+			sum += f.Size
+		}
+		if bat, n := writePurgeBat(paths); n > 0 {
+			// 批处理还没被执行，这几个数只是「待清理」，不能当成已释放。
+			shotClean.Lock()
+			shotClean.PendingBat = bat
+			shotClean.PendingCount = n
+			shotClean.PendingBytes = sum
+			shotClean.Unlock()
+		}
+	} else if deleted > 0 {
+		// 上一轮攒的 bat 已经被用户点过（或本来就没拦住），清掉待清理状态，
+		// 否则页面会一直挂着一条早就不成立的「请双击」提示。
+		clearPendingPurge()
 	}
 	return deleted, freed, nil
+}
+
+// clearPendingPurge 撤销「待清理」状态。注意它只清状态、不删 bat 文件：
+// 用户可能正拿着那个文件，或想留着以后点。
+func clearPendingPurge() {
+	shotClean.Lock()
+	shotClean.PendingBat = ""
+	shotClean.PendingCount = 0
+	shotClean.PendingBytes = 0
+	shotClean.Unlock()
 }
 
 // cleanShotNow 跑一次清理并写状态（页面点「立即清理」也走这里）。

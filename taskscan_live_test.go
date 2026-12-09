@@ -1,0 +1,64 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// TestScanRealShots 拿真实截图跑一遍完整识别链路（OCR + 行聚合 + 匹配），
+// 用来回答「扫一遍到底能认出多少条、还剩几行没认出来」。
+//
+// 默认跳过：它要真的拉起 PowerShell 跑 WinRT OCR，一条 3 秒左右。
+// 想跑就设环境变量：
+//
+//	$env:TARKOV_SHOT_DIR="D:\TarkovScreenshots"
+//	$env:TARKOV_SHOT_GLOB="2026-11-30[00-2*.png"
+//	go test -run TestScanRealShots -v ./...
+func TestScanRealShots(t *testing.T) {
+	dir := os.Getenv("TARKOV_SHOT_DIR")
+	if dir == "" {
+		t.Skip("需要 TARKOV_SHOT_DIR 才跑真实截图（会拉起 OCR）")
+	}
+	pattern := os.Getenv("TARKOV_SHOT_GLOB")
+	if pattern == "" {
+		pattern = "*.png"
+	}
+	files, err := filepath.Glob(filepath.Join(dir, pattern))
+	if err != nil {
+		t.Fatalf("通配符不对：%v", err)
+	}
+	if len(files) == 0 {
+		t.Fatalf("没找到截图：%s", filepath.Join(dir, pattern))
+	}
+	names := taskNames(".")
+	if len(names) == 0 {
+		t.Fatal("tasks.json 里的任务名读不出来")
+	}
+	t.Logf("任务名 %d 个，截图 %d 张", len(names), len(files))
+
+	union := map[string]bool{}
+	found, unknownAll := 0, 0
+	for _, f := range files {
+		matches, unknown, lines, err := scanShot(f, names, 40*time.Second)
+		if err != nil {
+			t.Fatalf("%s 识别失败：%v", filepath.Base(f), err)
+		}
+		found += len(matches)
+		unknownAll += len(unknown)
+		for _, m := range matches {
+			union[m.Name] = true
+		}
+		got := make([]string, 0, len(matches))
+		for _, m := range matches {
+			got = append(got, m.Name)
+		}
+		t.Logf("%-28s 行=%d 命中=%d 未认=%d  %s", filepath.Base(f), lines, len(matches), len(unknown), strings.Join(got, " / "))
+		for _, u := range unknown {
+			t.Logf("    未认出行：%s", u)
+		}
+	}
+	t.Logf("合计：命中 %d 次 / 去重后 %d 个任务 / 未认出行 %d 条", found, len(union), unknownAll)
+}

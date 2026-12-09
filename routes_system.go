@@ -150,6 +150,7 @@ func registerSystemRoutes(mux *http.ServeMux, env *appEnv) {
 				updateState.Step = "更新失败"
 			} else {
 				updateState.Step = "更新完成"
+				updateState.Percent = 100
 				updateState.Updated = time.Now().Format("2006-01-02 15:04")
 			}
 			updateMu.Unlock()

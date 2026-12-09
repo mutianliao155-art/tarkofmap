@@ -4,6 +4,7 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"log"
 	"math"
 	"net/http"
@@ -18,10 +19,14 @@ import (
 	"time"
 )
 
-//go:embed maps/*.svg maps/*.png maps.json extracts.json index.html app.css app.js items-ui.js task-tree.js ui-shell.js mini.html qr.js keys.json tasks.json taskgear.json story.json TarkovLocalMap.ico
+// extracts.json 只在这里嵌一次：它走 /extracts.json 的白名单路由（loadLayerFile），
+// 根路径的 FileServer 永远轮不到它。以前两处都写，二进制里白躺 23 KB。
+//go:embed maps/*.svg maps/*.png maps.json index.html app.css app.js items-ui.js task-tree.js ui-shell.js mini.html phone.html manifest.webmanifest qr.js keys.json tasks.json taskgear.json story.json TarkovLocalMap.ico
 var assets embed.FS
 
-//go:embed doors.json loot.json caches.json spawns.json switches.json transits.json weapons.json mapinfo.json extracts.json yx-markers.json yx-taskpoints.json items.json yx-tree.json yx-tasks.json task-steps.json
+// task-steps.json / yx-taskpoints.json 不再嵌二进制：运行期没有任何代码读它们，
+// 只有 tools/gen_point_merge.py 在生成 task-points.json 时读磁盘原件。
+//go:embed doors.json loot.json caches.json spawns.json switches.json transits.json weapons.json mapinfo.json extracts.json yx-markers.json items.json yx-tree.json yx-tasks.json task-points.json task-fir.json task-unlock.json extract-switchneed.json
 var layerAssets embed.FS
 
 //go:embed keys.json
@@ -29,6 +34,11 @@ var keysEmbedded []byte
 
 //go:embed tasks.json
 var tasksEmbedded []byte
+
+// 语音片段是 Opus（.ogg）：原始 wav 24 MB，同内容转 Opus 32k/24kHz 单声道只有 2.3 MB。
+// 重生成流程：tools/gen_voice_pack.py 出 wav → tools/wav2ogg.py --replace 转 ogg 并删 wav。
+//go:embed voice/*.ogg voice/pack.json
+var voiceAssets embed.FS
 
 var keyData = keysEmbedded
 
@@ -197,6 +207,14 @@ type taskState struct {
 	Done      []string `json:"done"`
 	Story     []string `json:"story,omitempty"`
 	StoryDone []string `json:"storyDone,omitempty"`
+
+	// 下面三样是 v1.1.69 起的「来源 / 代次」账本，老文件里没有，读到 nil 就当空。
+	//   Sources：这个 id 是谁写进来的（manual / shot / log / prereq）
+	//   Gens：这个 id 属于第几代（-1 = 说不清，清理旧代时不碰）
+	//   At：写进来那一刻的日志时间，和 quest-gen.json 的 cutoff 直接字符串比大小
+	Sources map[string]string `json:"sources,omitempty"`
+	Gens    map[string]int    `json:"gens,omitempty"`
+	At      map[string]string `json:"at,omitempty"`
 }
 
 func filterTaskIDs(in []string) []string {
@@ -261,6 +279,25 @@ func loadTaskState() taskState {
 	state.Done = filterTaskIDs(state.Done)
 	state.Story = filterStoryIDs(state.Story)
 	state.StoryDone = filterStoryIDs(state.StoryDone)
+	// 账本：老文件里没有这几段，读不到就留 nil（表示「来源不明」）。
+	if value, ok := stored["sources"]; ok {
+		var m map[string]string
+		if json.Unmarshal(value, &m) == nil {
+			state.Sources = m
+		}
+	}
+	if value, ok := stored["gens"]; ok {
+		var m map[string]int
+		if json.Unmarshal(value, &m) == nil {
+			state.Gens = m
+		}
+	}
+	if value, ok := stored["at"]; ok {
+		var m map[string]string
+		if json.Unmarshal(value, &m) == nil {
+			state.At = m
+		}
+	}
 	return state
 }
 
@@ -300,9 +337,22 @@ func parse(name string, m Map) *Position {
 }
 
 func latest(folder string, m Map, since time.Time) (*Position, error) {
+	pos, _, err := latestWithTime(folder, m, since)
+	return pos, err
+}
+
+// latestWithTime 跟 latest 一样，但把「这张截图是什么时候拍的」也带回来。
+//
+// 前端要拿它判断位置新不新鲜：截图程序是玩家自己按的，一旦没按（开镜、看背包、
+// 换了屏），位置会一直停在最后一张上，屏幕上却看不出任何区别 —— 路线和语音都还在
+// 按老坐标算。有这个时间戳，界面才能标「位置已 42 秒未更新」、语音才能不硬播「到了」。
+//
+// 用文件 mtime 而不是文件名里的时间：文件名里没有日期，只有 `[00-23]` 这种时:分，
+// 跨天要猜。mtime 在本地截图文件夹上就是落盘那一刻，够用。
+func latestWithTime(folder string, m Map, since time.Time) (*Position, time.Time, error) {
 	entries, err := os.ReadDir(folder)
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	var result *Position
 	var newest time.Time
@@ -319,7 +369,7 @@ func latest(folder string, m Map, since time.Time) (*Position, error) {
 			result, newest = position, info.ModTime()
 		}
 	}
-	return result, nil
+	return result, newest, nil
 }
 
 var mapChoice struct {
@@ -350,8 +400,42 @@ func handler(folder, logs string, logConfigErr error, mobile bool) http.Handler 
 	registerMapRoutes(mux, env)
 	registerTaskRoutes(mux, env)
 	registerItemRoutes(mux, env)
-	mux.Handle("/", http.FileServer(http.FS(assets)))
+	registerPhoneRoutes(mux, env)
+	mux.Handle("/voice/", noCache(http.StripPrefix("/voice/",
+		http.FileServer(http.FS(voiceFSFolder())))))
+	mux.Handle("/", noCache(http.FileServer(http.FS(assets))))
 	return mux
+}
+
+// voiceFSFolder：导航语音片段（tools/gen_voice_pack.py 用本机大肥鱼音色离线合成）。
+// 和图层 JSON 一个思路——程序目录下的 voice/ 优先，改完重生成不用重编译；没有就用内置的。
+//
+// 注意这里读的是 exeFolder，不是 folder：folder 是**截图目录**（D:\TarkovScreenshots），
+// 以前传它，磁盘优先那条分支永远落空（截图目录里当然没有 voice/），等于永远读 embed，
+// 重新生成语音后不重新编译就听不到新版。实测：往 exe 同级的 voice/ 放一个 ogg 照样 404。
+func voiceFSFolder() fs.FS {
+	vdir := filepath.Join(exeFolder, "voice")
+	if st, err := os.Stat(vdir); err == nil && st.IsDir() {
+		if _, err := os.Stat(filepath.Join(vdir, "pack.json")); err == nil {
+			return os.DirFS(vdir)
+		}
+	}
+	sub, err := fs.Sub(voiceAssets, "voice")
+	if err != nil {
+		return voiceAssets
+	}
+	return sub
+}
+
+// noCache：静态资源是 embed 进二进制的，URL 又永远不变（/app.js），浏览器会按自己的
+// 启发式缓存把旧脚本留很久 —— 于是改了 app.js、重编译、重启，界面还在跑上一版逻辑
+// （本机实测：v1.0.4 里查看点位的过滤规则改了，页面里还是旧的）。
+// 本地服务、体积又小，直接 no-cache 让它每次回来问一句，代价可以忽略。
+func noCache(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		next.ServeHTTP(w, r)
+	})
 }
 
 const headerTimeout = 5 * time.Second
@@ -442,6 +526,11 @@ func main() {
 	}
 	logEvent("logs %s", logs)
 	startAutoShot(folder, logs)
+	// 任务日志同步：把上一局/本局已经交完的任务先读一遍缓存起来，
+	// 网页第一次轮询只处理「之后新发生的」，不会把旧事件重新报一遍。
+	go questStartupScan(logs)
+	// 物品需求索引启动时就建好（5000 物品 × 3 个名字，约 200~400ms），省得第一次开物价面板干等。
+	go loadItemNeeds(exeFolder)
 	startShotCleaner(folder)
 	// 截图目录里的任务界面会自动 OCR 并写回进度，不需要切窗口。
 	startTaskSync(folder, exeFolder)
@@ -449,6 +538,8 @@ func main() {
 	// defer 放在这里，窗口关掉、回退浏览器这两条正常退出路径都会执行还原。
 	recoverGammaOnStart()
 	defer gammaShutdown()
+	// 全局快捷键（含伽马那几条）统一由 hotkeys.go 轮询；小地图开关这个动作要连主进程。
+	hotkeyBase = url
 	startGammaHotkeys()
 	app := handler(folder, logs, logErr, false)
 	desktop := http.NewServeMux()
@@ -487,6 +578,33 @@ func main() {
 		x, y, ok := resetMiniPosition()
 		json.NewEncoder(w).Encode(map[string]interface{}{"ok": ok, "x": x, "y": y})
 	})
+	// 小地图标题条拖动：页面算出这次移动了多少（窗口像素），这里转给窗口执行。
+	desktop.HandleFunc("/mini-window/nudge", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", 405)
+			return
+		}
+		if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host {
+			http.Error(w, "Invalid origin", 403)
+			return
+		}
+		var body struct {
+			DX int `json:"dx"`
+			DY int `json:"dy"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&body); err != nil {
+			http.Error(w, "Invalid body", 400)
+			return
+		}
+		if body.DX < -4000 || body.DX > 4000 || body.DY < -4000 || body.DY > 4000 {
+			http.Error(w, "Out of range", 400)
+			return
+		}
+		x, y, ok := nudgeMiniWindow(body.DX, body.DY)
+		json.NewEncoder(w).Encode(map[string]interface{}{"ok": ok, "x": x, "y": y})
+	})
 	// 小地图的透明度 / 鼠标穿透：页面和 Ctrl+Alt+M 热键都写到这儿，
 	// 小地图进程每 300ms 读一次再应用到窗口上（主进程是唯一写者）。
 	desktop.HandleFunc("/mini/state", func(w http.ResponseWriter, r *http.Request) {
@@ -507,13 +625,14 @@ func main() {
 				ClickThrough *bool    `json:"clickThrough"`
 				X            *int     `json:"x"`
 				Y            *int     `json:"y"`
+				Capture      *bool    `json:"capture"`
 			}
 			decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12))
 			if err := decoder.Decode(&body); err != nil {
 				http.Error(w, "Invalid body", 400)
 				return
 			}
-			current := mergeMiniWindowState(loadMiniWindowState(), body.Opacity, body.ClickThrough, body.X, body.Y)
+			current := mergeMiniWindowState(loadMiniWindowState(), body.Opacity, body.ClickThrough, body.X, body.Y, body.Capture)
 			saved, err := saveMiniWindowState(current)
 			if err != nil {
 				http.Error(w, "Cannot save", 500)
@@ -523,6 +642,51 @@ func main() {
 		default:
 			http.Error(w, "Method not allowed", 405)
 		}
+	})
+	// 远程串流/远控在跑时，"对捕获隐身"会让小地图在对方屏幕上彻底消失（本机屏可能看得见）。
+	// 这种情况默认退回实心面板：能看见 > 真透明。手工改 mini-window.json 的 capture 可覆盖。
+	go func() {
+		time.Sleep(1200 * time.Millisecond)
+		name, ok := detectRemoteViewer()
+		logEvent("remote viewer probe: name=%q ok=%v", name, ok)
+		if !ok {
+			return
+		}
+		st := loadMiniWindowState()
+		if st.Capture {
+			return
+		}
+		st.Capture = true
+		if _, err := saveMiniWindowState(st); err == nil {
+			logEvent("remote viewer detected (%s): mini overlay switched to solid/visible mode", name)
+		}
+	}()
+	// 页面启动前问一句：抓背后画面这条路通不通（要求窗口已隐身）。
+	desktop.HandleFunc("/mini/backdrop", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		json.NewEncoder(w).Encode(map[string]interface{}{"excluded": miniCaptureReady()})
+	})
+	// 小地图"背后的游戏画面"：窗口已 WDA_EXCLUDEFROMCAPTURE 隐身，这里抓到的就是游戏。
+	// 页面把它铺在最底层，再把地图按真实 alpha 叠上去 = 视觉上的真透明。
+	desktop.HandleFunc("/mini/backdrop.jpg", func(w http.ResponseWriter, r *http.Request) {
+		if loadMiniWindowState().Capture {
+			// 调试可见时抓到的会是窗口自己，喂回去就自叠加，直接停掉让页面停在最后一帧。
+			http.Error(w, "paused", 503)
+			return
+		}
+		data, wx, wy, err := captureMiniBackdropJPEG()
+		if err != nil {
+			http.Error(w, err.Error(), 503)
+			return
+		}
+		// 这帧是按"抓帧那一刻的窗口矩形"抓的，把矩形交给页面：拖动时页面要拿它把背景
+		// 精确对齐到窗口当前位置（只靠请求时刻推算会差几十毫秒，快速拖动就抖）。
+		w.Header().Set("X-Win-X", strconv.Itoa(wx))
+		w.Header().Set("X-Win-Y", strconv.Itoa(wy))
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+		w.Write(data)
 	})
 	var phoneURLs, phoneHosts []string
 	if mobile {
@@ -546,6 +710,10 @@ func main() {
 		}
 		for _, url := range phoneURLs {
 			logEvent("phone %s", url)
+		}
+		if len(phoneURLs) > 0 {
+			phonePanelURL = strings.TrimRight(phoneURLs[0], "/") + "/phone/"
+			logEvent("phone panel %s", phonePanelURL)
 		}
 		if len(phoneURLs) == 0 {
 			logEvent("phone: no private IPv4 network interface found")
