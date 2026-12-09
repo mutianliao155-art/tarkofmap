@@ -239,27 +239,25 @@ Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
 
 | 项 | 值 |
 | --- | --- |
-| 版本 | **v1.2.84**（`version.go:17`，`versioninfo.json`，exe 属性三处一致） |
+| 版本 | **v1.2.85**（`version.go:17`，`versioninfo.json`，exe 属性三处一致） |
 | exe | `TarkovLocalMap.exe` 23.12 MB，mtime 2026-12-08 13:23:02 |
 | 单测 | `go vet .` exit 0；`go test ./...` → `ok tarkovmap 4.618s` |
 | 端点 | 50 个唯一路径（41 全方法 + 9 个 `POST /x` 限定）+ 2 个外部图片目录（`/item-icons/`、`/guide-images/`） |
 | 数据规模 | 15 张 svg 底图（`maps.json` 30 条 = 15 张图 × 昼夜/活动别名）、`maps/` 35 个文件（15 svg + 20 张楼层 png）、攻略图 2084、物品图标 4992、语音 296 段 ogg（+`pack.json`）、点位 682 |
 | 任务库 | `tasks.json` **719 条任务**、354 KB；`yx-tasks.json` 1.3 MB（任务树 848 卡）；`items.json` **4993 件物品** / 47 分类 / 116 藏身处物品，4.5 MB |
 | 工作区体积 | **8.9 GB**，其中 `.build\gocache` **7.9 GB** |
-| 进程 | 当前**没有** TarkovLocalMap 在跑，8787/8769 无监听；`app.log` 最后一行 2026-12-09 01:11（主进程 01:11 后退出） |
+| 进程 | v1.2.85 部署后 pid 26392 在跑（2026-12-09 08:50 起），`127.0.0.1:8787` LISTENING，`/app-version` 返回 `1.2.85` |
 
-### 仓库状态：**脏，且程度不轻**
+### 仓库状态：**已提交（2026-12-09），但历史是断的**
 
-- 分支 `master`，**只有 4 个提交**，最后一个是 `ca36cdf`（2026-11-29，v1.0.0 定版）。tag 只有 `v1.0.0`。
-- `git status --porcelain`：**114 条** = 已改 54 + 已删 4 + **未跟踪 56**。`git diff --shortstat` 对已跟踪文件是 `58 files changed, +7086/−2523`。
-- 未跟踪的 56 条（`git status --porcelain -unormal` 实测）：
-  - **15 个新 `.go` 模块**：`phone.go` `questlog.go` `questgen.go` `taskneeds.go` `itemneeds.go` `taskfir.go` `taskpoints.go` `hideoutlevels.go` `unlock.go` `cleaner_purge.go` `hotkeys.go` `mini_backdrop.go` `mini_remote.go` `mini_debug.go` `routes_phone.go`
-  - **12 个新测试**：`questgen_test.go` `questlog_test.go` `questlog_pipe_test.go` `unlock_test.go` `taskfir_test.go` `hideoutlevels_test.go` `itemneeds_test.go` `cleaner_purge_test.go` `phone_marker_test.go` `phone_scan_test.go` `mini_remote_test.go` `taskscan_live_test.go`
-  - **新数据**：`task-points.json` `task-fir.json` `task-unlock.json` `extract-switchneed.json` `hideout-levels.json` `quest-gen.json` `quest-sync.json` `phone-loot.json` `manifest.webmanifest` `phone.html`
-  - **目录**：`docs/`（整棵）、`third_party/`（webview2 上游补丁）、`voice/`（296 ogg）、`maps-official/`、`tools/`（10 个脚本）
-  - **杂项**：`AGENTS.md`、`purge.ps1`、`清理截图.bat`（HIPS 兜底脚本）、两个乱码 `…ata` 目录
-- 也就是说：**v1.1.0 → v1.2.84 的全部工作只存在于工作树里，没有任何提交**。谁 `git checkout .` / `git clean -fd` 就全没了。
-- 接手第一件事建议：先做一次完整提交（`AGENTS.md` 里没禁止，但全局规则要求「用户明确要求才提交」——**先问用户**）。提交前先处理 `.gitignore`：`third_party/` 必须**进**仓库（`go.mod` 有 `replace` 指过去，缺了编译不过），`voice/` 与 `maps-official/` 要先决定进不进。
+- 分支 `master`，**5 个提交**，HEAD `5826d3b`（2026-12-09，`chore: build v1.2.85 and snapshot current workspace`）。tag 只有 `v1.0.0`。
+- 该提交 `557 files changed, 33004 insertions(+), 1152 deletions(-)`，暂存 14.56 MB；工作树现在 `nothing to commit, working tree clean`。
+- **9 个运行态文件已 `rm --cached` 解除追踪**（磁盘文件全部保留）：`phone-token.txt` `url.txt` `screenshots-folder.txt` `last-map.json` `layers.json` `tasks-selected.json` `autoshot.json` `shotclean.json` `shotmarks.json`。
+- `third_party/` 已入库（`go.mod` 的 `replace` 指过去，缺了编译不过）；`voice/`（297 个 ogg）、`maps-official/`（10 文件 1.38 MB）、`docs/`、`tools/` 一并入库。
+- **⚠️ 历史断层**：v1.1.0 → v1.2.84 的全部工作**只在这一个提交里**，逐版本 diff 不存在、也补不出来
+  （`backup/` 只有剥了符号的 exe，磁盘无源码归档，`git fsck` 无悬空 commit）。
+  详见 `docs/git-历史断层.md`。**从 v1.2.85 起按「一版一提交」走**，别再攒。
+- 接手第一件事：`git log --oneline` 看是不是还在 `5826d3b`；改完按 `AGENTS.md` 的三层文档规矩写 `docs/releases/vX.Y.Z.md` + `CHANGELOG.md` 索引，**和代码同一个提交**。
 
 ### 已知欠账（不是 bug，是没做完的事）
 
@@ -276,7 +274,8 @@ Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
 | 想看什么 | 去哪 |
 | --- | --- |
 | 当前有效规则（每轮自动加载） | `AGENTS.md`（30 KB，顶部有目录表） |
-| 一版改了什么 | `CHANGELOG.md`（索引）→ `docs/releases/v*.md`（34 个） |
+| 一版改了什么 | `CHANGELOG.md`（索引，55 行覆盖 v1.0.0→v1.2.85）→ `docs/releases/v*.md`（35 个） |
+| **git 历史为什么是断的** | `docs/git-历史断层.md`（v1.1.0→v1.2.84 无提交、无源码快照、补不出来；一版一提交的规矩） |
 | 为什么这样改（根因/踩坑） | `docs/history-tasks.md`(58K)、`questlog-history.md`(14K)、`history-mini-window.md`(22K)、`history-phone-panel.md`(32K)、`history-items.md`、`history-maps-official.md`、`voice-nav-history.md`、`v1.1.54-61-mini-history.md` |
 | 证伪过的方案（别再试） | `docs/v1.2.62-svg-normalize-abandoned.md`（底图留白拉满） |
 | 用户可见说明 | `docs/README.txt`（103 KB，1246 行，是**用户手册**不是开发文档） |
@@ -291,7 +290,7 @@ Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
 ## 八、协作约定（给 agent 的硬要求）
 
 1. **改前端必须重新出包**。`app.js`/`app.css`/`index.html`/`mini.html`/`phone.html` 全是 `//go:embed`，服务端只读 embed。改完不 `.build.ps1` 就等于没改。
-2. **长文件定点 `edit`，禁止 `read → write` 全量回写**。`app.js` 6257 行、`mini_window.go` 1664 行、`phone.go` 2274 行——全量回写会截断（历史上把 850 行 md 写成 367 行且无备份）。
+2. **长文件定点 `edit`，禁止 `read → write` 全量回写**。`app.js` 6257 行、`mini_window.go` 1664 行、`phone.go` 2150 行——全量回写会截断（历史上把 850 行 md 写成 367 行且无备份）。
 3. **改 `tasks-selected.json` 前先 `Stop-Process TarkovLocalMap`**。常驻进程内存里拿着旧状态，下一拍会覆盖回去。
 4. **别整目录 `gofmt`**。根目录 `.go` 不是全量格式化后的状态，这是既有状态，整目录格式化会造出巨大 diff（`docs/releases/v1.0.0.md` 明写）。
 5. **新增 embed 文件要同步改 `main.go` 顶部 `//go:embed` 行**，否则编译报错。

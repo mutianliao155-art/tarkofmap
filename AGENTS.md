@@ -1,7 +1,7 @@
 # 塔科夫本地地图 · 项目笔记
 
 工作区：`C:\Users\XOS\Desktop\自定义\塔科夫地图`（Go + WebView2 + 静态页面）
-当前版本：**v1.2.84**（`version.go` appVersion / `versioninfo.json` / `rsrc_windows_amd64.syso` 由 `build.ps1` 统一维护，不要手改单个文件）
+当前版本：**v1.2.85**（`version.go` appVersion / `versioninfo.json` / `rsrc_windows_amd64.syso` 由 `build.ps1` 统一维护，不要手改单个文件）
 
 ## 目录（找东西从这里进）
 
@@ -23,6 +23,7 @@
 | 底图留白为什么不动它（试过按轴拉满，实测证伪） | `docs/v1.2.62-svg-normalize-abandoned.md` |
 | 官方底图按楼层拆组，为什么要切层、后缀怎么写、覆盖率判据 | `docs/history-maps-official.md` |
 | 用户可见的版本说明 | `CHANGELOG.md` |
+| **git 历史为什么是断的、能不能补** | `docs/git-历史断层.md`（v1.1.0→v1.2.84 无提交、无源码快照；一版一提交的规矩） |
 | 本次拆分前的完整原件 | `docs/archive/AGENTS-20261203-v1.1.83.md` |
 
 **新版本迭代时**：功能细节写进对应主题的 `docs/history-*.md`（在文件顶部追加一节），
