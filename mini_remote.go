@@ -44,6 +44,26 @@ type processEntry32 struct {
 	ExeFile           [260]uint16
 }
 
+// matchRemoteViewer 在给定进程名列表里找远程串流/远控客户端，返回命中的小写进程名。
+//
+// 单独抽成纯函数：没装串流软件的机器上 detectRemoteViewer 永远返回 false，
+// 「匹配规则」本身就没有任何可断言的证据。抽出来以后大小写、首尾空白、未命中
+// 都能用固定进程名集合确定性验证，而不用为了跑用例去装 ToDesk/向日葵。
+func matchRemoteViewer(names []string) (string, bool) {
+	for _, raw := range names {
+		name := strings.ToLower(strings.TrimSpace(raw))
+		if name == "" {
+			continue
+		}
+		for _, want := range remoteViewerProcesses {
+			if name == want {
+				return name, true
+			}
+		}
+	}
+	return "", false
+}
+
 // detectRemoteViewer 扫一遍进程名，认出正在跑的远程串流/远控客户端。
 func detectRemoteViewer() (string, bool) {
 	snap, _, _ := procCreateToolhelp32Snapshot.Call(th32csSnapProcess, 0)
@@ -55,18 +75,12 @@ func detectRemoteViewer() (string, bool) {
 	var pe processEntry32
 	pe.Size = uint32(unsafe.Sizeof(pe))
 	ok, _, firstErr := procProcess32FirstW.Call(snap, uintptr(unsafe.Pointer(&pe)))
-	scanned := 0
+	var names []string
 	for ok != 0 {
-		name := strings.ToLower(syscall.UTF16ToString(pe.ExeFile[:]))
-		for _, want := range remoteViewerProcesses {
-			if name == want {
-				return name, true
-			}
-		}
-		scanned++
+		names = append(names, syscall.UTF16ToString(pe.ExeFile[:]))
 		pe.Size = uint32(unsafe.Sizeof(pe))
 		ok, _, _ = procProcess32NextW.Call(snap, uintptr(unsafe.Pointer(&pe)))
 	}
-	logEvent("detectRemoteViewer: scanned=%d firstOk=%v firstErr=%v", scanned, ok, firstErr)
-	return "", false
+	logEvent("detectRemoteViewer: scanned=%d firstOk=%v firstErr=%v", len(names), ok, firstErr)
+	return matchRemoteViewer(names)
 }

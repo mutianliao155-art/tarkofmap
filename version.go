@@ -14,7 +14,7 @@ const (
 
 var (
 	// appVersion 用 var 而不是 const：要能被 -ldflags -X 覆盖。
-	appVersion = "1.2.94"
+	appVersion = "1.2.95"
 	// buildStamp 是编译时间戳，由构建命令注入；手工 go build 时就是 dev。
 	buildStamp = "dev"
 )

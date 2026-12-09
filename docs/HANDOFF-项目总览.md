@@ -2,7 +2,7 @@
 
 > 这份是**入口文件**：读完你就能跑起来、知道东西在哪、知道哪些地方一碰就坏。
 > 深一点的规则在 `AGENTS.md`（每轮自动加载），历史根因在 `docs/history-*.md`。
-> 事实基线：**2026-12-09 09:37** 实测（`go vet ./...` exit 0、`go test ./...` ok 5.295s、exe FileVersion 1.2.86）。
+> 事实基线：**2026-12-09 23:25** 实测（`go vet` 无输出、`go test` = `ok tarkovmap 5.463s` / 37 个 `*_test.go`、exe FileVersion 1.2.95、产物 23,980,032 字节、pid 7020、`/app-version` = 1.2.95）。**当前已出包版本 v1.2.95** —— 本文件写的版本号以已部署的 exe 为准。
 
 ---
 
@@ -69,35 +69,37 @@ go build -o tarkovmap.exe . ; go vet ./... ; go test ./...
 
 ## 三、代码地图
 
-根目录 `*.go` 57 个（39 个非测试 + 18 个测试），**没有子包**，全在 `package main`。
+根目录 `*.go` 85 个（48 个非测试 + 37 个测试），**没有子包**，全在 `package main`。
 按职责分五组，改东西先定位到组：
 
 ### 1) 进程与窗口（Windows 原生）
 
 | 文件 | 行数 | 干什么 |
 | --- | --- | --- |
-| `main.go` | 698 | `handler()` 组装全部路由、`main()` 解析 `--browser/--desktop/--mini/--mobile`、`//go:embed` 清单、`readCachedJSON` 缓存 |
-| `ui_windows.go` | 949 | 主窗口 WebView2 创建、单实例激活、托盘、图标、`openExternalURL`、数据目录候选 |
-| `mini_window.go` | 1664 | 小地图窗口：分层/透明/穿透/拖动/位置记忆/`WS_EX_LAYERED`、40ms 光标轮询 |
+| `main.go` | 826 | `handler()` 组装全部路由、`main()` 解析 `--browser/--desktop/--mini/--mobile`、`//go:embed` 清单、`readCachedJSON` 缓存 |
+| `ui_windows.go` | 978 | 主窗口 WebView2 创建、单实例激活、托盘、图标、`openExternalURL`、数据目录候选 |
+| `mini_window.go` | 835 | 小地图窗口：分层/透明/穿透/拖动/位置记忆/`WS_EX_LAYERED`、40ms 光标轮询 |
 | `mini_backdrop.go` | 145 | 小地图背景底图裁切与 `backdrop.jpg` |
-| `mini_remote.go` | 68 | 检测远程串流进程（GameViewer 等），命中时放弃"真透明"退回实心底 |
+| `mini_remote.go` | 96 | 检测远程串流进程（GameViewer 等），命中时放弃"真透明"退回实心底；匹配规则是纯函数 `matchRemoteViewer()` |
+| `heartbeat_windows.go` | 24 | 进程存活心跳（单实例/存活判据的 Windows 实现） |
+| `p2security.go` | 125 | 桌面管理类写操作只许回环（`desktopOnly` / `desktopOnlyHandler`）、`/open-external` 只放行 http/https（`safeExternalURL`） |
 | `winui.go` / `applog.go` / `appenv.go` / `urlfile.go` | 小 | 消息框、`app.log`、`appEnv` 包装、`url.txt` 端口记录 |
-| `gamma.go` | 382 | 显示器希玛提亮（`SetDeviceGammaRamp`），退出/启动时恢复 |
-| `hotkeys.go` | 335 | 全局快捷键（40ms `GetAsyncKeyState` 轮询，不注册系统热键） |
+| `gamma.go` | 383 | 显示器希玛提亮（`SetDeviceGammaRamp`），退出/启动时恢复 |
+| `hotkeys.go` | 387 | 全局快捷键（40ms `GetAsyncKeyState` 轮询，不注册系统热键） |
 | `follow.go` | 117 | 跟随模式判定：截图文件名里有坐标 = 在局内 |
 
 ### 2) 路由层（薄，只做参数校验与序列化）
 
 | 文件 | 行数 | 域 |
 | --- | --- | --- |
-| `routes_task.go` | 16227B | 任务/数据：`/tasks-selected` `/scan-tasks` `/task-points` `/task-needs` `/item-needs` `/quest-events` `/task-fir` `/hideout-levels` `/close-prereqs` |
-| `routes_phone.go` | 8087B | 手机面板：`/phone/*`（`snap` 是唯一抓图入口） |
-| `routes_map.go` | 8150B | 地图/定位：`/position` `/route` `/route-want` `/mini` |
-| `routes_system.go` | 9007B | 系统：`/layers` `/autoshot` `/shotclean` `/update-status` `/open-external` `/topmost` `/app-version` |
-| `routes_gamma.go` | 5133B | `/gamma` `/hotkeys` |
-| `routes_items.go` | 1571B | 只挂两个**外部图片目录**：`/item-icons/`（4992 张 webp）、`/guide-images/`（2084 张攻略图），不是嵌在 exe 里的 |
+| `routes_task.go` | 468 行 | 任务/数据：`/tasks-selected` `/scan-tasks` `/task-points` `/task-needs` `/item-needs` `/quest-events` `/task-fir` `/hideout-levels` `/close-prereqs` |
+| `routes_phone.go` | 307 行 | 手机面板：`/phone/*`（`snap` 是唯一抓图入口） |
+| `routes_map.go` | 214 行 | 地图/定位：`/position` `/route` `/route-want` `/mini` |
+| `routes_system.go` | 268 行 | 系统：`/layers` `/autoshot` `/shotclean` `/update-status` `/open-external` `/topmost` `/app-version` |
+| `routes_gamma.go` | 148 行 | `/gamma` `/hotkeys` |
+| `routes_items.go` | 37 行 | 只挂两个**外部图片目录**：`/item-icons/`（4992 张 webp）、`/guide-images/`（2084 张攻略图），不是嵌在 exe 里的 |
 
-**端点总数 50 个**（41 个无方法限定 + 9 个 `"POST /xxx"` 方法限定；另 `routes_items.go` 的 `serveImageDir` 用变量前缀注册了 `/item-icons/`、`/guide-images/` 两个静态目录，算上它们 52）。核对命令（PowerShell 也能跑）：
+**端点总数 50 个**（40 个无方法限定 + 10 个 `"POST /xxx"` 方法限定；另 `routes_items.go` 的 `serveImageDir` 用变量前缀注册了 `/item-icons/`、`/guide-images/` 两个静态目录，算上它们 52）。核对命令（PowerShell 也能跑）：
 
 ```powershell
 Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
@@ -110,40 +112,49 @@ Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
 
 | 文件 | 行数 | 一句话 | 改前必读 |
 | --- | --- | --- | --- |
-| `phone.go` | 2274 | 手机面板判定引擎（`phoneJudge` 是唯一判定源，前端只画） | `docs/history-phone-panel.md` |
-| `questlog.go` | 1028 | 日志增量解析，交任务/接任务事件 → 直接写进度 | `docs/questlog-history.md` |
-| `update.go` | 933 | 从 `json.tarkov.dev` 拉数据重生成 10 个图层 JSON | — |
-| `taskscan.go` | 780 | 截图 OCR + 任务名模糊匹配（编辑距离容差） | 本文 §六 |
+| `phone.go` + `phone_board.go` / `phone_judge.go` / `phone_snap.go` / `phone_loot.go` / `phone_items.go` / `phone_picks.go` / `phone_adb.go` | 15 + 1005/202/634/152/220/235/77 | 手机面板判定引擎（`phoneJudge` 是唯一判定源，前端只画）。v1.2.93 纯搬移拆成 7 个职责文件，**逻辑没改**，按关键词找文件再读 | `docs/history-phone-panel.md` |
+| `questlog.go` | 1161 | 日志增量解析，交任务/接任务事件 → 直接写进度 | `docs/questlog-history.md` |
+| `update.go` | 1023 | 从 `json.tarkov.dev` 拉数据重生成 10 个图层 JSON；`pickFloorImage/pickFloorKey` 的区间命中与最近中点兜底都跳过 `Low==0 && High==0` 占位层 | — |
+| `taskscan.go` | 1008 | 截图 OCR + 任务名模糊匹配（编辑距离容差） | 本文 §六 |
+| `taskscan_all.go` | 298 | 「全扫」翻页状态机（每页滚 5 格、连续两页名字集合不变就报错停） | — |
 | `raid.go` | 502 | 读游戏日志判当前地图/战局/阵营，驱动自动切图 | `docs/questlog-history.md` |
-| `autoshot.go` | 420 | 自动按截图键，键位从 `Control.ini` 读 | — |
-| `cleaner.go` + `cleaner_purge.go` | 382+67 | 截图清理；被 HIPS 拦时写 `清理截图.bat` | `AGENTS.md` §截图清理 |
+| `autoshot.go` | 479 | 自动按截图键，键位从 `Control.ini` 读 | — |
+| `cleaner.go` + `cleaner_purge.go` | 446+67 | 截图清理；被 HIPS 拦时写 `清理截图.bat` | `AGENTS.md` §截图清理 |
 | `gamma.go` / `hotkeys.go` | 见上 | — | — |
-| `questgen.go` | 323 | 代次账本（`sources`/`gens`/`cutoff`）防转生串进度 | `AGENTS.md` §代次账本 |
-| `tasksync.go` | 367 | 从勾选状态推「进行中」，`pickTaskIDs` 只返回 1 个 id | `AGENTS.md` §扫任务链路 |
-| `taskneeds.go` / `itemneeds.go` / `taskfir.go` / `hideoutlevels.go` | 337/376/142/175 | 任务要带什么、物品需求（三形状不同！）、FIR、藏身处 | `AGENTS.md` §任务物品 |
+| `questgen.go` | 431 | 代次账本（`sources`/`gens`/`cutoff`）防转生串进度 | `AGENTS.md` §代次账本 |
+| `tasksync.go` | 390 | 从勾选状态推「进行中」，`pickTaskIDs` 只返回 1 个 id | `AGENTS.md` §扫任务链路 |
+| `taskneeds.go` / `itemneeds.go` / `taskfir.go` / `hideoutlevels.go` | 389/400/174/176 | 任务要带什么、物品需求（三形状不同！）、FIR、藏身处 | `AGENTS.md` §任务物品 |
 | `taskpoints.go` | 172 | `task-points.json` 合并库的运行时读取 | `AGENTS.md` §点位渲染契约 |
 | `unlock.go` / `prereq.go` | 181/118 | 交完解锁什么、前置推理 | — |
-| `mobile.go` | 115 | 局域网多网卡监听 + token 鉴权 | — |
+| `mobile.go` | 116 | 局域网多网卡监听 + token 鉴权 | — |
 
 ### 4) 前端（全部 `//go:embed`，改完必须重新出包）
 
 | 文件 | 行数 | 说明 |
 | --- | --- | --- |
-| `app.js` | **6257** | 主页面全部逻辑。改前先 `grep -n` 定位，**别整文件读** |
+| `app.js` | **4748** | 主页面逻辑（v1.2.94 起是 4 个**按序加载**的零构建链脚本的第 1 段）。改前先 `grep -n` 定位，**别整文件读** |
+| `app-route.js` | 1348 | 第 2 段：路线/标记/登记表等 |
+| `app-mini.js` | 293 | 第 3 段：小地图壳页遥控通道 + 背景抓帧兜底（文件头注释已改为「小地图宿主与抓帧」） |
+| `app-panels.js` | 518 | 第 4 段：侧栏面板、亮度滑块（`fetch('gamma/apply')`）等 |
 | `app.css` | 796 | 主页面样式 |
-| `index.html` | 240 | 主页面骨架（侧栏 + 地图 + 任务面板三块） |
-| `items-ui.js` | 665 | 物品库 **4993 件**（`items.json.items` 键数）的跳壳页/价格/兑换（1137 条 barters）/制造（191 条 crafts） |
-| `task-tree.js` | 703 | 任务树（848 张任务卡的绝对坐标 + 117 条依赖连线 + 商人分区框，数字写死在文件头注释里） |
-| `ui-shell.js` | 短 | 侧栏页签切换（localStorage 记选择） |
-| `qr.js` | 短 | 手机连接二维码 |
+| `index.html` | 240 | 主页面骨架（侧栏 + 地图 + 任务面板三块），按上面顺序引入 4 个脚本 |
+| `items-ui.js` | 719 | 物品库 **4993 件**（`items.json.items` 键数）的跳壳页/价格/兑换（1137 条 barters）/制造（191 条 crafts） |
+| `task-tree.js` | 756 | 任务树（848 张任务卡的绝对坐标 + 117 条依赖连线 + 商人分区框，数字写死在文件头注释里） |
+| `ui-shell.js` | 46 | 侧栏页签切换（localStorage 记选择） |
+| `qr.js` | 1（单行压缩） | 手机连接二维码 |
 | `mini.html` | 272 | 小地图页面 |
 | `phone.html` | 670 | 手机面板页面（含返回栈 `backLayer()`） |
+
+**前端契约静态检查**：`python _probe/contract_check.py`（全 PASS 退出 0）。它按上面 4 段的加载顺序拼成一份再断言，
+覆盖 `mergeNearSteps` 三处调用、`layoutPlaceLabel`/`centerViewOn` 唯一、攻略卡片不挂 `pointerdown`、
+`/tasks-selected` 同发 ids+done、`EXIT_SHORT_NAMES`、三处 `scale(var(--inv,1))`、面板不自己滚、`phone.html` 只走 `__back()`。
+**改前端后先跑它再出包**，不用起 exe。
 
 **判断新脚本有没有真的加载**：看页面里某个新函数存不存在，别只看"刷新后好像变了"。服务端只读 embed、不读磁盘，浏览器强刷也没用。
 
 ### 5) 数据与生成器
 
-- 运行期**可热替换**的图层 JSON（磁盘优先、embed 兜底，`main.go:105` `loadLayerFile`）：
+- 运行期**可热替换**的图层 JSON（磁盘优先、embed 兜底，`main.go` 的 `loadLayerFile`）：
   `doors/loot/caches/spawns/switches/transits/weapons/mapinfo/extracts/task-guides/quest-locale/yx-markers/yx-tree/yx-tasks/items/keys/tasks/task-points/task-fir/task-unlock/extract-switchneed.json`
 - **只给生成器用、已不嵌二进制**：`task-steps.json`、`yx-taskpoints.json`。运行期没有任何代码读它们；**磁盘上必须留着**，删了生成器就跑不了；改它们不影响 exe 行为。
 - 运行态（程序自己读写）：`layers.json`、`tasks-selected.json`、`last-map.json`、`mini-window.json`、`gamma-state.json`、`hotkeys.json`（**当前不存在 = 全用默认键位**，改过才有这个文件）、`url.txt`、`screenshots-folder.txt`、`shotclean.json`、`autoshot.json`、`phone-token.txt`、`phone-loot.json`、`shotmarks.json`、`quest-gen.json`、`quest-sync.json`
@@ -176,9 +187,10 @@ Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
 | 场景 | 命令 |
 | --- | --- |
 | 编译 + 全部单测 | `& powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -SkipDeploy` |
-| 只跑单测 | `go test ./...`（18 个 `*_test.go` / 88 个 `Test*` 函数，覆盖 cleaner/cleaner_purge/questlog/questgen/taskscan/raid/unlock/prereq/taskfir/hideoutlevels/itemneeds/follow/phone_scan/phone_marker/mini_remote/main） |
-| 截图回放识别 | `$env:TARKOV_SHOT_DIR='D:\TarkovScreenshots'; $env:TARKOV_SHOT_GLOB='2026-11-30*00-2[78]*.png'; go test -run TestScanRealShots -v ./...`（末尾打「合计：命中 N 次 / 去重后 M 个任务」） |
-| 抓一张识别回归 | `$env:TARKOV_PHONE_SHOT='<装备界面 png>'; go test -run TestPhoneScanRealShot -v .` —— **必须走 `ocrRowsMulti`**（1.0+2.0 双档合并）；基线：`2026-12-05[17-08]…_7.01 (0).png` → 98 行 / 23 件 / 六次连跑一致 |
+| 只跑单测 | `go test -count=1 ./...`（37 个 `*_test.go` / 186 个 `Test*` 函数，覆盖 cleaner/cleaner_purge/questlog/questgen/taskscan/raid/unlock/prereq/taskfir/hideoutlevels/itemneeds/follow/phone/phone_scan/phone_marker/mini_remote/main/p2security/atomicfile/taskpoints） |
+| 前端契约（不用起 exe） | `python _probe/contract_check.py` —— 按 `app.js → app-route.js → app-mini.js → app-panels.js` 拼接后断言 10 组契约（`mergeNearSteps` 三处、唯一公式、不挂 `pointerdown`、ids+done、`--inv` 反缩放、面板不自己滚、返回栈），全 PASS 退出 0 |
+| 截图回放识别 | `$env:TARKOV_SHOT_DIR='D:\TarkovScreenshots'; $env:TARKOV_SHOT_GLOB='2026-11-30*00-2[78]*.png'; go test -run TestScanRealShots -v ./...`（不设 `TARKOV_SHOT_DIR` 或目录里没匹配图 → `t.Skip`；跑通但合计 0 命中 → 失败） |
+| 抓一张识别回归 | `$env:TARKOV_PHONE_SHOT='<装备界面 png>'; go test -run TestPhoneScanRealShot -v .` —— **必须走 `ocrRowsMulti`**（1.0+2.0 双档合并）；未设变量 → `t.Skip`（不再回落截图目录）；跑起来时断「连续两遍行数/件数/名字序列一致」+ 命中 > 0，基线图 `2026-12-05[17-08]…_7.01 (0).png` 另断 98 行 / 23 件 |
 | 单页 OCR 复核 | `$env:OCR_IMAGE='<png 绝对路径>'; $env:OCR_SCALE='1.0'; & powershell -NoProfile -ExecutionPolicy Bypass -File .\ocr.ps1` → 输出 `---TEXT---` / `---ROWS---`（`x\ty\tw\th\ttext`，坐标已除回原图） |
 | 窗口像素验证 | PowerShell `System.Drawing` `CopyFromScreen` + `GetPixel`，连拍多帧比 `distinct` |
 | 任务区块覆盖率（底图/楼层改动） | `_probe/official-svg/zonefit.html`、`zonefit-layers.html`、`zent.html` —— **不许下降** |
@@ -210,7 +222,7 @@ Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
 
 ### 3) 小地图透明（改一行就白屏或闪双层）
 
-- `miniNativeComposite = true` 是根因修复开关：跳过 `setLayeredPaintMode`/`engineLayeredFrame`。**别开回去**，开了就是「背后多一层在闪」。
+- **只剩一条合成路径**（v1.2.90 起连 `miniNativeComposite` 开关本身都删了）：全走 WebView2 原生合成 + `WS_POPUP` 无框 —— `initLayered` 只挂子类化 + 清一遍子窗底色，`applyMiniWindowState` 只切 `WS_EX_TRANSPARENT`，透明度由页面 `--map-alpha` 负责。**不要再加第二个绘制源**，也不要再手推 `PrintWindow → UpdateLayeredWindow`（历史根因：「背后多一层在闪」）。
 - 透明是 `mini.html` 的 `#inner` 整块 `opacity:var(--map-alpha,1)`，只调面板底色 rgba 不够（线条文字仍 100%）。
 - 起子进程时**不能**设 `SysProcAttr{HideWindow: true}` / `CREATE_NO_WINDOW` —— 子进程会白屏（DOM 正常、尺寸正常、就是不画）。
 - 「居中到某个点」**只许走 `centerViewOn(u, v, zMin)`**（v1.2.71 收口）。u/v 是相对**底图内容**的比例，系数用 `mapEl.offsetWidth/offsetHeight`，中心用 `screenEl.clientWidth/Height`。别再写第二份（海关放大 7 倍曾偏出 1900px）。
@@ -250,23 +262,23 @@ Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
 
 | 项 | 值 |
 | --- | --- |
-| 版本 | **v1.2.86**（`version.go:17`，`versioninfo.json`，exe 属性三处一致） |
-| exe | `TarkovLocalMap.exe` 23.12 MB（24,244,736 字节），mtime 2026-12-09 09:33:02 |
-| 单测 | `go vet ./...` exit 0；`go test ./...` → `ok tarkovmap 5.509s`（构建时）/ `5.295s`（独立复跑） |
-| 端点 | 50 个唯一路径（41 全方法 + 9 个 `POST /x` 限定）+ 2 个外部图片目录（`/item-icons/`、`/guide-images/`） |
-| 数据规模 | 15 张 svg 底图（`maps.json` 30 条 = 15 张图 × 昼夜/活动别名）、`maps/` 35 个文件（15 svg + 20 张楼层 png）、攻略图 2084、物品图标 4992、语音 296 段 ogg（+`pack.json`）、点位 682 |
-| 任务库 | `tasks.json` **719 条任务**、354 KB；`yx-tasks.json` 1.3 MB（任务树 848 卡）；`items.json` **4993 件物品** / 47 分类 / 116 藏身处物品，4.5 MB |
-| 工作区体积 | **1.29 GB**（1321.80 MB），其中 `.build` 761.71 MB（`.build\gocache` **384.68 MB**） |
-| 进程 | v1.2.86 部署后 pid 9696 在跑（2026-12-09 09:36 起），`127.0.0.1:8787` LISTENING，`/app-version` 返回 `1.2.86` |
+| 版本 | **v1.2.94**（`version.go` 的 `appVersion`，`versioninfo.json`，exe 属性三处一致）。**下一个版本 v1.2.95 尚未出包** |
+| exe | `TarkovLocalMap.exe` 23.98 MB（23,978,496 字节），mtime 2026-12-09 23:08:42 |
+| 单测 | `go vet .` exit 0；`go test -count=1 ./...` → `ok tarkovmap 4.716s`（37 个测试文件 / 186 个 `Test*`） |
+| 端点 | 50 个唯一路径（40 全方法 + 10 个 `POST /x` 限定）+ 2 个外部图片目录（`/item-icons/`、`/guide-images/`） |
+| 数据规模 | `maps.json` 30 条（15 张图 × 昼夜/活动别名）、`maps/` 35 个文件（15 svg + 20 张楼层 png）、攻略图 2084、物品图标 4992、语音 296 段 ogg（+`pack.json`）、点位 682（`task-points.json` 14 张图 / 246 个任务） |
+| 任务库 | `tasks.json` **502 条任务**；`yx-tasks.json` 1.3 MB（任务树 848 卡）；`items.json` **4993 件物品** / 4.29 MB |
+| 工作区体积 | **1.56 GB**（1560.49 MB），其中 `.build` 1212.15 MB（`.build\gocache` **839.65 MB**） |
+| 进程 | v1.2.94 已出包部署（exe mtime 23:08）。**本单不出包**，进程是否在跑请在出包单确认（`127.0.0.1:8787` + `/app-version`） |
 
 ### 仓库状态：**已提交（2026-12-09），历史断层仍在，但已按「一版一提交」走**
 
-- 分支 `master`，**7 个提交**。代码快照在 `5826d3b`，v1.2.85 文档在 `ca46203`，
-  v1.2.86（四项优化 + 测试 + 版本三件套 + 文档）在最新一个提交。
+- 分支 `master`，**16 个提交**。代码快照在 `5826d3b`，之后每个版本一个提交，最新是
+  `e60414f v1.2.94: Batch 4.4b —— 将 app.js 保序拆分为 4 个零构建链脚本`。
   tag 只有 `v1.0.0` —— **v1.2.85 之后才开始一版一提交，之前没有 tag 也不要补造**。
 - `5826d3b` 提交 `557 files changed, 33004 insertions(+), 1152 deletions(-)`，暂存 14.56 MB。
 - **9 个运行态文件已 `rm --cached` 解除追踪**（磁盘文件全部保留）：`phone-token.txt` `url.txt` `screenshots-folder.txt` `last-map.json` `layers.json` `tasks-selected.json` `autoshot.json` `shotclean.json` `shotmarks.json`（`.gitignore` 已同步补齐运行态、`/*ata/` 与 HIPS 兜底脚本）。
-- `third_party/` 已入库（`go.mod` 的 `replace` 指过去，缺了编译不过）；`voice/`（297 个 ogg）、`maps-official/`（10 文件 1.38 MB）、`docs/`、`tools/` 一并入库。
+- `third_party/` 已入库（`go.mod` 的 `replace` 指过去，缺了编译不过）；`voice/`（296 个 ogg）、`maps-official/`（10 文件 1.38 MB）、`docs/`、`tools/` 一并入库。
 - **⚠️ 历史断层**：v1.1.0 → v1.2.84 的全部工作**只在 `5826d3b` 这一个提交里**，逐版本 diff 不存在、也补不出来
   （`backup/` 只有剥了符号的 exe，磁盘无源码归档，`git fsck` 无悬空 commit）。
   详见 `docs/git-历史断层.md`。**从 v1.2.85 起按「一版一提交」走**，别再攒。
@@ -276,16 +288,16 @@ Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
 
 | 项 | 说明 | 建议动作 |
 | --- | --- | --- |
-| `.build\gocache` 定期清理 | 当前 384.68 MB（2026-12-09 09:37 实测，早上刚从 7.9 GB 清过一次，本版两次出包又涨回来），持续构建还会涨 | 长到 GB 级时按 `AGENTS.md` §目录约定的命令清（`GOCACHE`/`GOROOT` **必须是 Windows 路径**，MSYS 的 `/c/...` 会报 `cannot find GOROOT`） |
-| `tasks-selected.json` 备份 10 份 | `.bak` 已被 `.gitignore` 覆盖，但堆在根目录 | 可清 |
-| `app.log` 169 KB 持续增长 | 每分钟 `alive` + `task sync` 心跳 | 已有轮转逻辑，不用管 |
+| `.build\gocache` 定期清理 | 当前 839.65 MB（2026-12-09 23:18 实测），持续构建还会涨 | 长到 GB 级时按 `AGENTS.md` §目录约定的命令清（`GOCACHE`/`GOROOT` **必须是 Windows 路径**，MSYS 的 `/c/...` 会报 `cannot find GOROOT`） |
+| `app.log` 232 KB 持续增长 | 每分钟 `alive` + `task sync` 心跳 | 已有轮转逻辑，不用管 |
 
 ### 文档地图（接手别重复劳动）
 
 | 想看什么 | 去哪 |
 | --- | --- |
-| 当前有效规则（每轮自动加载） | `AGENTS.md`（30 KB，顶部有目录表） |
-| 一版改了什么 | `CHANGELOG.md`（索引，55 行覆盖 v1.0.0→v1.2.85）→ `docs/releases/v*.md`（35 个） |
+| 当前有效规则（每轮自动加载） | `AGENTS.md`（约 32 KB，顶部有目录表） |
+| 一版改了什么 | `CHANGELOG.md`（索引，94 行覆盖 v1.0.0→v1.2.94）→ `docs/releases/v*.md`（45 个） |
+| 前端契约怎么快速核对 | `_probe/contract_check.py`（`python _probe/contract_check.py`，全 PASS 退出 0） |
 | **git 历史为什么是断的** | `docs/git-历史断层.md`（v1.1.0→v1.2.84 无提交、无源码快照、补不出来；一版一提交的规矩） |
 | 为什么这样改（根因/踩坑） | `docs/history-tasks.md`(58K)、`questlog-history.md`(14K)、`history-mini-window.md`(22K)、`history-phone-panel.md`(32K)、`history-items.md`、`history-maps-official.md`、`voice-nav-history.md`、`v1.1.54-61-mini-history.md` |
 | 证伪过的方案（别再试） | `docs/v1.2.62-svg-normalize-abandoned.md`（底图留白拉满） |
@@ -293,15 +305,15 @@ Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
 | 拆分前的完整原件 | `docs/archive/AGENTS-20261203-v1.1.83.md` |
 
 > **`docs/HANDOFF-任务步骤连线.md` 已过期**：它列的「没做完的三件」（圆圈内改任务首字、连线默认隐藏、连线加箭头）**现在都已实现** ——
-> `app.js:945 stepNode()` 有 `heads`/`stepLabels` 首字逻辑（撞名升两字再退单字）；`app.css:617-622` 里 `.s-route`/`.s-arrow` 默认 `opacity:0`，`.lit … .hi` 才亮；
-> `app.js:1169` 生成 `polygon.s-arrow`、`placeArrow()` 按 `poiPer()/view.z` 缩放。`docs/releases/v1.0.0.md:30-31` 也把这三条写成了已完成能力。
+> `app.js` 的 `stepNode()` 有 `heads`/`stepLabels` 首字逻辑（撞名升两字再退单字）；`app.css` 里 `.s-route`/`.s-arrow` 默认 `opacity:0`，`.lit … .hi` 才亮；
+> `renderDots()` 生成 `polygon.s-arrow`、`placeArrow()` 按 `poiPer()/view.z` 缩放。`docs/releases/v1.0.0.md:30-31` 也把这三条写成了已完成能力。
 
 ---
 
 ## 八、协作约定（给 agent 的硬要求）
 
 1. **改前端必须重新出包**。`app.js`/`app.css`/`index.html`/`mini.html`/`phone.html` 全是 `//go:embed`，服务端只读 embed。改完不 `.build.ps1` 就等于没改。
-2. **长文件定点 `edit`，禁止 `read → write` 全量回写**。`app.js` 6257 行、`mini_window.go` 1664 行、`phone.go` 2150 行——全量回写会截断（历史上把 850 行 md 写成 367 行且无备份）。
+2. **长文件定点 `edit`，禁止 `read → write` 全量回写**。`app.js` 4748 行、`app-route.js` 1348 行、`mini_window.go` 835 行、`questlog.go` 1161 行、`phone_board.go` 1005 行（`phone.go` 已拆成 7 个文件）——全量回写会截断（历史上把 850 行 md 写成 367 行且无备份）。
 3. **改 `tasks-selected.json` 前先 `Stop-Process TarkovLocalMap`**。常驻进程内存里拿着旧状态，下一拍会覆盖回去。
 4. **别整目录 `gofmt`**。根目录 `.go` 不是全量格式化后的状态，这是既有状态，整目录格式化会造出巨大 diff（`docs/releases/v1.0.0.md` 明写）。
 5. **新增 embed 文件要同步改 `main.go` 顶部 `//go:embed` 行**，否则编译报错。
@@ -333,7 +345,7 @@ Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
 ### A. 改前端行为（`app.js` / `app.css` / `*.html`）
 
 ```
-1. grep -n '<函数名或元素 id>' app.js        # 定位，别整文件读（6257 行）
+1. grep -n '<函数名或元素 id>' app.js        # 定位，别整文件读（4748 行；其它三段 app-route/app-mini/app-panels.js）
 2. 定点 edit
 3. powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Bump patch
 4. 起程序 → 打开 127.0.0.1:8787 → 在 Console 里确认新函数/新元素真的存在
@@ -353,7 +365,7 @@ Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
 
 ```
 1. go vet . && go test ./...（用 .build\go\bin\go.exe 或 D:\dsh-tmp\goroot\go\bin\go.exe）
-2. 补/改对应 *_test.go（18 个测试文件、88 个 Test 函数）
+2. 补/改对应 *_test.go（37 个测试文件、186 个 Test 函数）
 3. .\build.ps1 -Bump patch 出包（自检会验 Subsystem=2 与 FileVersion）
 4. 看 app.log 最后几行确认起来了
 ```

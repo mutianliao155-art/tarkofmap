@@ -418,6 +418,35 @@ func insideBase(u, v float64) bool {
 	return u >= -0.08 && u <= 1.08 && v >= -0.08 && v <= 1.08
 }
 
+// nearestFloor 是「没有楼层命中区间」时的兜底：取中点离 y 最近的一层。
+//
+// 跳过 Low == 0 && High == 0 的占位层（与上面区间命中循环同一个判据）：这类楼层
+// 只是「这张图有这么一层」的占位，没有真实高度；把它们算进「最近中点」会在
+// y 远离所有真实层时选中占位层，前端于是切到一张并不存在的楼层底图。
+// 整张图的楼层全是占位层时退回全量遍历 —— 没有真实高度可依时仍要选一层，行为与旧版一致。
+func nearestFloor(floors []Projection, y float64) Projection {
+	best, bestDist := floors[0], math.Inf(1)
+	real := 0
+	for _, f := range floors {
+		if f.Low == 0 && f.High == 0 {
+			continue
+		}
+		real++
+		if d := math.Abs((f.Low+f.High)/2 - y); d < bestDist {
+			best, bestDist = f, d
+		}
+	}
+	if real > 0 {
+		return best
+	}
+	for _, f := range floors {
+		if d := math.Abs((f.Low+f.High)/2 - y); d < bestDist {
+			best, bestDist = f, d
+		}
+	}
+	return best
+}
+
 // pickFloorImage 只取底图文件路径（任务区块用，不含工厂那种 #分组 后缀）。
 func pickFloorImage(m Map, y float64) string {
 	if len(m.Floors) == 0 {
@@ -431,15 +460,7 @@ func pickFloorImage(m Map, y float64) string {
 			return f.Image
 		}
 	}
-	best := m.Floors[0]
-	bestDist := math.Inf(1)
-	for _, f := range m.Floors {
-		mid := (f.Low + f.High) / 2
-		if d := math.Abs(mid - y); d < bestDist {
-			best, bestDist = f, d
-		}
-	}
-	return best.Image
+	return nearestFloor(m.Floors, y).Image
 }
 
 func pickFloorKey(m Map, y float64) string {
@@ -454,15 +475,7 @@ func pickFloorKey(m Map, y float64) string {
 			return floorKey(f)
 		}
 	}
-	best := m.Floors[0]
-	bestDist := math.Inf(1)
-	for _, f := range m.Floors {
-		mid := (f.Low + f.High) / 2
-		if d := math.Abs(mid - y); d < bestDist {
-			best, bestDist = f, d
-		}
-	}
-	return floorKey(best)
+	return floorKey(nearestFloor(m.Floors, y))
 }
 
 // roundTo 按十进制四舍六入五取偶（和 Python 的 round 一致），

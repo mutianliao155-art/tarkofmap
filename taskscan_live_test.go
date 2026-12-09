@@ -31,7 +31,7 @@ func TestScanRealShots(t *testing.T) {
 		t.Fatalf("通配符不对：%v", err)
 	}
 	if len(files) == 0 {
-		t.Fatalf("没找到截图：%s", filepath.Join(dir, pattern))
+		t.Skipf("没找到截图（目录不存在或不匹配）：%s", filepath.Join(dir, pattern))
 	}
 	names := taskNames(".")
 	if len(names) == 0 {
@@ -61,4 +61,10 @@ func TestScanRealShots(t *testing.T) {
 		}
 	}
 	t.Logf("合计：命中 %d 次 / 去重后 %d 个任务 / 未认出行 %d 条", found, len(union), unknownAll)
+	// 下限断言：这一条是「扫任务」的回归基线。给了真实截图、OCR 也跑通了，
+	// 却一条任务都没认出来 —— 那是匹配器/行聚合整条链路崩了（典型：OCR 全是空行、
+	// 任务名全落进 unknown），绝不能只打一行 log 就绿灯。
+	if found == 0 {
+		t.Fatalf("%d 张截图里一条任务都没认出来（未认出行 %d 条）：匹配链路坏了，先看上面每张的「未认出行」", len(files), unknownAll)
+	}
 }

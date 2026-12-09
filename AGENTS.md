@@ -1,7 +1,7 @@
 # 塔科夫本地地图 · 项目笔记
 
 工作区：`C:\Users\XOS\Desktop\自定义\塔科夫地图`（Go + WebView2 + 静态页面）
-当前版本：**v1.2.94**（`version.go` appVersion / `versioninfo.json` / `rsrc_windows_amd64.syso` 由 `build.ps1` 统一维护，不要手改单个文件）
+当前版本：**v1.2.95**（`version.go` appVersion / `versioninfo.json` / `rsrc_windows_amd64.syso` 由 `build.ps1` 统一维护，不要手改单个文件）
 
 ## 目录（找东西从这里进）
 
@@ -62,15 +62,24 @@ v1.0.4 修掉的三条**静默丢行**：
 
 ## 验证手段
 
-- 截图回放：`taskscan_live_test.go` 的 `TestScanRealShots`，环境变量 `TARKOV_SHOT_DIR`（默认 `D:\TarkovScreenshots`）、`TARKOV_SHOT_GLOB`。
+- 截图回放：`taskscan_live_test.go` 的 `TestScanRealShots`，环境变量 `TARKOV_SHOT_DIR`（**必须显式设置**，
+  没设或目录里没匹配图就 `t.Skip`）、`TARKOV_SHOT_GLOB`。
   `filepath.Glob` 里 `[` 必须配对，写 `[00-2*.png` 会 `syntax error in pattern`；用 `2026-11-30*00-2[78]*.png` 这种。
-  `go test -run TestScanRealShots -v ./...`，末尾打「合计：命中 N 次 / 去重后 M 个任务」。
+  `go test -run TestScanRealShots -v ./...`，末尾打「合计：命中 N 次 / 去重后 M 个任务」；
+  合计命中 0 条直接失败（OCR 跑通却一条没认出来 = 匹配链路坏了，不许绿灯）。
 - 单页 OCR 复核：`ocr.ps1`（Windows.Media.Ocr），`$env:OCR_IMAGE=<png 绝对路径>; $env:OCR_SCALE="1.0"; & powershell -NoProfile -ExecutionPolicy Bypass -File .\ocr.ps1`，输出 `---TEXT---` / `---ROWS---`（`x\ty\tw\th\ttext`，坐标已按 Scale 除回原图）。
 - 窗口像素验证：PowerShell `System.Drawing` `CopyFromScreen` + `GetPixel`，连拍多帧比 `distinct`。
 - 「抓一张」识别回归：`$env:TARKOV_PHONE_SHOT='<装备界面 png>'; go test -run TestPhoneScanRealShot -v .`。
   **必须走 `ocrRowsMulti`**（1.0 + 2.0 两档合并），单跑 1.0 与手机上看到的不是同一套结果。
   基线：`2026-12-05[17-08]…_7.01 (0).png` → 98 行 / 命中 23 件 / 六次连跑一致。改匹配器先跑这条，
   数字变小说明丢件、变大要逐条核（`phoneLootRow.Text` 会带出认的那行原文）。
+  未设 `TARKOV_PHONE_SHOT` 就 `t.Skip`（不再自动回落截图目录）；跑起来时先断「连续两遍行数/件数/名字序列一致」，
+  再断命中件数 > 0，基线图另断 98/23。
+- **前端契约静态检查**：`python _probe/contract_check.py`（全 PASS 退出 0，不用起 exe）。
+  它按 `app.js → app-route.js → app-mini.js → app-panels.js` 的加载顺序拼成一份再断言：
+  `mergeNearSteps` 三处调用、`layoutPlaceLabel`/`centerViewOn` 各自唯一、`revealTaskCard` 不挂
+  `pointerdown`、`/tasks-selected` 同时发 ids+done、`EXIT_SHORT_NAMES`、`.qpin/.exit/.kdoor` 的
+  `scale(var(--inv,1))`、面板不自己滚、`phone.html` 只走 `__back()`。**改前端后先跑它再出包。**
 
 ## 任务点位渲染契约（v1.2.43 起）
 
@@ -112,7 +121,7 @@ v1.0.4 修掉的三条**静默丢行**：
 - **带 `--inv` 的标记要同构**：`app.css` 里 `.qpin` / `.exit` / `.kdoor` 三者都必须写
   `translate(-50%,-50%) scale(var(--inv,1))`。少写 `scale` 就会随地图放大变成巨圆。
 - **静态资源改完必须重新出包**：`app.js` / `app.css` / `index.html` 都是 `//go:embed`
-  （`main.go:22`），服务端只读 embed、不读磁盘，浏览器强刷也没用。判断新脚本有没有真的加载，
+  （`main.go` 顶部那组 `//go:embed` 清单），服务端只读 embed、不读磁盘，浏览器强刷也没用。判断新脚本有没有真的加载，
   看页面里某个新函数存不存在，别只看「刷新后好像变了」（本机没有 `node`，不能 `node --check`）。
 
 ## 地名文字层（v1.2.53 起）
@@ -320,13 +329,13 @@ export GOROOT='C:\Users\XOS\Desktop\自定义\塔科夫地图\.build\go'
 ```
 
 **别删根目录的磁盘 JSON**：`loadLayerFile` / `loadKeys` / `loadTasks` 都是
-**磁盘优先、embed 兜底**（`main.go:105`），所以下面这些是**可热替换的覆盖层**，
+**磁盘优先、embed 兜底**（`main.go` 的 `loadLayerFile`），所以下面这些是**可热替换的覆盖层**，
 删了会悄悄退回二进制里的旧数据：
 
 - 图层：`doors.json`、`loot.json`、`caches.json`、`spawns.json`、`switches.json`、`transits.json`、
   `weapons.json`、`mapinfo.json`、`extracts.json`、`task-guides.json`、`quest-locale.json`、
   `yx-markers.json`、`yx-tree.json`、`yx-tasks.json`、
-  `items.json`、`keys.json`、`tasks.json`（`routes_task.go:25` 是白名单）
+  `items.json`、`keys.json`、`tasks.json`（`registerTaskRoutes` 里 `serveJSONWithETag` 的白名单循环）
 - **只给生成器用、已不嵌二进制**：`task-steps.json`、`yx-taskpoints.json`。运行期没有任何代码读它们
   （`git grep` 只有 `tools/gen_point_merge.py` 在读），v1.2.60 起从 `//go:embed` 和图层白名单里摘掉，
   省 302 KB。**磁盘上必须留着**，删了生成器就跑不了；但改它们不会影响 exe 行为。

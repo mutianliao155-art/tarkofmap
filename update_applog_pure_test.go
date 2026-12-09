@@ -121,6 +121,47 @@ func TestPickFloorKeyKeepsGroupSuffix(t *testing.T) {
 	}
 }
 
+// TestPickFloorSkipsZeroPlaceholder 锁兜底路径的同一判据：`Low==0 && High==0` 是占位层，
+// 「最近中点」也不能选它 —— 否则高度远离所有真实层时前端会切到一张并不存在的楼层底图。
+// 这里的真实层中点（3 / 5）都比占位层中点（0）离 y=-1 更远，旧实现必然返回占位层。
+func TestPickFloorSkipsZeroPlaceholder(t *testing.T) {
+	m := Map{
+		Projection: Projection{Image: "maps/Lab.svg"},
+		Floors: []Projection{
+			{Image: "second.png", Group: "Second", Low: 2, High: 4},
+			{Image: "placeholder.png", Group: "Placeholder", Low: 0, High: 0},
+			{Image: "third.png", Group: "Third", Low: 4, High: 6},
+		},
+	}
+	// y=-1：所有真实区间都不命中（-1 < 2）。占位层中点 0 距 1，Second 中点 3 距 4。
+	if got := pickFloorImage(m, -1); got != "second.png" {
+		t.Errorf("兜底时不该选 0/0 占位层：pickFloorImage(-1) = %q，want second.png", got)
+	}
+	if got := pickFloorKey(m, -1); got != "second.png#Second" {
+		t.Errorf("兜底时不该选 0/0 占位层：pickFloorKey(-1) = %q，want second.png#Second", got)
+	}
+	// y=100：高过所有真实层，最近真实层是 Third（中点 5）。
+	if got := pickFloorImage(m, 100); got != "third.png" {
+		t.Errorf("高过所有层时应取最近真实层 third.png，实际 %q", got)
+	}
+	if got := pickFloorKey(m, 100); got != "third.png#Third" {
+		t.Errorf("高过所有层时应取最近真实层 third.png#Third，实际 %q", got)
+	}
+
+	// 整张图的楼层全是 0/0 占位层：没有真实高度可依，兜底行为与旧版一致（取第一层），
+	// 不允许因为「全跳过」而返回空串/空路径。
+	allPlaceholder := Map{
+		Projection: Projection{Image: "a.png"},
+		Floors:     []Projection{{Image: "a.png"}, {Image: "b.png"}},
+	}
+	if got := pickFloorImage(allPlaceholder, 42); got != "a.png" {
+		t.Errorf("全是占位层时应保持旧兜底（第一层 a.png），实际 %q", got)
+	}
+	if got := pickFloorKey(allPlaceholder, 42); got != "a.png" {
+		t.Errorf("全是占位层时应保持旧兜底（第一层 a.png），实际 %q", got)
+	}
+}
+
 // pureTaskPointsFixture 手搓一份合并库：bigmap 4 点、factory 1 点，覆盖两张图两个任务。
 func pureTaskPointsFixture() *taskPoints {
 	return &taskPoints{
