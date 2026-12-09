@@ -317,7 +317,7 @@ func phoneJudge(tf *tasksFile, state taskState, id, name string) phoneLootRow {
 
 	// 2) 藏身处要（只算已经建到的等级）
 	var houseText string
-	if idx := loadItemNeeds("."); idx != nil && itemID != "" {
+	if idx := loadItemNeeds(exeFolder); idx != nil && itemID != "" {
 		needs := filterHideoutNeeds(idx.HouseRaw[itemID], loadHideoutLevels())
 		total, parts := 0, []string{}
 		for _, h := range needs {
@@ -1334,15 +1334,38 @@ func phoneGuideImgs(urls []string) []string {
 	return out
 }
 
+// phoneTasksStore 缓存 parsePhoneTasks 的结果。
+//
+// 为什么值得缓存：tasks.json 354 KB / 719 条任务，json.Unmarshal 一次几十毫秒；
+// 而 /phone/board、/phone/snap、/phone/find 每次请求都要一份 *tasksFile，
+// 手机端 3 秒一轮就是每 3 秒解一遍。这里照 taskpoints.go 的做法按 sourceStamp 判重：
+// 指纹一样就直接返回同一个指针，磁盘上 tasks.json 被热替换了指纹就变、自动重解。
+//
+// **返回的 *tasksFile 只读，调用方不许改**：目前三处用法都是 range tf.Tasks 只取
+// ID / Name / Maps / Objectives（phoneJudge 建 nameOf、buildPhoneBoard 找本图任务），
+// 没有一处写入。共享同一份对象因此是安全的；要加写操作必须先深拷贝。
+var phoneTasksStore struct {
+	sync.Mutex
+	file  *tasksFile
+	stamp string
+}
+
 func parsePhoneTasks() *tasksFile {
 	raw := loadTasks(exeFolder)
 	if len(raw) == 0 {
 		return nil
 	}
+	stamp := sourceStamp(raw)
+	phoneTasksStore.Lock()
+	defer phoneTasksStore.Unlock()
+	if phoneTasksStore.file != nil && phoneTasksStore.stamp == stamp {
+		return phoneTasksStore.file
+	}
 	var file tasksFile
 	if json.Unmarshal(raw, &file) != nil {
 		return nil
 	}
+	phoneTasksStore.file, phoneTasksStore.stamp = &file, stamp
 	return &file
 }
 
@@ -2242,7 +2265,7 @@ func buildPhonePicks(mapID string, needSeen map[string]*phoneNeed) []phonePick {
 
 	// 1) 藏身处缺的：只算「下一个要升的等级」。
 	// 同一个设施有 2/3/4 级时不能全加起来（电线会算成 124 件），只取最低那一级。
-	in := loadItemNeeds(".")
+	in := loadItemNeeds(exeFolder)
 	levels := loadHideoutLevels()
 	if in != nil {
 		type houseRow struct {

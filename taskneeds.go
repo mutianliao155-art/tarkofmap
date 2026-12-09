@@ -308,7 +308,7 @@ func taskNeedsOf(taskID, name string) taskNeedSet {
 	// 藏身处需求走 itemneeds 已经建好的索引（它从 items.json 的 hideout 表算的），
 	// 这里只按物品 id 查一次，不重复解析 —— 那张表是「物品→{tot,src:[{st,lv,c}]}」。
 	// 玩家设过藏身处等级时只算「已经建到的那几级」，否则全量（老行为）。
-	house := loadItemNeeds(".")
+	house := loadItemNeeds(exeFolder)
 	levels := loadHideoutLevels()
 	set.HideoutFiltered = hideoutFilterOn(levels)
 	for _, it := range m {

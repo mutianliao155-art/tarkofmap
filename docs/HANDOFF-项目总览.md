@@ -2,7 +2,7 @@
 
 > 这份是**入口文件**：读完你就能跑起来、知道东西在哪、知道哪些地方一碰就坏。
 > 深一点的规则在 `AGENTS.md`（每轮自动加载），历史根因在 `docs/history-*.md`。
-> 事实基线：**2026-12-09 01:53** 实测（`go vet` exit 0、`go test ./...` ok 4.618s、exe FileVersion 1.2.84）。
+> 事实基线：**2026-12-09 09:37** 实测（`go vet ./...` exit 0、`go test ./...` ok 5.295s、exe FileVersion 1.2.86）。
 
 ---
 
@@ -187,7 +187,7 @@ Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
 
 ---
 
-## 六、五个「一碰就静默坏」的区域
+## 六、六个「一碰就静默坏」的区域
 
 按危险度排序。**这些区域的规则不要"优化"，先读 `AGENTS.md` 对应小节再动手。**
 
@@ -231,6 +231,17 @@ Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
 - 本机 WebView2 视口 3378×1361 CSS px（300% DPI），默认滚条只有 4px CSS（≈1.3 物理像素）、颜色和 `#0d171c` 同族 —— 已加宽到 10px 换对比色 `#3d6f80`。
 - 打开攻略卡片要 `revealTaskCard()`：**装得下对齐底部、比视口高才对齐顶部**；用 `requestAnimationFrame` 追 1.5 秒 + `ResizeObserver` 兜底（高度会变两次：物品 chip 插入 + 攻略图懒加载）；放手只认 `wheel`/`touchstart`/`keydown`，**不许挂 `pointerdown`**、**不许拿「scrollTop 和我要的值不一样」当用户接管判据**（按钮 click 后浏览器自己会滚，第一帧就自我取消，v1.2.79/1.2.80 都栽在这）。
 
+### 6) 缓存与落盘（v1.2.86 新增：缓存命中条件写错 = 缓存白写）
+
+这一类的共同点：**功能看起来在、也不报错，但从来没起作用**。改动时先问「这条判据在什么输入下会短路」。
+
+- **缓存命中条件里的「非空判断」经常是 bug 本身**。`/phone/board` 原写法 `if key != "" && …`，而手机默认每 3 秒请求**不带参数**（`mapID == ""`），于是默认模式永远穿透 —— 缓存写了白写，每 3 秒重解析 `tasks/items/guides` 三份大 JSON。v1.2.86 抽出 `phoneBoardCacheHit(key, now)` 修掉。**新加缓存时，先写一条「空 key 也要命中」的用例**，否则下一版又会有人"顺手"把它加回去。
+- **状态一变必须立刻失效**，不能只靠 TTL。交了任务 / 勾了已带上 / 抓了一张图之后等 3 秒，用户会以为没生效再点一次。`invalidatePhoneBoardCache()` 挂在 5 处写路径（`/tasks-selected`、`/close-prereqs`、`/phone/loot`、`/phone/snap`、`questlog` 两处）。**新加写路径时记得挂上**，漏了就是"改了看不到"。
+- **解析大 JSON 要按 `sourceStamp(raw)` 判重缓存**（`taskpoints.go` / `questlog.go` / `phone.go` 三处同一套）。指纹一样就返回同一指针，磁盘热替换自动失效。**契约：返回的 `*tasksFile` 只读**，要加写操作必须先深拷贝。
+- **配置落盘一律 `writeFileAtomic()`，不许裸 `os.WriteFile`**。`os.WriteFile` 是「打开（截断）→ 写」，中途崩了/断电/被杀进程就剩半截 JSON；而这些文件**全是启动时直接读的**，解析失败一律**静默退回默认值** —— 用户看到的是「我的进度没了」「图层开关全复原了」，没有任何报错。`rename` 同卷原子，读的人只会看到旧版或新版。
+- **`"."` 不是程序目录**。`loadLayerFile` / `loadTasks` / `loadKeys` / `loadItemNeeds` 都是「磁盘优先、embed 兜底」，传 `"."` 拿到的是**进程当前工作目录** —— 从快捷方式 / 计划任务 / 别的目录启动时读不到磁盘覆盖层，只能吃 embed 里的旧数据。一律传 `exeFolder`（v1.2.85 修了 4 处、v1.2.86 又修了 5 处，说明这类容易反复出现）。
+- **后台初始化要在读接口里补一次同步调用**。`main.go` 是 `go loadItemNeeds(exeFolder)`，启动后头几百毫秒里前端来拉 `/item-needs` 会拿到 nil → 回空列表 → 页面「所有物品都没有需求」，不报错也不自愈。handler 里在取 rows 之前补 `loadItemNeeds(exeFolder)`（内部 `sync.Once`，重复调零开销）。
+
 ---
 
 ## 七、当前状态（2026-12-09 实测）
@@ -239,35 +250,35 @@ Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
 
 | 项 | 值 |
 | --- | --- |
-| 版本 | **v1.2.85**（`version.go:17`，`versioninfo.json`，exe 属性三处一致） |
-| exe | `TarkovLocalMap.exe` 23.12 MB，mtime 2026-12-08 13:23:02 |
-| 单测 | `go vet .` exit 0；`go test ./...` → `ok tarkovmap 4.618s` |
+| 版本 | **v1.2.86**（`version.go:17`，`versioninfo.json`，exe 属性三处一致） |
+| exe | `TarkovLocalMap.exe` 23.12 MB（24,244,736 字节），mtime 2026-12-09 09:33:02 |
+| 单测 | `go vet ./...` exit 0；`go test ./...` → `ok tarkovmap 5.509s`（构建时）/ `5.295s`（独立复跑） |
 | 端点 | 50 个唯一路径（41 全方法 + 9 个 `POST /x` 限定）+ 2 个外部图片目录（`/item-icons/`、`/guide-images/`） |
 | 数据规模 | 15 张 svg 底图（`maps.json` 30 条 = 15 张图 × 昼夜/活动别名）、`maps/` 35 个文件（15 svg + 20 张楼层 png）、攻略图 2084、物品图标 4992、语音 296 段 ogg（+`pack.json`）、点位 682 |
 | 任务库 | `tasks.json` **719 条任务**、354 KB；`yx-tasks.json` 1.3 MB（任务树 848 卡）；`items.json` **4993 件物品** / 47 分类 / 116 藏身处物品，4.5 MB |
-| 工作区体积 | **8.9 GB**，其中 `.build\gocache` **7.9 GB** |
-| 进程 | v1.2.85 部署后 pid 26392 在跑（2026-12-09 08:50 起），`127.0.0.1:8787` LISTENING，`/app-version` 返回 `1.2.85` |
+| 工作区体积 | **1.29 GB**（1321.80 MB），其中 `.build` 761.71 MB（`.build\gocache` **384.68 MB**） |
+| 进程 | v1.2.86 部署后 pid 9696 在跑（2026-12-09 09:36 起），`127.0.0.1:8787` LISTENING，`/app-version` 返回 `1.2.86` |
 
-### 仓库状态：**已提交（2026-12-09），但历史是断的**
+### 仓库状态：**已提交（2026-12-09），历史断层仍在，但已按「一版一提交」走**
 
-- 分支 `master`，**5 个提交**，HEAD `5826d3b`（2026-12-09，`chore: build v1.2.85 and snapshot current workspace`）。tag 只有 `v1.0.0`。
-- 该提交 `557 files changed, 33004 insertions(+), 1152 deletions(-)`，暂存 14.56 MB；工作树现在 `nothing to commit, working tree clean`。
-- **9 个运行态文件已 `rm --cached` 解除追踪**（磁盘文件全部保留）：`phone-token.txt` `url.txt` `screenshots-folder.txt` `last-map.json` `layers.json` `tasks-selected.json` `autoshot.json` `shotclean.json` `shotmarks.json`。
+- 分支 `master`，**7 个提交**。代码快照在 `5826d3b`，v1.2.85 文档在 `ca46203`，
+  v1.2.86（四项优化 + 测试 + 版本三件套 + 文档）在最新一个提交。
+  tag 只有 `v1.0.0` —— **v1.2.85 之后才开始一版一提交，之前没有 tag 也不要补造**。
+- `5826d3b` 提交 `557 files changed, 33004 insertions(+), 1152 deletions(-)`，暂存 14.56 MB。
+- **9 个运行态文件已 `rm --cached` 解除追踪**（磁盘文件全部保留）：`phone-token.txt` `url.txt` `screenshots-folder.txt` `last-map.json` `layers.json` `tasks-selected.json` `autoshot.json` `shotclean.json` `shotmarks.json`（`.gitignore` 已同步补齐运行态、`/*ata/` 与 HIPS 兜底脚本）。
 - `third_party/` 已入库（`go.mod` 的 `replace` 指过去，缺了编译不过）；`voice/`（297 个 ogg）、`maps-official/`（10 文件 1.38 MB）、`docs/`、`tools/` 一并入库。
-- **⚠️ 历史断层**：v1.1.0 → v1.2.84 的全部工作**只在这一个提交里**，逐版本 diff 不存在、也补不出来
+- **⚠️ 历史断层**：v1.1.0 → v1.2.84 的全部工作**只在 `5826d3b` 这一个提交里**，逐版本 diff 不存在、也补不出来
   （`backup/` 只有剥了符号的 exe，磁盘无源码归档，`git fsck` 无悬空 commit）。
   详见 `docs/git-历史断层.md`。**从 v1.2.85 起按「一版一提交」走**，别再攒。
-- 接手第一件事：`git log --oneline` 看是不是还在 `5826d3b`；改完按 `AGENTS.md` 的三层文档规矩写 `docs/releases/vX.Y.Z.md` + `CHANGELOG.md` 索引，**和代码同一个提交**。
+- 接手第一件事：`git log --oneline` 确认当前基线；改完按 `AGENTS.md` 的三层文档规矩写 `docs/releases/vX.Y.Z.md` + `CHANGELOG.md` 索引，**和代码同一个提交**。
 
 ### 已知欠账（不是 bug，是没做完的事）
 
 | 项 | 说明 | 建议动作 |
 | --- | --- | --- |
-| `.build\gocache` 7.9 GB | 每次构建都涨 | 按 `AGENTS.md` §目录约定的命令清（`GOCACHE`/`GOROOT` **必须是 Windows 路径**，MSYS 的 `/c/...` 会报 `cannot find GOROOT`） |
-| 两个乱码目录 | 根目录下 `〲㘲〭ⴷ…ata`（17.2 MB）与 `䙅⹔祓…ata`（15.1 MB），内容是 `EBWebView\`，是 WebView2 数据目录被错误编码/错误编码的路径创建出来的；**未被 .gitignore 覆盖**（`git status` 里显示为未跟踪） | 确认无进程占用后删除；顺手把这类模式加进 `.gitignore` |
-| 根目录残留 exe | `chan.exe`(2.6MB) / `chan2.exe`(2.6MB) / `pb.exe`(2.2MB) / `tarkovmap.exe`(28.1MB) / `tarkovmap.exe~`(28.1MB) 合计 **63.5 MB**，都不是部署产物（部署产物是 `TarkovLocalMap.exe`） | 确认不是必需后清掉；`tarkovmap.exe~` 已在 `.gitignore` 里 |
+| `.build\gocache` 定期清理 | 当前 384.68 MB（2026-12-09 09:37 实测，早上刚从 7.9 GB 清过一次，本版两次出包又涨回来），持续构建还会涨 | 长到 GB 级时按 `AGENTS.md` §目录约定的命令清（`GOCACHE`/`GOROOT` **必须是 Windows 路径**，MSYS 的 `/c/...` 会报 `cannot find GOROOT`） |
 | `tasks-selected.json` 备份 10 份 | `.bak` 已被 `.gitignore` 覆盖，但堆在根目录 | 可清 |
-| `app.log` 166 KB 持续增长 | 每分钟 `alive` + `task sync` 心跳 | 已有轮转逻辑，不用管 |
+| `app.log` 169 KB 持续增长 | 每分钟 `alive` + `task sync` 心跳 | 已有轮转逻辑，不用管 |
 
 ### 文档地图（接手别重复劳动）
 

@@ -116,7 +116,7 @@ func registerSystemRoutes(mux *http.ServeMux, env *appEnv) {
 			}
 		}
 		data, _ := json.Marshal(current)
-		if err := os.WriteFile(layersFilePath(), data, 0o644); err != nil {
+		if err := writeFileAtomic(layersFilePath(), data); err != nil {
 			http.Error(w, "Cannot save", 500)
 			return
 		}

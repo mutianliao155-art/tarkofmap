@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"os"
 	"path/filepath"
 	"time"
 )
@@ -139,10 +138,11 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 			}
 		}
 		data, _ := json.Marshal(state)
-		if err := os.WriteFile(selectedTasksPath(), data, 0o644); err != nil {
+		if err := writeFileAtomic(selectedTasksPath(), data); err != nil {
 			http.Error(w, "Cannot save", 500)
 			return
 		}
+		invalidatePhoneBoardCache()
 		names := make([]string, 0, len(added))
 		for _, id := range added {
 			if n := graph.name[id]; n != "" {
@@ -212,6 +212,7 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 			http.Error(w, "Cannot save", 500)
 			return
 		}
+		invalidatePhoneBoardCache()
 		logEvent("close prereqs: added=%d cleared=%d", len(added), len(cleared))
 		if len(added) > 0 {
 			logEvent("close prereqs: %s", graph.describe(added, 12))
@@ -263,6 +264,14 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 			http.Error(w, "Invalid origin", 403)
 			return
 		}
+		// 这里先同步建一次索引，再取 rows。
+		//
+		// 为什么要多这一行：main.go:533 是 `go loadItemNeeds(exeFolder)` —— 后台起协程建索引，
+		// 启动后头几百毫秒里如果前端就来拉 /item-needs（刷新页面、手机端一开就拉），
+		// loadItemNeedRows() 拿到的是 nil，接口回 `{"items":[],"count":0}`，
+		// 页面表现成「所有物品都没有需求」—— 一个不报错、不自愈（要等下次刷新）的静默空列表。
+		// loadItemNeeds 内部是 sync.Once，已经建好就直接返回，重复调没有额外开销。
+		loadItemNeeds(exeFolder)
 		rows := loadItemNeedRows()
 		rows = applyHideoutLevels(rows, loadHideoutLevels())
 		if r.URL.Query().Get("id") != "" {

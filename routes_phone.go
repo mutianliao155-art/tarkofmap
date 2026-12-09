@@ -24,6 +24,35 @@ var phoneBoardCache struct {
 	data phoneBoard
 }
 
+// phoneBoardCacheTTL 是缓存有效期。抽成常量是为了测试能改小，生产仍是 3 秒。
+var phoneBoardCacheTTL = 3 * time.Second
+
+// invalidatePhoneBoardCache 立刻作废缓存。
+//
+// 为什么要它：3 秒缓存本身只挡「同一屏连点刷新」，但**状态一变就必须立刻看到**。
+// 交了任务、勾了已带上、抓了一张图之后，如果还要等最多 3 秒才反映，用户会以为没生效
+// 再点一次 —— 那才是真正的「点了没反应」。所以凡是改动任务状态或战利品清单的地方，
+// 写完立刻把 at 清零（key 留着无所谓，at 为零值就不会命中）。
+func invalidatePhoneBoardCache() {
+	phoneBoardCache.Lock()
+	phoneBoardCache.at = time.Time{}
+	phoneBoardCache.Unlock()
+}
+
+// phoneBoardCacheHit 判断能不能直接返回缓存。
+//
+// **`key == ""` 也要能命中**：phone.html 默认每 3 秒请求不带参数的 /phone/board，
+// 那时 mapID 是空串。旧写法 `if key != "" && …` 让默认模式（也就是绝大多数时间）
+// 永远穿透缓存，每 3 秒重解析三份大 JSON —— 缓存形同虚设。
+// 现在只要求「有缓存过（at 非零）且 key 相同且未过期」。
+func phoneBoardCacheHit(key string, now time.Time) bool {
+	phoneBoardCache.Lock()
+	defer phoneBoardCache.Unlock()
+	return !phoneBoardCache.at.IsZero() &&
+		phoneBoardCache.key == key &&
+		now.Sub(phoneBoardCache.at) < phoneBoardCacheTTL
+}
+
 func registerPhoneRoutes(mux *http.ServeMux, env *appEnv) {
 	mux.HandleFunc("/phone/", func(w http.ResponseWriter, r *http.Request) {
 		// 清单文件必须和页面同源同目录：手机「添加到主屏幕」后按 standalone 打开，
@@ -62,14 +91,13 @@ func registerPhoneRoutes(mux *http.ServeMux, env *appEnv) {
 		w.Header().Set("Cache-Control", "no-store")
 		mapID := strings.TrimSpace(r.URL.Query().Get("map"))
 		key := mapID
-		phoneBoardCache.Lock()
-		if key != "" && phoneBoardCache.key == key && time.Since(phoneBoardCache.at) < 3*time.Second {
+		if phoneBoardCacheHit(key, time.Now()) {
+			phoneBoardCache.Lock()
 			data := phoneBoardCache.data
 			phoneBoardCache.Unlock()
 			json.NewEncoder(w).Encode(data)
 			return
 		}
-		phoneBoardCache.Unlock()
 		data := buildPhoneBoard(env, mapID)
 		phoneBoardCache.Lock()
 		phoneBoardCache.key = key
@@ -105,6 +133,8 @@ func registerPhoneRoutes(mux *http.ServeMux, env *appEnv) {
 		if reply.Total == 0 && reply.Rows > 0 {
 			reply.Error = "这张图上没有物品名：背包格子只显示图标。抓图请在能看到名字的界面用（改装、交易、查看物品），平时直接点清单里的「＋1」。"
 		}
+		// 抓一张会往清单里加东西，下一屏必须是新的。
+		invalidatePhoneBoardCache()
 		json.NewEncoder(w).Encode(reply)
 	})
 
@@ -204,9 +234,7 @@ func registerPhoneRoutes(mux *http.ServeMux, env *appEnv) {
 			http.Error(w, "保存失败: "+err.Error(), 500)
 			return
 		}
-		phoneBoardCache.Lock()
-		phoneBoardCache.at = time.Time{}
-		phoneBoardCache.Unlock()
+		invalidatePhoneBoardCache()
 		json.NewEncoder(w).Encode(data)
 	})
 

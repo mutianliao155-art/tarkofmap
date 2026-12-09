@@ -68,7 +68,9 @@ func saveHideoutLevels(in map[string]int) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(hideoutLevelsPath(), data, 0o644); err != nil {
+	// 走 writeFileAtomic：这个文件也是启动时直接读的，半截 JSON 会被当成
+	// 「用户没设过等级」→ 界面悄悄回到全量过滤，看着像设置没保存上。
+	if err := writeFileAtomic(hideoutLevelsPath(), data); err != nil {
 		return err
 	}
 	hideoutLevelStore.Lock()
@@ -129,7 +131,10 @@ func sanitizeLevels(in map[string]int) map[string]int {
 // hideoutStations 列出数据里出现过的全部设施名（给界面画设置项）。
 // 从 items.json 的 hideout 表反推，不写死 —— 以后加了设施自动出现。
 func hideoutStations() []string {
-	house := loadItemNeeds(".")
+	// 走 exeFolder 而不是 "."：加载器是「磁盘优先、embed 兜底」，而 "." 是**进程当前工作目录**，
+	// 从快捷方式/计划任务/别的目录启动时它根本不是程序目录 —— 那样连磁盘覆盖层都读不到，
+	// 只能吃 embed 里的旧数据。exeFolder 在 main.go:519 设好，测试里由各测试自己临时改。
+	house := loadItemNeeds(exeFolder)
 	if house == nil {
 		return nil
 	}
@@ -165,7 +170,7 @@ func applyHideoutLevels(rows []itemNeedRow, levels map[string]int) []itemNeedRow
 	if !hideoutFilterOn(levels) || len(rows) == 0 {
 		return rows
 	}
-	house := loadItemNeeds(".")
+	house := loadItemNeeds(exeFolder)
 	out := make([]itemNeedRow, 0, len(rows))
 	for _, row := range rows {
 		kept := filterHideoutNeeds(house.hideoutOf(row.ID), levels)

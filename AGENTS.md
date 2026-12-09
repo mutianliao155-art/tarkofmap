@@ -1,7 +1,7 @@
 # 塔科夫本地地图 · 项目笔记
 
 工作区：`C:\Users\XOS\Desktop\自定义\塔科夫地图`（Go + WebView2 + 静态页面）
-当前版本：**v1.2.85**（`version.go` appVersion / `versioninfo.json` / `rsrc_windows_amd64.syso` 由 `build.ps1` 统一维护，不要手改单个文件）
+当前版本：**v1.2.86**（`version.go` appVersion / `versioninfo.json` / `rsrc_windows_amd64.syso` 由 `build.ps1` 统一维护，不要手改单个文件）
 
 ## 目录（找东西从这里进）
 
@@ -9,7 +9,7 @@
 
 | 我想找… | 去哪个文件 |
 | --- | --- |
-| **第一次接手 / 给别的 agent 看全局** | `docs/HANDOFF-项目总览.md`（跑起来、代码地图、五个静默坏区、当前状态与欠账） |
+| **第一次接手 / 给别的 agent 看全局** | `docs/HANDOFF-项目总览.md`（跑起来、代码地图、六个静默坏区、当前状态与欠账） |
 | 小地图窗口/透明/拖动/攻略图卡片的历次改动 | `docs/history-mini-window.md` |
 | 更早的小地图透明化（v1.1.54~v1.1.61） | `docs/v1.1.54-61-mini-history.md` |
 | 任务识别、点位合并、悬停显示、日志交任务 | `docs/history-tasks.md` |

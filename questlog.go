@@ -850,6 +850,8 @@ func questGenCheck(root string) int {
 				logEvent("quest gen: 摘旧代失败: %v", err)
 			} else {
 				dropped = len(gone)
+				// 摘掉旧代结论 = 任务列表变了，手机面板下一屏必须是新的。
+				invalidatePhoneBoardCache()
 			}
 		}
 	}
@@ -1167,6 +1169,8 @@ func parseQuestApply(root string, events []questEvent) questSyncResult {
 		logEvent("quest sync: save failed: %v", err)
 		return result
 	}
+	// 日志交任务/接任务都改了进度，手机面板要立刻反映（不然用户会以为没同步上再点一次）。
+	invalidatePhoneBoardCache()
 	result.Changed = true
 	logEvent("quest sync: done=%d fail=%d accept=%d (events=%d)",
 		len(result.Added), len(result.Failed), len(result.Accepted), len(events))
