@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -165,72 +166,80 @@ func registerPhoneRoutes(mux *http.ServeMux, env *appEnv) {
 			http.Error(w, "Invalid body", 400)
 			return
 		}
-		data := loadPhoneLoot()
-		if data.Packed == nil {
-			data.Packed = map[string][]string{}
-		}
-		switch body.Action {
-		case "add":
-			if body.Name == "" {
-				http.Error(w, "缺少 name", 400)
-				return
+		// 全部写动作（add / del / clear / pack / unpack）都走 updatePhoneLoot：
+		// 持同一把锁完成「读最新 → 改 → 写盘 → 更新缓存」。以前这里是
+		// loadPhoneLoot() 拿一份快照、改完 savePhoneLoot()，手机连点两下 +1
+		// 或者「抓一张」同时在跑时，后写的那次会把前一次的改动整份盖掉。
+		data, err := updatePhoneLoot(func(data *phoneLootFile) error {
+			if data.Packed == nil {
+				data.Packed = map[string][]string{}
 			}
-			n := body.Count
-			if n <= 0 {
-				n = 1
-			}
-			found := false
-			for i := range data.Items {
-				if data.Items[i].ID == body.ID && data.Items[i].Name == body.Name {
-					data.Items[i].Count += n
-					data.Items[i].At = time.Now().Unix()
-					found = true
-					break
+			switch body.Action {
+			case "add":
+				if body.Name == "" {
+					return phoneLootBadRequest("缺少 name")
 				}
-			}
-			if !found {
-				data.Items = append(data.Items, phoneLootSaved{ID: body.ID, Name: body.Name, Count: n, At: time.Now().Unix()})
-			}
-		case "del":
-			out := data.Items[:0]
-			removed := false
-			for _, it := range data.Items {
-				if !removed && it.ID == body.ID && it.Name == body.Name {
-					removed = true
-					continue
+				n := body.Count
+				if n <= 0 {
+					n = 1
 				}
-				out = append(out, it)
-			}
-			data.Items = out
-		case "clear":
-			data.Items = []phoneLootSaved{}
-			data.Baseline = false
-		case "pack", "unpack":
-			if body.TaskID == "" || body.Name == "" {
-				http.Error(w, "缺少 taskId/name", 400)
-				return
-			}
-			list := data.Packed[body.TaskID]
-			next := make([]string, 0, len(list)+1)
-			hit := false
-			for _, n := range list {
-				if n == body.Name {
-					hit = true
-					if body.Action == "unpack" {
-						continue
+				found := false
+				for i := range data.Items {
+					if data.Items[i].ID == body.ID && data.Items[i].Name == body.Name {
+						data.Items[i].Count += n
+						data.Items[i].At = time.Now().Unix()
+						found = true
+						break
 					}
 				}
-				next = append(next, n)
+				if !found {
+					data.Items = append(data.Items, phoneLootSaved{ID: body.ID, Name: body.Name, Count: n, At: time.Now().Unix()})
+				}
+			case "del":
+				out := data.Items[:0]
+				removed := false
+				for _, it := range data.Items {
+					if !removed && it.ID == body.ID && it.Name == body.Name {
+						removed = true
+						continue
+					}
+					out = append(out, it)
+				}
+				data.Items = out
+			case "clear":
+				data.Items = []phoneLootSaved{}
+				data.Baseline = false
+			case "pack", "unpack":
+				if body.TaskID == "" || body.Name == "" {
+					return phoneLootBadRequest("缺少 taskId/name")
+				}
+				list := data.Packed[body.TaskID]
+				next := make([]string, 0, len(list)+1)
+				hit := false
+				for _, n := range list {
+					if n == body.Name {
+						hit = true
+						if body.Action == "unpack" {
+							continue
+						}
+					}
+					next = append(next, n)
+				}
+				if body.Action == "pack" && !hit {
+					next = append(next, body.Name)
+				}
+				data.Packed[body.TaskID] = next
+			default:
+				return phoneLootBadRequest("未知 action")
 			}
-			if body.Action == "pack" && !hit {
-				next = append(next, body.Name)
+			return nil
+		})
+		if err != nil {
+			var bad phoneLootBadRequest
+			if errors.As(err, &bad) {
+				http.Error(w, string(bad), 400)
+				return
 			}
-			data.Packed[body.TaskID] = next
-		default:
-			http.Error(w, "未知 action", 400)
-			return
-		}
-		if err := savePhoneLoot(data); err != nil {
 			http.Error(w, "保存失败: "+err.Error(), 500)
 			return
 		}

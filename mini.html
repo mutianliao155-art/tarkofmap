@@ -72,6 +72,9 @@ html,body{margin:0;height:100%;background:transparent;overflow:hidden;font:12px/
   var layerLootBtn = document.querySelector('#layerloot');
 
   var follow = true;
+  // 重载后"再喊一次居中"的定时器。收到 iframe 的第一帧状态就立刻停（见 message 处理），
+  // 否则 250ms 连发会把用户自己拖动的视口一遍遍拽回去 —— 表现就是"载入后 10 秒拖不动"。
+  var refreshIv = 0;
   var last = { title: '', name: '', floor: '', map: '', hasMap: false, hasPos: false, stale: false, status: '',
                layers: { tasks: true, loot: true }, route: false };
 
@@ -271,6 +274,14 @@ html,body{margin:0;height:100%;background:transparent;overflow:hidden;font:12px/
     if (ev.source !== frame.contentWindow) return;
     var d = ev.data;
     if (!d || d.type !== 'tarkov-mini-state') return;
+    // 第一帧状态到了 = iframe 里的地图已经画好，重试定时器到此为止。
+    // 但**先补发一次** refresh 再停：间隔的第一发要 250ms 后才到，而这一帧状态通常
+    // 几毫秒就来了 —— 直接清表就会一次居中都没做（那正是当初加这串 refresh 的原因）。
+    if (refreshIv) {
+      send('refresh');
+      clearInterval(refreshIv);
+      refreshIv = 0;
+    }
     last.title = d.title || '';
     last.name = d.name || '';
     last.floor = d.floor || '';
@@ -307,8 +318,17 @@ html,body{margin:0;height:100%;background:transparent;overflow:hidden;font:12px/
     var partsA = alphaParts(Math.max(0.05, Math.min(1, winState.opacity)));
     var offA = viewInset();
     send('alpha', { panel: partsA.panel, fill: partsA.fill, solid: !!winState.capture, ox: offA.x, oy: offA.y });
+    // 重载后要重新居中一次。旧写法是 250ms × 40 次（10 秒）无脑连发：
+    // 每一下 refresh 都会把视口拽回箭头中心，于是这 10 秒里用户根本拖不动小地图。
+    // 现在收到第一帧状态就停（上面 message 处理里 clearInterval），
+    // 上限也从 40 次（10 秒）收紧到 12 次（3 秒）兜底 —— 万一 iframe 一直没报状态，
+    // 3 秒后也一定放手。
+    if (refreshIv) clearInterval(refreshIv);
     var t = 0;
-    var iv = setInterval(function () { send('refresh'); if (++t > 40) clearInterval(iv); }, 250);
+    refreshIv = setInterval(function () {
+      send('refresh');
+      if (++t >= 12) { clearInterval(refreshIv); refreshIv = 0; }
+    }, 250);
   });
 
   paintWinState();

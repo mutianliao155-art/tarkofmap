@@ -388,7 +388,8 @@ function banner(text) {
 
 // ---------------- 任务详情 ----------------
 function openTask(id) {
-  const t = (state.board.tasks || []).find(x => x.id === id);
+  // 同 renderTask 的守卫（同一处源码模式，首屏 board 未到时别抛 TypeError）。
+  const t = (state.board && state.board.tasks || []).find(x => x.id === id);
   if (!t) return;
   state.taskID = id;
   renderTask();
@@ -413,7 +414,9 @@ function renderTaskList() {
 
 // renderTask 只画详情、不切 tab：switchTab 里再调它，两边互调会栈溢出。
 function renderTask() {
-  const t = (state.board.tasks || []).find(x => x.id === state.taskID);
+  // 首屏 /phone/board 还没回来时 state.board 是 null：这里旧写法 `state.board.tasks`
+  // 直接抛 TypeError，表现是"点了任务 tab 整页不动"。守卫一下，当空表处理。
+  const t = (state.board && state.board.tasks || []).find(x => x.id === state.taskID);
   if (!t) { renderTaskList(); return; }
   const goalImgs = new Set();
   (t.goals || []).forEach(g => (g.imgs || []).forEach(s => goalImgs.add(s)));

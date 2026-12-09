@@ -423,13 +423,33 @@ func clonePacked(in map[string][]string) map[string][]string {
 	return out
 }
 
+// clonePhoneLoot 深拷贝一份清单：Items 切片和 Packed 里的每个子切片都要另开一份。
+//
+// 为什么必须拷贝：清单是「内存缓存 + 磁盘文件」双份，而 Items 是切片。
+// 以前热路径只拷了 Packed，Items 直接共享底层数组，于是 A 请求 append 出来的元素
+// 会出现在 B 请求拿到的列表里、A 的 del 会改掉 B 正在序列化的数据 ——
+// 表现是「删掉的东西又回来了」「同一件东西出现两次」这种没法复现的错乱。
+func clonePhoneLoot(in phoneLootFile) phoneLootFile {
+	out := in
+	out.Items = append([]phoneLootSaved{}, in.Items...)
+	out.Packed = clonePacked(in.Packed)
+	if out.Packed == nil {
+		out.Packed = map[string][]string{}
+	}
+	return out
+}
+
 func loadPhoneLoot() phoneLootFile {
 	phoneLootStore.Lock()
 	defer phoneLootStore.Unlock()
+	return loadPhoneLootLocked()
+}
+
+// loadPhoneLootLocked 是 loadPhoneLoot 的无锁版本，只能给已经持锁的调用方用
+// （updatePhoneLoot 在锁里既要读又要写，再调带锁的那份就是自己等自己）。
+func loadPhoneLootLocked() phoneLootFile {
 	if phoneLootStore.loaded {
-		data := phoneLootStore.data
-		data.Packed = clonePacked(data.Packed)
-		return data
+		return clonePhoneLoot(phoneLootStore.data)
 	}
 	var data phoneLootFile
 	if raw, err := os.ReadFile(phoneLootPath()); err == nil && json.Valid(raw) {
@@ -442,11 +462,21 @@ func loadPhoneLoot() phoneLootFile {
 	}
 	data.Items = append([]phoneLootSaved{}, data.Items...)
 	phoneLootStore.loaded = true
-	phoneLootStore.data = data
-	return phoneLootFile{Raid: data.Raid, Items: append([]phoneLootSaved{}, data.Items...), Packed: clonePacked(data.Packed), Baseline: data.Baseline, At: data.At}
+	phoneLootStore.data = clonePhoneLoot(data)
+	return clonePhoneLoot(data)
 }
 
 func savePhoneLoot(data phoneLootFile) error {
+	phoneLootStore.Lock()
+	defer phoneLootStore.Unlock()
+	return savePhoneLootLocked(data)
+}
+
+// savePhoneLootLocked 是 savePhoneLoot 的无锁版本（同上，只能给已持锁的调用方用）。
+//
+// 写盘走 writeFileAtomic：以前是手写 `phone-loot.json.tmp` + os.Rename，固定临时名
+// 让「抓一张」和手机上的 +1 / 删除 互相截断对方的内容（见 atomicfile.go 的说明）。
+func savePhoneLootLocked(data phoneLootFile) error {
 	if data.Packed == nil {
 		data.Packed = map[string][]string{}
 	}
@@ -454,20 +484,42 @@ func savePhoneLoot(data phoneLootFile) error {
 		data.Items = []phoneLootSaved{}
 	}
 	data.At = time.Now().Unix()
-	phoneLootStore.Lock()
-	phoneLootStore.data = data
+	// 缓存里存一份深拷贝：调用方手里那份还会被继续改（比如 handler 直接把 data 编成响应），
+	// 共享底层数组就等于把缓存也改了。
+	phoneLootStore.data = clonePhoneLoot(data)
 	phoneLootStore.loaded = true
-	phoneLootStore.Unlock()
 	out, err := json.Marshal(data)
 	if err != nil {
 		return err
 	}
-	tmp := phoneLootPath() + ".tmp"
-	if err := os.WriteFile(tmp, out, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, phoneLootPath())
+	return writeFileAtomic(phoneLootPath(), out)
 }
+
+// updatePhoneLoot 是改已拿清单的唯一入口：持同一把 phoneLootMu 完成
+// load → fn(&data) → 写盘 → 更新内存缓存。
+//
+// 以前每个写点各写一遍「load → 改 → savePhoneLoot」，两个请求交错时后写的那个
+// 用自己那份旧快照把前一个的结果整份盖掉（手机连点 +1、同时桌面「抓一张」就会丢条目）。
+// fn 里不要再调 loadPhoneLoot / savePhoneLoot / updatePhoneLoot（会死锁）；
+// 要报「参数不对」就返回 phoneLootBadRequest，handler 会翻成 400。
+func updatePhoneLoot(fn func(*phoneLootFile) error) (phoneLootFile, error) {
+	phoneLootStore.Lock()
+	defer phoneLootStore.Unlock()
+	data := loadPhoneLootLocked()
+	if err := fn(&data); err != nil {
+		return data, err
+	}
+	if err := savePhoneLootLocked(data); err != nil {
+		return data, err
+	}
+	return loadPhoneLootLocked(), nil
+}
+
+// phoneLootBadRequest 是「这次请求本身不合法」的标记（缺 name / 未知 action）。
+// handler 靠它区分 400 和 500：参数错不该报成「保存失败」。
+type phoneLootBadRequest string
+
+func (e phoneLootBadRequest) Error() string { return string(e) }
 
 // ensurePhoneRaid 换局就清空已拿清单：同一局的识别结果才是「刚拿到的」。
 func ensurePhoneRaid(raidID string) phoneLootFile {
@@ -475,10 +527,24 @@ func ensurePhoneRaid(raidID string) phoneLootFile {
 	if raidID == "" || data.Raid == raidID {
 		return data
 	}
-	logEvent("phone: 换局 %q → %q，清空已拿清单（旧 %d 条）", data.Raid, raidID, len(data.Items))
-	data = phoneLootFile{Raid: raidID, Items: []phoneLootSaved{}, Packed: map[string][]string{}}
-	_ = savePhoneLoot(data)
-	return data
+	// 换局清空也走 updatePhoneLoot：两次 load 之间可能已经有人换过局/记过账，
+	// 在锁里再确认一次，别把别人刚记下的东西清掉。
+	updated, err := updatePhoneLoot(func(f *phoneLootFile) error {
+		if f.Raid == raidID {
+			return nil // 别人已经换过局了，这次什么都不用做
+		}
+		logEvent("phone: 换局 %q → %q，清空已拿清单（旧 %d 条）", f.Raid, raidID, len(f.Items))
+		f.Raid = raidID
+		f.Items = []phoneLootSaved{}
+		f.Packed = map[string][]string{}
+		f.Baseline = false
+		return nil
+	})
+	if err != nil {
+		logEvent("phone: 换局清空已拿清单写盘失败: %v", err)
+		return data
+	}
+	return updated
 }
 
 // ---------------------------------------------------------------------------
@@ -1132,41 +1198,56 @@ func mergeOCRRowScales(a, b []ocrRow) []ocrRow {
 }
 
 // ingestPhoneRows 把识别结果并进已拿清单：第一次只建基线，之后只把新增的标成「刚拿到」。
+//
+// 判决（认出来的是什么东西、值不值得留）先算好 —— 它只读 tasks / 进度，不碰清单；
+// 真正改清单的部分交给 updatePhoneLoot 在锁里做，避免和手机上的 +1 / 删除 互相盖掉。
 func ingestPhoneRows(raidID string, rows []ocrRow, tf *tasksFile, state taskState) phoneSnapReply {
 	items := phoneMatchRows(rows)
-	data := ensurePhoneRaid(raidID)
-	known := map[string]bool{}
-	for _, it := range data.Items {
-		known[it.ID+it.Name] = true
-	}
 	now := time.Now().Unix()
-	reply := phoneSnapReply{OK: true, Rows: len(rows), Total: len(items), At: now, Baseline: data.Baseline}
-	reply.Items = make([]phoneLootRow, 0, len(items))
-	for _, it := range items {
-		row := phoneJudge(tf, state, it.ID, it.Name)
-		row.Count = it.Count
-		row.Text = it.Text
-		key := it.ID + it.Name
-		if data.Baseline && !known[key] {
-			row.Fresh = true
-			reply.New = append(reply.New, row)
-			data.Items = append(data.Items, phoneLootSaved{ID: it.ID, Name: it.Name, Count: it.Count, At: now, Text: it.Text})
-			known[key] = true
-		} else if !data.Baseline {
-			// 建基线：只记账，不报新增
-			data.Items = append(data.Items, phoneLootSaved{ID: it.ID, Name: it.Name, Count: it.Count, At: now, Text: it.Text})
-			known[key] = true
+	reply := phoneSnapReply{OK: true, Rows: len(rows), Total: len(items), At: now}
+	judged := make([]phoneLootRow, len(items))
+	for i, it := range items {
+		judged[i] = phoneJudge(tf, state, it.ID, it.Name)
+		judged[i].Count = it.Count
+		judged[i].Text = it.Text
+	}
+	reply.Items = judged
+	// 换局清理先做（它自己也是一次持锁更新）。
+	ensurePhoneRaid(raidID)
+	_, err := updatePhoneLoot(func(f *phoneLootFile) error {
+		known := map[string]bool{}
+		for _, it := range f.Items {
+			known[it.ID+it.Name] = true
 		}
-		reply.Items = append(reply.Items, row)
-	}
-	if !data.Baseline {
-		data.Baseline = true
-		reply.Baseline = false // 这次就是基线，前端要说「已认过一遍，之后只报新增」
-	}
-	if len(data.Items) > 400 {
-		data.Items = data.Items[len(data.Items)-400:]
-	}
-	if err := savePhoneLoot(data); err != nil {
+		// 基线的判定以锁里这份为准：ensurePhoneRaid 之后可能已经有人把基线建好了。
+		reply.Baseline = f.Baseline
+		reply.New = nil
+		for i, it := range items {
+			key := it.ID + it.Name
+			switch {
+			case f.Baseline && !known[key]:
+				judged[i].Fresh = true
+				reply.New = append(reply.New, judged[i])
+				f.Items = append(f.Items, phoneLootSaved{ID: it.ID, Name: it.Name, Count: it.Count, At: now, Text: it.Text})
+				known[key] = true
+			case !f.Baseline:
+				// 建基线：只记账，不报新增
+				f.Items = append(f.Items, phoneLootSaved{ID: it.ID, Name: it.Name, Count: it.Count, At: now, Text: it.Text})
+				known[key] = true
+			}
+		}
+		if !f.Baseline {
+			f.Baseline = true
+			reply.Baseline = false // 这次就是基线，前端要说「已认过一遍，之后只报新增」
+		}
+		if len(f.Items) > 400 {
+			f.Items = f.Items[len(f.Items)-400:]
+		}
+		return nil
+	})
+	// Fresh 标记是在锁里定的，回填给响应里的那批行。
+	reply.Items = judged
+	if err != nil {
 		reply.Error = "已拿清单没写下去：" + err.Error()
 	}
 	phoneLastSnap.Lock()

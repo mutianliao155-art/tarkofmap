@@ -68,7 +68,7 @@ const (
 	smCxScreen  = 0
 	smCyScreen  = 1
 	smCyCaption = 4
-	smCyFrame   = 32
+	smCyFrame   = 33 // SM_CYFRAME = 33；32 是 SM_CXFRAME（横向边框），取错会把纵向边框算成横向的厚度
 )
 
 var (
@@ -236,9 +236,10 @@ const (
 	miniPanelB = 35
 )
 
-// gclpHbrBackground = -16（GCLP_HBRBACKGROUND）在 uintptr 下的补码。
-// 注意不是 -10：GCLP_HBRBACKGROUND 在 SetClassLongPtr 里是 -16。
-const gclpHbrBackground = ^uintptr(15)
+// gclpHbrBackground = -10（GCLP_HBRBACKGROUND）在 uintptr 下的补码：^uintptr(9)。
+// 注意不是 -16：-16 是 GCLP_HMODULE，拿它去 SetClassLongPtr 改的是"模块句柄"那一格，
+// 背景刷子一位都不动（返回值也恒为 0），子窗照旧自己刷底色 —— 留白永远透不出来。
+const gclpHbrBackground = ^uintptr(9)
 
 // gwlWndProc = -4（GWL_WNDPROC）在 uintptr 下的补码，用来子类化窗口。
 const gwlWndProc = ^uintptr(3)
@@ -408,7 +409,8 @@ func saveMiniWindowState(st miniWindowState) (miniWindowState, error) {
 	if err != nil {
 		return st, err
 	}
-	return st, os.WriteFile(miniStatePath(), data, 0o644)
+	// 拖动热路径：每秒十几次，走不带 fsync 的变体（丢的只是"最后一次位置"）。
+	return st, writeFileAtomicNoSync(miniStatePath(), data)
 }
 
 // mergeMiniWindowState 把请求里带了的那几项盖到现有状态上。
@@ -472,7 +474,12 @@ func wakeMiniWebview(hwnd uintptr) (count, canvases, brushed int) {
 		return
 	}
 	// 回调只建一次（见 enumChildOnce），捕获值走包级变量。
+	//
+	// 锁必须一直持有到 EnumChildWindows 返回：回调是**同步**在枚举过程中被调的，
+	// 提前解锁等于把工作区（enumChildFn / 计数变量）交给别人覆盖 —— 另一个调用方
+	// 进来重设 enumChildFn 时，本轮枚举还在跑，回调里数到的 count/canvases 就串了。
 	enumChildMu.Lock()
+	defer enumChildMu.Unlock()
 	enumChildFn = func(child uintptr) uintptr {
 		name := make([]uint16, 256)
 		n, _, _ := procGetClassNameW.Call(child, uintptr(unsafe.Pointer(&name[0])), uintptr(len(name)))
@@ -499,7 +506,6 @@ func wakeMiniWebview(hwnd uintptr) (count, canvases, brushed int) {
 		return 1
 	}
 	cb := enumChildOnce()
-	enumChildMu.Unlock()
 
 	procEnumChildWindows.Call(hwnd, cb, 0)
 	return count, canvases, brushed

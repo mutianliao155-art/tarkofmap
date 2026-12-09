@@ -1922,11 +1922,18 @@ function updateTaskMeta() {
 }
 function persistTasks() {
   if (MINI_MODE) return;
+  // P0-7：首屏 /tasks-selected 还没回来（或回来了但不是 2xx）时，selectedTasks / doneTasks
+  // 还是**空集合**。这时候发 POST 等于拿空集合覆盖磁盘上的进度 —— 用户攒了几百个勾选，
+  // 开页面点一下别的按钮就全没了。进度没就绪就一个字节都不许写。
+  // 回滚：删掉这两行（外面那处 + 定时器里那处）即可恢复旧行为。
+  if (!taskStateReady) return;
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
     // 必须归零：这个变量留着上一次的定时器 id 就永远为真，
     // 轮询那边会一直以为「还有一次保存没发出去」，界面从此不再自动更新。
     saveTimer = 0;
+    // 定时器 150ms 内也可能被别的路径关掉就绪状态，发之前再看一眼。
+    if (!taskStateReady) { savingNow = false; return; }
     savingNow = true;
     const payload = {ids: [...selectedTasks], done: [...doneTasks]};
     // 剧情章节进度只在拿到服务端状态之后才发，免得把别的窗口存的进度清掉。
@@ -2135,6 +2142,13 @@ function flashSpot(u, v) {
 // 少数太新的任务那边还没收录，点进去会落到任务列表页，自己按任务名搜一下即可。
 function guideURL(task) {
   return 'https://www.eftarkov.com/task/' + task.id;
+}
+// P0-8：外链协议白名单。任务数据里的 wiki / 攻略图坐标链接来自第三方 JSON，
+// 直接塞进 <a href> 就等于让数据决定跳转协议 —— `javascript:` / `data:` / `file:`
+// 在 WebView2 里是能跑的。只放行 http(s)，其余一律当"没有这个链接"处理。
+function safeHttpUrl(v) {
+  const s = String(v || '').trim();
+  return /^https?:\/\//i.test(s) ? s : '';
 }
 // 当前地图上、这个任务的所有点位（按目标顺序）。floor 用 zone.top 粗判，没有就空。
 // 这个任务在当前图上的点位。**只读合并库**（poiData.tasksteps）：
@@ -2417,10 +2431,12 @@ function openTaskCard(task, reveal) {
         }
         item.append(shots);
       }
-      if (g.map) {
+      // P0-8：g.map 来自 task-guides.json，只认 http(s)。不合法就整条链接不渲染。
+      const jumpUrl = safeHttpUrl(g.map);
+      if (jumpUrl) {
         const jump = document.createElement('a');
         jump.className = 'tc-guide-map';
-        jump.href = g.map;
+        jump.href = jumpUrl;
         jump.target = '_blank';
         jump.rel = 'noreferrer';
         jump.textContent = 'wiki 地图上这个点 ↗';
@@ -2453,9 +2469,11 @@ function openTaskCard(task, reveal) {
   guide.textContent = '攻略（中文）';
   guide.title = 'eftarkov 中文 Wiki 的任务页；少数太新的任务那边还没收录，会落到任务列表页，按任务名搜一下就行';
   links.append(guide);
-  if (task.wiki) {
+  // P0-8：task.wiki 同样只认 http(s)，不合法就整条「Wiki（英文）」不渲染。
+  const wikiUrl = safeHttpUrl(task.wiki);
+  if (wikiUrl) {
     const wiki = document.createElement('a');
-    wiki.href = task.wiki;
+    wiki.href = wikiUrl;
     wiki.target = '_blank';
     wiki.rel = 'noreferrer';
     wiki.textContent = 'Wiki（英文）';
@@ -2504,19 +2522,34 @@ function revealTaskCard() {
   const abort = () => stopTaskCardWatch();
   // 只认「用户自己在滚动」这三种，**不挂 pointerdown**：点「攻略」按钮那次点的
   // pointerdown 会冒泡到 #side，一挂上就把自己刚刚做的对齐取消掉。
-  // 再延后一拍挂，避开同一次点击事件链。
-  setTimeout(() => {
+  // 再延后一拍挂，避开同一次点击事件链（这两条是契约，别动）。
+  // 挂上去的监听器与这个延迟 timer 都要记账：早先每次开卡片都往 #side 上多叠 3 个
+  // 从没触发过的 once 监听，timer 也没人清 —— 卡片开合几十次就攒一把僵尸回调。
+  clearTimeout(taskCardBindTimer);
+  taskCardBindTimer = setTimeout(() => {
+    taskCardBindTimer = 0;
     if (!taskCardWatch) return;
     for (const ev of ['wheel', 'touchstart', 'keydown']) {
-      side.addEventListener(ev, abort, {passive: true, once: true});
+      const opts = {passive: true, once: true};
+      side.addEventListener(ev, abort, opts);
+      taskCardWatchEvents.push({el: side, ev, fn: abort, opts});
     }
   }, 0);
   clearTimeout(taskCardWatchTimer);
   taskCardWatchTimer = setTimeout(stopTaskCardWatch, 3000);   // 用户迟迟不动也不许一直抢滚动
 }
 let taskCardWatch = null, taskCardWatchTimer = 0, taskCardAlignRaf = 0;
+let taskCardBindTimer = 0, taskCardWatchEvents = [];
 function stopTaskCardWatch() {
   clearTimeout(taskCardWatchTimer);
+  clearTimeout(taskCardBindTimer);
+  taskCardBindTimer = 0;
+  // 显式摘掉挂在 #side 上的「放手」监听（once 只在**触发过**时自动移除，
+  // 没触发就一直是活的），否则卡片开合几次就攒下一把僵尸回调。
+  for (const it of taskCardWatchEvents) {
+    try { it.el.removeEventListener(it.ev, it.fn, it.opts); } catch (_) {}
+  }
+  taskCardWatchEvents = [];
   if (taskCardAlignRaf) { cancelAnimationFrame(taskCardAlignRaf); taskCardAlignRaf = 0; }
   if (!taskCardWatch) return;
   taskCardWatch.disconnect();
@@ -3188,14 +3221,19 @@ function overRow(task) {
       link.textContent = '攻略 ↗';
       link.title = 'eftarkov 中文 Wiki 的任务页';
       detail.append(link);
-      const en = document.createElement('a');
-      en.className = 'wiki-en';
-      en.href = task.wiki;
-      en.target = '_blank';
-      en.rel = 'noreferrer';
-      en.textContent = '英文 Wiki ↗';
-      en.style.marginLeft = '10px';
-      detail.append(en);
+      // P0-8：只认 http(s)。中文攻略那条是常量前缀，不受影响；
+      // 英文 wiki 这条来自任务数据，协议不合法就整条不输出。
+      const enUrl = safeHttpUrl(task.wiki);
+      if (enUrl) {
+        const en = document.createElement('a');
+        en.className = 'wiki-en';
+        en.href = enUrl;
+        en.target = '_blank';
+        en.rel = 'noreferrer';
+        en.textContent = '英文 Wiki ↗';
+        en.style.marginLeft = '10px';
+        detail.append(en);
+      }
     }
     main.append(detail);
   }
@@ -3806,7 +3844,12 @@ function pollTaskState() {
     })
     .catch(() => { statePollBusy = false; });
 }
+// P0-7：非 2xx / 空回包**必须**当作"没读到"，不能落成空状态。
+// 旧写法不管 r.ok 直接把 null 交给 applyTaskState → selectedTasks/doneTasks 被清成空集合，
+// 紧接着任何一次 persistTasks 就把磁盘进度覆盖成 0。现在 !d 直接 return，
+// taskStateReady 保持 false，persistTasks 那边也一并拒绝写盘（双保险）。
 fetch('tasks-selected', {cache: 'no-store'}).then(r => r.ok ? r.json() : null).then(d => {
+  if (!d) return;
   lastStateSig = stateSigOf(d);
   applyTaskState(d);
 }).catch(() => {});
@@ -4475,17 +4518,42 @@ function flashLog(text, ms) {
 }
 function renderLogState() {
   if (!logStateEl) return;
-  const parts = [];
-  if (logPhase === 'raid') parts.push('⏱ <b>战局中 ' + (logStarted ? logDur(Date.now() - logStarted) : '—') + '</b>');
-  else if (logPhase === 'loading') parts.push('⏳ 进图中…');
-  else if (logPhase === 'menu' && logStarted && logEnded) parts.push('上一局 ' + logDur(logEnded - logStarted));
-  if (logPhase === 'raid' && logSession) parts.push(logSession === 'Pve' ? 'PVE' : 'PVP');
-  if (logPhase === 'raid') parts.push(sideName(raidSide));
-  if (logPhase === 'raid' && currentMapObj && currentMapObj.Title) parts.push(currentMapObj.Title);
-  const note = logNote && Date.now() < logNoteUntil ? '· <span class="note">' + logNote + '</span>' : '';
+  // P0-8：这里原来是 `logStateEl.innerHTML = parts.join(' · ') + …`。
+  // parts 里既混着**固定样式外壳**（<b>战局中…</b>、<span class="note">），
+  // 也混着外部数据：currentMapObj.Title（地图名）、sideName(raidSide)、logNote
+  // （日志备注，直接来自游戏日志文本）。拼进 innerHTML 就是一条现成的注入面。
+  // 现在静态外壳一模一样（同样的 <b> / <span class="note"> / ' · ' 分隔符，外观零变化），
+  // 动态值一律只走 textContent。
+  const frag = document.createDocumentFragment();
+  let n = 0;
+  const push = node => {
+    if (n++) frag.append(document.createTextNode(' · '));
+    frag.append(node);
+  };
+  if (logPhase === 'raid') {
+    const b = document.createElement('b');
+    b.textContent = '战局中 ' + (logStarted ? logDur(Date.now() - logStarted) : '—');
+    const seg = document.createDocumentFragment();
+    seg.append(document.createTextNode('⏱ '), b);
+    push(seg);
+  } else if (logPhase === 'loading') push(document.createTextNode('⏳ 进图中…'));
+  else if (logPhase === 'menu' && logStarted && logEnded) push(document.createTextNode('上一局 ' + logDur(logEnded - logStarted)));
+  if (logPhase === 'raid' && logSession) push(document.createTextNode(logSession === 'Pve' ? 'PVE' : 'PVP'));
+  if (logPhase === 'raid') push(document.createTextNode(sideName(raidSide)));
+  if (logPhase === 'raid' && currentMapObj && currentMapObj.Title) push(document.createTextNode(currentMapObj.Title));
+  const showNote = !!(logNote && Date.now() < logNoteUntil);
+  if (showNote) {
+    // 备注前面是**一个空格** + '· '，不是 ' · ' —— 与旧输出逐字符对齐，别改成 push()。
+    const sp = document.createElement('span');
+    sp.className = 'note';
+    sp.textContent = logNote;
+    n++;
+    frag.append(document.createTextNode(' '), document.createTextNode('· '), sp);
+  }
   logStateEl.className = logPhase === 'raid' ? 'raid' : logPhase === 'loading' ? 'loading' : '';
-  logStateEl.innerHTML = parts.length || note ? parts.join(' · ') + (note ? ' ' + note : '') : '';
-  logStateEl.hidden = !parts.length && !note;
+  logStateEl.textContent = '';
+  logStateEl.append(frag);
+  logStateEl.hidden = !n;
 }
 function applyRaidState(data) {
   const phase = data.Phase || '';
@@ -4517,6 +4585,10 @@ async function refresh() {
     const response = await fetch('position', {cache:'no-store'});
     if (!response.ok) throw new Error('HTTP ' + response.status);
     const data = await response.json();
+    // 代次检查必须紧跟 await：晚一行就已经在改全局状态了（shotAt / raidKey / condOk.clear()），
+    // 一个被新一轮取代的旧请求晚到，就会把这些值按旧数据覆盖回去，并且顺手清掉
+    // 新请求刚算好的条件缓存 —— 表现为"切图后位置偶尔不更新/路线闪一下"。
+    if (request !== generation) return;
     // 后端把那张截图的落盘时间带过来了：位置「是不是还新鲜」只看它，不看页面自己刷了几次。
     if (data.ShotAt) shotAt = data.ShotAt;
     raidKey = data.ID + '|' + (data.Raid || '');
@@ -4524,7 +4596,6 @@ async function refresh() {
     applyDetectedSide(data.Side);
     applyRaidState(data);
     manualFloor = data.ManualFloor || '';
-    if (request !== generation) return;
     if (!manual.disabled) {
       manual.value = data.Manual || '';
       manual.options[0].textContent = !data.Manual && data.Map && data.Map.Title
@@ -6194,57 +6265,126 @@ async function startBackdrop() {
       ctx.fillRect(0, 0, W, H);
     }
   };
+  // ===== P0-2：抓帧静止降频 + hidden/solid 退避停表 =====
+  // 旧版是死循环 16ms 一跳（≈60 次/秒）**无条件** fetch /mini/backdrop.jpg：窗口静止时也在满速
+  // 抓帧 + 解码 + 重绘（白烧 CPU/GPU），而一旦进入 mini-solid 或后端开始回 503，这条链就变成
+  // 每秒 60 次刷失败。现在按「最近动过没有」分档，并且 solid / 503 时直接停表：
+  //   动过（距 lastMoveAt ≤400ms）  16ms   —— 拖动/缩放必须跟手
+  //   静止                         250ms  —— 只是校正背景，人眼看不出差别
+  //   页面不可见                   1000ms —— 不抓帧，只轮询 document.hidden
+  //   退避（mini-solid / 503）     1000ms —— canvas 藏起来，只做轻量探测
+  // 拖拽零卡顿靠另一半保证：__miniShift 会打断长 timer 并立刻补一帧（见下面的 shift 钩子）。
+  const MOVE_HOLD_MS = 400, HOT_MS = 16, IDLE_MS = 250, SLOW_MS = 1000;
+  let lastMoveAt = Date.now();   // 最近一次「窗口动了」的时刻（本页 shift 增量 / 服务端坐标变化）
+  let tickTimer = 0;             // 当前挂着的 setTimeout id
+  let longWait = false;          // 挂的是不是长 timer（静止/退避档）；拖动时要能立刻打断
+  let backoff = false;           // 正在退避：mini-solid 或后端 503
+  let lastFrameX = null, lastFrameY = null;   // 上一帧服务端给的窗口坐标（识别"被外部挪动"）
   let okFrames = 0, missFrames = 0, failStreak = 0;
-  async function tick() {
-    if (!busy) {
-      busy = true;
-      // 记下"发请求那一刻"的窗口位置：抓到的帧就对应这个位置。
-      try {
-        const res = await fetch('/mini/backdrop.jpg?t=' + Date.now(), { cache: 'no-store' });
-        if (res.ok) {
-          const bmp = await createImageBitmap(await res.blob());
-          fit();
-          // 缓存**保持帧的原始尺寸**（整窗 420x500），绝不缩放到画布大小 ——
-          // 缩放到 420x451 会把纵向压掉 9.8%，那就是"背景和真实背景错位"。
-          if (cache.width !== bmp.width || cache.height !== bmp.height) {
-            cache.width = bmp.width; cache.height = bmp.height;
-          }
-          cctx.drawImage(bmp, 0, 0);
-          if (bmp.close) bmp.close();
-          // 响应头给出"抓这一帧时窗口在哪"，那就是这帧的锚点，精确到抓帧时刻；
-          // 靠请求时刻推算会差几十毫秒的位移，快速拖动时就是拖影。
-          const hx = Number(res.headers.get('X-Win-X'));
-          const hy = Number(res.headers.get('X-Win-Y'));
-          if (isFinite(hx) && isFinite(hy)) {
-            frameX = hx; frameY = hy;
-            // 静止时直接用服务端读数校准窗口坐标：拖动增量是累加的，久了会漂
-            // （DPR 取整、丢帧），漂了就整块画面错位。拖动中不能校准——那正是补偿在起作用。
-            if (winX === null || performance.now() - lastShiftAt > 220) { winX = hx; winY = hy; }
-          }
-          okFrames++;
-          missFrames = 0;
-          failStreak = 0;
-          paint();
-        } else {
-          missFrames++;
-          failStreak++;
-        }
-      } catch (e) {
+  const canvasVisible = () => cv.style.display !== 'none';
+  // 只切 display，不碰画布内容：透明模式下退回显示时还是原来那张帧，不会白一下。
+  const setCanvasVisible = on => {
+    const want = on ? '' : 'none';
+    if (cv.style.display !== want) cv.style.display = want;
+  };
+  // 撤掉长等待。返回 true = 确实撤掉了一个长 timer（调用方可以马上补一帧）。
+  const cancelWait = () => {
+    if (!longWait) return false;
+    clearTimeout(tickTimer);
+    tickTimer = 0;
+    longWait = false;
+    return true;
+  };
+  const schedule = ms => {
+    clearTimeout(tickTimer);
+    longWait = ms > HOT_MS;
+    tickTimer = setTimeout(tick, ms);
+  };
+  // 抓一帧。true = 拿到新帧（缓存已更新），false = 失败（失败时自己决定要不要退避）。
+  async function grab() {
+    // 记下"发请求那一刻"的窗口位置：抓到的帧就对应这个位置。
+    try {
+      const res = await fetch('/mini/backdrop.jpg?t=' + Date.now(), { cache: 'no-store' });
+      if (!res.ok) {
         missFrames++;
         failStreak++;
-        if (failStreak === 3) flashLog('小地图背景抓不到（' + e.message + '）');
+        // 503 = 后端在说"现在抓不了"（窗口没隐身 / 抓帧失败）。这不是"偶尔丢一帧"，
+        // 满速重试只会每秒刷 60 次失败 —— 直接退避，canvas 先藏起来。
+        if (res.status === 503) { backoff = true; setCanvasVisible(false); }
+        return false;
       }
-      if (failStreak >= 5) {
-        // 连续抓不到就别再黑着：给一块深色，至少地图看得清。
-        if (!cache.width) {
-          fit();
-          ctx.fillStyle = 'rgba(11,20,24,1)';
-          ctx.fillRect(0, 0, cv.width, cv.height);
+      const bmp = await createImageBitmap(await res.blob());
+      // 缓存**保持帧的原始尺寸**（整窗 420x500），绝不缩放到画布大小 ——
+      // 缩放到 420x451 会把纵向压掉 9.8%，那就是"背景和真实背景错位"。
+      if (cache.width !== bmp.width || cache.height !== bmp.height) {
+        cache.width = bmp.width; cache.height = bmp.height;
+      }
+      cctx.drawImage(bmp, 0, 0);
+      if (bmp.close) bmp.close();
+      // 响应头给出"抓这一帧时窗口在哪"，那就是这帧的锚点，精确到抓帧时刻；
+      // 靠请求时刻推算会差几十毫秒的位移，快速拖动时就是拖影。
+      const hx = Number(res.headers.get('X-Win-X'));
+      const hy = Number(res.headers.get('X-Win-Y'));
+      if (isFinite(hx) && isFinite(hy)) {
+        frameX = hx; frameY = hy;
+        // 静止时直接用服务端读数校准窗口坐标：拖动增量是累加的，久了会漂
+        // （DPR 取整、丢帧），漂了就整块画面错位。拖动中不能校准——那正是补偿在起作用。
+        if (winX === null || performance.now() - lastShiftAt > 220) { winX = hx; winY = hy; }
+        // 服务端读数变了 = 窗口被**外部**挪动（不是本页 shift 推的），也算"动过"：
+        // 这一段保持 16ms 跟手，别让外部挪窗看起来一顿一顿。
+        if (hx !== lastFrameX || hy !== lastFrameY) {
+          lastFrameX = hx; lastFrameY = hy;
+          lastMoveAt = Date.now();
         }
       }
-      busy = false;
+      okFrames++;
+      missFrames = 0;
+      failStreak = 0;
+      // 退避中 canvas 是 display:none 的：这时**不能** fit()/paint() ——
+      // clientWidth 是 0，fit() 会把画布缩成 1x1，恢复显示后就是一片废像素。
+      // 只更新缓存，等恢复时补一帧。
+      if (canvasVisible()) { fit(); paint(); }
+      return true;
+    } catch (e) {
+      missFrames++;
+      failStreak++;
+      if (failStreak === 3) flashLog('小地图背景抓不到（' + e.message + '）');
+      return false;
     }
-    setTimeout(tick, 16);
+  }
+  async function tick() {
+    tickTimer = 0;
+    longWait = false;
+    // 页面不可见（小窗被切走/最小化）：抓了也没人看，别发请求，只 1000ms 轮询一次。
+    if (document.hidden) { schedule(SLOW_MS); return; }
+    // 外壳要了实心点（mini-solid）：抓到的帧根本不会显示，直接停抓帧，
+    // 只每 1000ms 看一眼这个类还在不在（类一去掉，下面就会恢复抓帧）。
+    if (document.documentElement.classList.contains('mini-solid')) {
+      backoff = true;
+      setCanvasVisible(false);
+      schedule(SLOW_MS);
+      return;
+    }
+    if (!busy) {
+      busy = true;
+      const ok = await grab();
+      busy = false;
+      if (ok && backoff) {
+        // 退避解除：把 canvas 放回来，并且**立刻**重画一帧（这段时间它没跟上窗口位置）。
+        backoff = false;
+        setCanvasVisible(true);
+        fit();
+        paint();
+      }
+      if (!ok && failStreak >= 5 && !backoff && !cache.width) {
+        // 连续抓不到就别再黑着：给一块深色，至少地图看得清。
+        fit();
+        ctx.fillStyle = 'rgba(11,20,24,1)';
+        ctx.fillRect(0, 0, cv.width, cv.height);
+      }
+    }
+    const idle = Date.now() - lastMoveAt;
+    schedule(backoff ? SLOW_MS : (idle <= MOVE_HOLD_MS ? HOT_MS : IDLE_MS));
   }
   // 外壳拖动时先平移缓存帧，立刻有画面（这是消除拖影的关键），随后到达的新帧再校正。
   window.__miniShift = (dx, dy) => {
@@ -6255,17 +6395,32 @@ async function startBackdrop() {
     }
     winX += dx; winY += dy;
     lastShiftAt = performance.now();
+    lastMoveAt = Date.now();   // 刚动过 → 下一跳回到 16ms 跟手档
     paint();
+    // 静止等待（250ms）或退避（1000ms）期间被叫醒：立刻撤掉长 timer 并补抓一帧。
+    // 这是"降频不降跟手"的另一半 —— 只在**静止**时降频，一动马上回满速。
+    // 退避中不补帧（canvas 是 hidden 的，抓了也不显示），但也绝不能只撤表不补：
+    // 那样 timer 就断了。所以 cancelWait 只在非退避时调用。
+    if (!backoff && cancelWait() && !busy) tick();
   };
   // 拖动结束时把缓存帧重新对齐到当前位置，避免残留位移。
   // 拖动结束：只重画一遍。绝不能把 frameX 直接改成 winX —— 那等于谎称
   // "缓存帧就是当前位置的画面"，画面会先跳一下再被真帧拉回来。
   // 帧的真实坐标由响应头给出，下一帧（≤33ms）自然归零。
   window.__miniSettle = () => { paint(); };
-  window.addEventListener('resize', fit);
+  // 退避期间 canvas 是 display:none：clientWidth=0，fit() 会把画布缩成 1x1，所以先问一句。
+  window.addEventListener('resize', () => { if (canvasVisible()) fit(); });
+  // 恢复可见立刻补一帧：等 1000ms 轮询的话，用户看到的是"切回来背景还是几十秒前那张"。
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) return;
+    lastMoveAt = Date.now();
+    cancelWait();
+    if (!busy) tick();
+  });
   window.__miniBackdrop = () => ({
     ok: okFrames, miss: missFrames, w: cv.width, h: cv.height, alpha: backdropPanelAlpha,
     win: winX === null ? null : [winX, winY], frame: frameX === null ? null : [frameX, frameY],
+    idle: Date.now() - lastMoveAt, backoff: backoff, visible: canvasVisible(),
     dx: winX === null || frameX === null ? null : Math.round((winX - frameX) * dpr()),
     dy: winY === null || frameY === null ? null : Math.round((winY - frameY) * dpr()),
   });

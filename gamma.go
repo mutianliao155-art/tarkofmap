@@ -247,7 +247,9 @@ func saveGammaState() {
 	if err != nil || exeFolder == "" {
 		return
 	}
-	_ = os.WriteFile(gammaStatePath(), data, 0o644)
+	// 原子写：这个文件是启动时 recoverGammaOnStart 的输入，半截 JSON 会被
+	// loadGammaStateFile 判为无效、直接当默认值，表现为"上次的伽马没还原"。
+	_ = writeFileAtomic(gammaStatePath(), data)
 }
 
 // gammaApply 把参数写到每一台显示器，返回成功的显示器数量。

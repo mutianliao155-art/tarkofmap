@@ -37,7 +37,9 @@ func urlFilePath() string {
 }
 
 func writeURLFile(url string) {
-	_ = os.WriteFile(urlFilePath(), []byte(url+"\n"), 0o644)
+	// 原子写：savedURL 在"已经有一份在跑、但窗口叫不出来"时是唯一兜底地址，
+	// 半截内容会让 probeURL 直接失败、退化成"已经在运行"的弹窗。
+	_ = writeFileAtomic(urlFilePath(), []byte(url+"\n"))
 }
 
 // savedURL 读上次写下的地址；读不到返回空串。

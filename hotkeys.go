@@ -215,7 +215,9 @@ func saveHotkeys() {
 	if err != nil {
 		return
 	}
-	_ = os.WriteFile(hotkeyPath(), data, 0o644)
+	// 原子写：改键一次写一次，半截 JSON 会被 loadHotkeys 当成"没有文件"，
+	// 用户的自定义键位静默回到默认。
+	_ = writeFileAtomic(hotkeyPath(), data)
 }
 
 func hotkeySnapshot() []map[string]any {

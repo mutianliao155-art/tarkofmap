@@ -56,101 +56,110 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 			return
 		}
 		// 只覆盖这次带过来的字段：手机端 / 旧版页面只发 ids、done，不能把剧情进度清掉。
-		state := loadTaskState()
-		if body.IDs != nil || body.Done != nil {
-			state.IDs = filterTaskIDs(body.IDs)
-			state.Done = filterTaskIDs(body.Done)
-		}
-		if body.Story != nil {
-			state.Story = filterStoryIDs(body.Story)
-		}
-		if body.StoryDone != nil {
-			state.StoryDone = filterStoryIDs(body.StoryDone)
-		}
-		// 手动勾选也按前置链补完成：能接这个任务，说明它前面那串必然已经做完了。
-		// 网页自己会先补一次（界面立刻能看到）；这里补的是手机端、旧页面和直接调接口的。
 		//
-		// 只用「这次新勾的」当证据，不拿文件里的历史当证据：否则把一个任务从已完成
-		// 里撤销掉，它会被自己的后续任务立刻推回来，撤销就失效了。
-		prev := loadTaskState()
-		prevDone := map[string]bool{}
-		for _, id := range prev.Done {
-			prevDone[id] = true
-		}
-		prevActive := map[string]bool{}
-		for _, id := range prev.IDs {
-			prevActive[id] = true
-		}
+		// 整段「读 → 改 → 写」放进 mutateTaskState（taskStateMu）：
+		//   - 以前这里读了两次 loadTaskState()，一次当「当前状态」、一次当「改动前的样子」。
+		//     两次读之间文件可能已经被日志同步 / 后台截图同步改过，于是「新勾了哪些」算错，
+		//     补前置的种子就错；而且最后那次整份写回会把别人刚写的结论盖掉。
+		//     现在只在锁里读一次，改之前先把 prev 快照出来，两次读合并成一次。
+		//   - 写盘统一走 saveTaskState（备份 + 原子写），不再自己 Marshal + writeFileAtomic。
+		var added []string
+		var names []string
 		graph := loadQuestGraph(exeFolder)
-		doneSet := map[string]bool{}
-		for _, id := range state.Done {
-			doneSet[id] = true
-		}
-		activeSet := map[string]bool{}
-		for _, id := range state.IDs {
-			activeSet[id] = true
-		}
-		seeds := map[string]bool{}
-		for id := range doneSet {
-			if !prevDone[id] {
-				seeds[id] = true
+		err := mutateTaskState(func(state *taskState) (bool, error) {
+			prevDone := map[string]bool{}
+			for _, id := range state.Done {
+				prevDone[id] = true
 			}
-		}
-		for id := range activeSet {
-			if !prevActive[id] {
-				seeds[id] = true
+			prevActive := map[string]bool{}
+			for _, id := range state.IDs {
+				prevActive[id] = true
 			}
-		}
-		added, _ := closePrereqs(graph, seeds, doneSet, activeSet)
-		if added == nil {
-			added = []string{}
-		}
-		state.Done = keysOf(doneSet)
-		state.IDs = keysOf(activeSet)
-		// 手动勾选是玩家自己点的，比任何自动来源都权威：记上来源和「此刻是哪一代」，
-		// 以后转生清理旧代时**不会**动这些。
-		gen := questCurrentGen()
-		now := questNowStamp()
-		// 把账本挂到「列表里真正存在的 id」上，而不是本次差异集：
-		// 老用户的进度是在来源账本上线之前写进去的，来源为空。第一次走这个接口时
-		// 如果只标记差异，整份老数据永远是「来源不明」—— 那转生时就分不清哪些是
-		// 应该清掉的日志结论。这里按当前列表补一次：手点保存过的都算 manual。
-		for _, id := range state.IDs {
-			markSource(&state, id, srcManual, now)
-			if _, ok := state.Gens[id]; !ok || state.Gens[id] == genUnknown {
+			if body.IDs != nil || body.Done != nil {
+				state.IDs = filterTaskIDs(body.IDs)
+				state.Done = filterTaskIDs(body.Done)
+			}
+			if body.Story != nil {
+				state.Story = filterStoryIDs(body.Story)
+			}
+			if body.StoryDone != nil {
+				state.StoryDone = filterStoryIDs(body.StoryDone)
+			}
+			// 手动勾选也按前置链补完成：能接这个任务，说明它前面那串必然已经做完了。
+			// 网页自己会先补一次（界面立刻能看到）；这里补的是手机端、旧页面和直接调接口的。
+			//
+			// 只用「这次新勾的」当证据，不拿文件里的历史当证据：否则把一个任务从已完成
+			// 里撤销掉，它会被自己的后续任务立刻推回来，撤销就失效了。
+			doneSet := map[string]bool{}
+			for _, id := range state.Done {
+				doneSet[id] = true
+			}
+			activeSet := map[string]bool{}
+			for _, id := range state.IDs {
+				activeSet[id] = true
+			}
+			seeds := map[string]bool{}
+			for id := range doneSet {
+				if !prevDone[id] {
+					seeds[id] = true
+				}
+			}
+			for id := range activeSet {
+				if !prevActive[id] {
+					seeds[id] = true
+				}
+			}
+			added, _ = closePrereqs(graph, seeds, doneSet, activeSet)
+			if added == nil {
+				added = []string{}
+			}
+			state.Done = keysOf(doneSet)
+			state.IDs = keysOf(activeSet)
+			// 手动勾选是玩家自己点的，比任何自动来源都权威：记上来源和「此刻是哪一代」，
+			// 以后转生清理旧代时**不会**动这些。
+			gen := questCurrentGen()
+			now := questNowStamp()
+			// 把账本挂到「列表里真正存在的 id」上，而不是本次差异集：
+			// 老用户的进度是在来源账本上线之前写进去的，来源为空。第一次走这个接口时
+			// 如果只标记差异，整份老数据永远是「来源不明」—— 那转生时就分不清哪些是
+			// 应该清掉的日志结论。这里按当前列表补一次：手点保存过的都算 manual。
+			for _, id := range state.IDs {
+				markSource(state, id, srcManual, now)
+				if _, ok := state.Gens[id]; !ok || state.Gens[id] == genUnknown {
+					state.Gens[id] = gen
+				}
+			}
+			for _, id := range state.Done {
+				markSource(state, id, srcManual, now)
+				if _, ok := state.Gens[id]; !ok || state.Gens[id] == genUnknown {
+					state.Gens[id] = gen
+				}
+			}
+			for id := range seeds {
+				markSource(state, id, srcManual, now)
 				state.Gens[id] = gen
 			}
-		}
-		for _, id := range state.Done {
-			markSource(&state, id, srcManual, now)
-			if _, ok := state.Gens[id]; !ok || state.Gens[id] == genUnknown {
-				state.Gens[id] = gen
+			for _, id := range added {
+				markSource(state, id, srcPrereq, now)
+				if _, ok := state.Gens[id]; !ok || state.Gens[id] == genUnknown {
+					state.Gens[id] = gen
+				}
 			}
-		}
-		for id := range seeds {
-			markSource(&state, id, srcManual, now)
-			state.Gens[id] = gen
-		}
-		for _, id := range added {
-			markSource(&state, id, srcPrereq, now)
-			if _, ok := state.Gens[id]; !ok || state.Gens[id] == genUnknown {
-				state.Gens[id] = gen
+			names = make([]string, 0, len(added))
+			for _, id := range added {
+				if n := graph.name[id]; n != "" {
+					names = append(names, n)
+				} else {
+					names = append(names, id)
+				}
 			}
-		}
-		data, _ := json.Marshal(state)
-		if err := writeFileAtomic(selectedTasksPath(), data); err != nil {
+			return true, nil
+		})
+		if err != nil {
 			http.Error(w, "Cannot save", 500)
 			return
 		}
 		invalidatePhoneBoardCache()
-		names := make([]string, 0, len(added))
-		for _, id := range added {
-			if n := graph.name[id]; n != "" {
-				names = append(names, n)
-			} else {
-				names = append(names, id)
-			}
-		}
 		if len(added) > 0 {
 			logEvent("task state: 勾选补前置 %d 个", len(added))
 		}
@@ -170,46 +179,56 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 			return
 		}
 		graph := loadQuestGraph(exeFolder)
-		state := loadTaskState()
-		done := map[string]bool{}
-		for _, id := range state.Done {
-			done[id] = true
-		}
-		active := map[string]bool{}
-		for _, id := range state.IDs {
-			active[id] = true
-		}
-		added, cleared := closePrereqs(graph, nil, done, active)
-		if added == nil {
-			added = []string{}
-		}
-		if cleared == nil {
-			cleared = []string{}
-		}
-		names := make([]string, 0, len(added))
-		for _, id := range added {
-			if n := graph.name[id]; n != "" {
-				names = append(names, n)
-			} else {
-				names = append(names, id)
+		// 和 /tasks-selected 一样：读 → 改 → 写在 taskStateMu 里一次做完。
+		var added, cleared, names []string
+		var result map[string]any
+		unchanged := false
+		err := mutateTaskState(func(state *taskState) (bool, error) {
+			done := map[string]bool{}
+			for _, id := range state.Done {
+				done[id] = true
 			}
-		}
-		result := map[string]any{"added": added, "names": names, "cleared": cleared}
-		if len(added) == 0 && len(cleared) == 0 {
-			result["unchanged"] = true
-			json.NewEncoder(w).Encode(result)
+			active := map[string]bool{}
+			for _, id := range state.IDs {
+				active[id] = true
+			}
+			added, cleared = closePrereqs(graph, nil, done, active)
+			if added == nil {
+				added = []string{}
+			}
+			if cleared == nil {
+				cleared = []string{}
+			}
+			names = make([]string, 0, len(added))
+			for _, id := range added {
+				if n := graph.name[id]; n != "" {
+					names = append(names, n)
+				} else {
+					names = append(names, id)
+				}
+			}
+			result = map[string]any{"added": added, "names": names, "cleared": cleared}
+			if len(added) == 0 && len(cleared) == 0 {
+				result["unchanged"] = true
+				unchanged = true
+				return false, nil
+			}
+			state.Done = keysOf(done)
+			state.IDs = keysOf(active)
+			now := questNowStamp()
+			gen := questCurrentGen()
+			for _, id := range added {
+				markSource(state, id, srcPrereq, now)
+				state.Gens[id] = gen
+			}
+			return true, nil
+		})
+		if err != nil {
+			http.Error(w, "Cannot save", 500)
 			return
 		}
-		state.Done = keysOf(done)
-		state.IDs = keysOf(active)
-		now := questNowStamp()
-		gen := questCurrentGen()
-		for _, id := range added {
-			markSource(&state, id, srcPrereq, now)
-			state.Gens[id] = gen
-		}
-		if err := saveTaskState(state); err != nil {
-			http.Error(w, "Cannot save", 500)
+		if unchanged {
+			json.NewEncoder(w).Encode(result)
 			return
 		}
 		invalidatePhoneBoardCache()
@@ -400,6 +419,14 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 		}
 		if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host {
 			http.Error(w, "Invalid origin", 403)
+			return
+		}
+		// 全扫正在跑时直接拒掉单张扫描：两边会同时起 OCR（runOcr 里还有一道闸门，
+		// 但排队会把全扫的每一页都拖慢，慢到超时就被 forceKillTree 打掉 → 漏任务）。
+		// 409 而不是排队等：全扫一跑就是十几页，等完用户早以为「点了没反应」。
+		if allScan.isRunning() {
+			w.WriteHeader(http.StatusConflict)
+			json.NewEncoder(w).Encode(map[string]string{"error": "全扫正在进行，先等它跑完再点「抓一张」"})
 			return
 		}
 		shot, ok := newestShotFile(env.folder)

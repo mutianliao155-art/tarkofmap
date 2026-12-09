@@ -26,6 +26,9 @@ func registerSystemRoutes(mux *http.ServeMux, env *appEnv) {
 				time.Sleep(200 * time.Millisecond)
 				// os.Exit 不会跑 main 里的 defer，显示器得在这里先还原。
 				gammaShutdown()
+				// 小地图进程也得在这里收掉：它自己靠 3 秒 × 3 次的探活才反应，
+				// 这段时间主进程已经没了、窗口还挂在那儿，就是用户看到的孤儿小窗。
+				killMiniProcess()
 				os.Exit(0)
 			}()
 		})

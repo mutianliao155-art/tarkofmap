@@ -35,13 +35,21 @@ func messageBox(text, title string) {
 func fatal(v ...any) {
 	logEvent("fatal: %v", fmt.Sprint(v...))
 	messageBox(fmt.Sprint(v...), "塔科夫本地地图")
+	// os.Exit 不会跑 main 里的 defer gammaShutdown()，这里得自己还原一次：
+	// 走到 fatal 的常见路径是启动早期失败，而上一轮可能已经套过伽马。
+	gammaShutdown()
 	os.Exit(1)
 }
 
 // hideWindow keeps a console program launched from this GUI binary (reg.exe and
-// friends) from flashing a black window: CREATE_NO_WINDOW | SW_HIDE.
+// friends) from flashing a black window: CREATE_NO_WINDOW.
+//
+// 不再带 HideWindow（STARTF_USESHOWWINDOW + SW_HIDE）：它把子进程的"首次显示"
+// 强制成隐藏，注册表/命令行工具本身无所谓，但这条 helper 也被别的子进程复用，
+// 一旦哪个需要窗口的进程走这里就永远显示不出来。本程序是 windowsgui 子系统，
+// 子进程不带控制台也不会自己弹黑框，CREATE_NO_WINDOW 已经够。
 func hideWindow(cmd *exec.Cmd) *exec.Cmd {
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
 	return cmd
 }
 

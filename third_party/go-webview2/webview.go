@@ -8,6 +8,7 @@ import (
 	"errors"
 	"log"
 	"reflect"
+	"runtime"
 	"strconv"
 	"sync"
 	"unsafe"
@@ -421,14 +422,26 @@ func (w *webview) Destroy() {
 }
 
 func (w *webview) Run() {
+	// 消息循环必须钉死在一条 OS 线程上：窗口属于创建它的那个线程，GetMessage 也只从
+	// 本线程的队列取消息。Go 调度器随时可能把 goroutine 挪到别的线程 —— 那样
+	// DispatchMessageW 就在错的线程上调窗口过程，WM_DESTROY 里的 PostQuitMessage
+	// 也会投到错的队列，窗口关掉了循环却退不出来。
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	var msg w32.Msg
 	for {
-		_, _, _ = w32.User32GetMessageW.Call(
+		r, _, _ := w32.User32GetMessageW.Call(
 			uintptr(unsafe.Pointer(&msg)),
 			0,
 			0,
 			0,
 		)
+		// GetMessageW 的三种返回：>0 取到消息、0 收到 WM_QUIT、-1 出错。
+		// 旧代码只看 msg.Message，出错（-1）时消息内容根本不更新、循环永远不退出，
+		// 进程就 100% CPU 空转。<=0 一律跳出。
+		if int32(r) <= 0 {
+			return
+		}
 		if msg.Message == w32.WMApp {
 			w.m.Lock()
 			q := append([]func(){}, w.dispatchq...)
@@ -440,7 +453,7 @@ func (w *webview) Run() {
 		} else if msg.Message == w32.WMQuit {
 			return
 		}
-		r, _, _ := w32.User32GetAncestor.Call(uintptr(msg.Hwnd), w32.GARoot)
+		r, _, _ = w32.User32GetAncestor.Call(uintptr(msg.Hwnd), w32.GARoot)
 		r, _, _ = w32.User32IsDialogMessage.Call(r, uintptr(unsafe.Pointer(&msg)))
 		if r != 0 {
 			continue

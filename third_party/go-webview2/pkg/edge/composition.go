@@ -204,6 +204,15 @@ func comRelease(p uintptr) {
 	}
 }
 
+// comAddRef 给 p 加一个引用（IUnknown::AddRef，vtbl 索引 1），与 comRelease 成对。
+// 需要它的地方：回调里拿到的接口指针要留到窗口销毁，就得自己持一份引用 ——
+// 运行时在 Invoke 返回后可能把回调给的那份放掉，留下的就是悬空指针。
+func comAddRef(p uintptr) {
+	if p != 0 {
+		comCall(p, 1)
+	}
+}
+
 // comCall 调用 p 的第 index 个虚函数。
 func comCall(p uintptr, index int, args ...uintptr) uintptr {
 	if p == 0 {
@@ -349,6 +358,13 @@ func (e *Chromium) CompositionControllerCompleted(res uintptr, compositionContro
 		e.compositionErr = fmt.Errorf("CreateCoreWebView2CompositionController 失败: 0x%08x", res)
 		return 0
 	}
+	// 先自己 AddRef 再存：e.compositionController 要活到窗口销毁
+	// （SendMouse / PutRootVisualTarget / CompositionReady 都在读它），
+	// 而回调参数里那份引用归"回调期间"所有 —— 运行时在 Invoke 返回后放掉它，
+	// 之后再用就是悬空指针（表现是随机的 SendMouseInput 崩溃/无效参数）。
+	// ICoreWebView2CompositionController 只继承 IUnknown，索引 1 就是 AddRef；
+	// 与 chromium.go 里 windowed controller 的 initController 是同一个做法。
+	comAddRef(compositionController)
 	e.compositionController = compositionController
 
 	// 同一个对象也实现 ICoreWebView2Controller，尺寸/可见性/焦点都走它。

@@ -841,18 +841,24 @@ func questGenCheck(root string) int {
 	}
 	dropped := 0
 	if plan.Action == "upgrade" || plan.Action == "reset" || plan.Cutoff != "" {
-		state := loadTaskState()
-		gone := dropStaleGen(&state, plan.Cutoff)
-		if len(gone) > 0 {
+		// 读 → 摘 → 写在 taskStateMu 里一次做完（和网页勾选 / 截图同步是同一份文件）。
+		// 这里**不能**再嵌一层 mutateTaskState：dropStaleGen 是纯函数，只需要拿到当前状态。
+		var gone []string
+		err := mutateTaskState(func(state *taskState) (bool, error) {
+			gone = dropStaleGen(state, plan.Cutoff)
+			if len(gone) == 0 {
+				return false, nil
+			}
 			state.Done = keysOf(sliceToSet(state.Done))
 			state.IDs = keysOf(sliceToSet(state.IDs))
-			if err := saveTaskState(state); err != nil {
-				logEvent("quest gen: 摘旧代失败: %v", err)
-			} else {
-				dropped = len(gone)
-				// 摘掉旧代结论 = 任务列表变了，手机面板下一屏必须是新的。
-				invalidatePhoneBoardCache()
-			}
+			return true, nil
+		})
+		if err != nil {
+			logEvent("quest gen: 摘旧代失败: %v", err)
+		} else if len(gone) > 0 {
+			dropped = len(gone)
+			// 摘掉旧代结论 = 任务列表变了，手机面板下一屏必须是新的。
+			invalidatePhoneBoardCache()
 		}
 	}
 	// sweep 是每轮都要做的幂等复核，别每 3 秒刷一行日志。
@@ -1066,107 +1072,148 @@ func parseQuestApply(root string, events []questEvent) questSyncResult {
 	// 和「内存里记没记过」搅在一起，结果是新追加的完成事件一次都进不了进度。
 	// 现在的语义：日志说的是自己的历史，进度是现在的状态 —— 日志里完成而进度里还没有就补上，
 	// 已经有了就什么都不做（既不重复报，也不撤销玩家手动勾的）。
-	state := loadTaskState()
-	done := map[string]bool{}
-	for _, id := range state.Done {
-		done[id] = true
-	}
-	active := map[string]bool{}
-	for _, id := range state.IDs {
-		active[id] = true
-	}
-	questApplied.Lock()
-	if questApplied.seen == nil {
-		questApplied.seen = map[string]bool{}
-	}
-	for _, ev := range events {
-		key := ev.ID + "|" + ev.Kind
-		// 失败 / 接任务事件只报一次：这两类没有「进度里有没有」这种可判据的现状，
-		// 只能靠 seen 防重。启动预热已经把历史事件全标成 seen，所以历史里的接任务
-		// 不会在重启后被重放成一堆「进行中」（v1.1.2 踩过：done 从 29 涨到 71）。
-		reported := questApplied.seen[key]
-		if ev.Kind == questFail || ev.Kind == questAccept {
-			questApplied.seen[key] = true
-		}
-		switch ev.Kind {
-		case questAccept:
-			if reported {
-				continue
-			}
-			// 接任务：写进「进行中」。两条不做的事：
-			//   - 不碰 done（接了就完成的推论是错的）；
-			//   - 已完成的任务不再加回 ids（同一任务二次接取只在换档后发生，
-			//     那种情况 questGenCheck 会先抬 cutoff 把旧的 done 摘掉）。
-			if done[ev.ID] || active[ev.ID] {
-				continue
-			}
-			active[ev.ID] = true
-			result.Accepted = append(result.Accepted, ev)
-		case questFail:
-			if reported {
-				continue
-			}
-			// 失败事件和完成事件一个道理：日志说的是「这一刻发生过什么」。
-			// 任务在不在 ids 里都先报一次，ids 里有才顺带拿掉。
-			delete(active, ev.ID)
-			result.Failed = append(result.Failed, ev)
-		default:
-			// 完成事件：进度里没有就补（不写 seen —— 下次轮询靠 done 判重）。
-			if done[ev.ID] {
-				continue
-			}
-			done[ev.ID] = true
-			delete(active, ev.ID)
-			result.Added = append(result.Added, ev)
-		}
-	}
-	questApplied.Unlock()
-	if len(result.Added) == 0 && len(result.Failed) == 0 && len(result.Accepted) == 0 {
-		return result
-	}
-	// 交完任务，它的前置必然也做完了 —— 和手动勾选走同一套推理。
+	//
+	// seen 的提交时机（v1.2.87 修）：以前在遍历事件时就地写 questApplied.seen[key] = true，
+	// 一旦后面 saveTaskState 失败（火绒锁文件、磁盘满），这条失败/接取事件就**永久丢了**：
+	// 内存里已标记「报过」，下一次轮询不会重放，而进度文件里什么都没留下。
+	// 现在先把要提交的 key 收集起来，**写盘成功之后**才批量提交。
+	//
+	// 整段「读 → 改 → 写」在 taskStateMu 里（和网页勾选 / 截图同步串行），
+	// 锁的顺序是 taskStateMu → questApplied；反过来没有（questStartupScan 只拿 questApplied），
+	// 所以不会死锁。注意 parseQuestApply 和 questGenCheck 是**先后**两次短锁段，
+	// 由 questSyncApply 依次调用，不是嵌套。
+	var pendingSeen []string
 	var unlockIdx *unlockIndex
-	var justDone []string
-	if len(result.Added) > 0 {
-		graph := loadQuestGraph(exeFolder)
-		seeds := map[string]bool{}
-		for _, ev := range result.Added {
-			seeds[ev.ID] = true
-			justDone = append(justDone, ev.ID)
+	err := mutateTaskState(func(state *taskState) (bool, error) {
+		done := map[string]bool{}
+		for _, id := range state.Done {
+			done[id] = true
 		}
-		// 先按「交任务之前」的 done 算解锁：同一轮交掉两条前置时，
-		// 用写回之后的 done 去看，后续任务永远「前置已齐」，永远漏报。
-		unlockIdx = loadUnlockIndex(exeFolder)
-		result.Unlocks = unlockIdx.unlockedBy(justDone, done, active, 6)
-		closePrereqs(graph, seeds, done, active)
-	}
-	state.Done = keysOf(done)
-	state.IDs = keysOf(active)
-	// 日志同步进来的记成 log，并打上「哪一代」。转生后这些会被 dropStaleGen 摘掉，
-	// 手动勾的和截图识别的不会。
-	gen := questCurrentGen()
-	for _, ev := range result.Added {
-		// forceLog 是给日志同步开的后门：这一条确实是「此刻从日志读到的交任务」，
-		// 和老数据的「来源不明」不是一回事 —— 必须敢标 srcLog，否则转生后
-		// 它和手动勾的混在一起，永远分不出来该清谁。
-		markSourceForce(&state, ev.ID, srcLog, ev.Time)
-		state.Gens[ev.ID] = gen
-	}
-	for _, ev := range result.Accepted {
-		// 接任务同样记 log + 代次：换档之后这一代接的也不该继续挂着。
-		// 走 markSourceForce 而不是手写 —— 它已经保证「manual / shot 永不降级成 log」，
-		// 也顺手把 at 填上（dropStaleGen 靠 at 和 cutoff 比大小清旧代）。
-		markSourceForce(&state, ev.ID, srcLog, ev.Time)
-		state.Gens[ev.ID] = gen
-	}
-	for _, ev := range result.Failed {
-		if _, ok := state.Sources[ev.ID]; !ok {
-			state.Sources[ev.ID] = srcLog
+		active := map[string]bool{}
+		for _, id := range state.IDs {
+			active[id] = true
+		}
+		// 先把「这些 key 之前报过没有」一次性取出来，别在整个遍历里攥着 questApplied 的锁。
+		questApplied.Lock()
+		if questApplied.seen == nil {
+			questApplied.seen = map[string]bool{}
+		}
+		reported := make(map[string]bool, len(events))
+		for _, ev := range events {
+			if ev.Kind == questFail || ev.Kind == questAccept {
+				reported[ev.ID+"|"+ev.Kind] = questApplied.seen[ev.ID+"|"+ev.Kind]
+			}
+		}
+		questApplied.Unlock()
+		pendingSeen = pendingSeen[:0]
+		for _, ev := range events {
+			key := ev.ID + "|" + ev.Kind
+			// 失败 / 接任务事件只报一次：这两类没有「进度里有没有」这种可判据的现状，
+			// 只能靠 seen 防重。启动预热已经把历史事件全标成 seen，所以历史里的接任务
+			// 不会在重启后被重放成一堆「进行中」（v1.1.2 踩过：done 从 29 涨到 71）。
+			wasReported := reported[key]
+			if ev.Kind == questFail || ev.Kind == questAccept {
+				pendingSeen = append(pendingSeen, key)
+			}
+			switch ev.Kind {
+			case questAccept:
+				if wasReported {
+					continue
+				}
+				// 接任务：写进「进行中」。两条不做的事：
+				//   - 不碰 done（接了就完成的推论是错的）；
+				//   - 已完成的任务不再加回 ids（同一任务二次接取只在换档后发生，
+				//     那种情况 questGenCheck 会先抬 cutoff 把旧的 done 摘掉）。
+				if done[ev.ID] || active[ev.ID] {
+					continue
+				}
+				active[ev.ID] = true
+				result.Accepted = append(result.Accepted, ev)
+			case questFail:
+				if wasReported {
+					continue
+				}
+				// 失败事件和完成事件一个道理：日志说的是「这一刻发生过什么」。
+				// 任务在不在 ids 里都先报一次，ids 里有才顺带拿掉。
+				delete(active, ev.ID)
+				result.Failed = append(result.Failed, ev)
+			default:
+				// 完成事件：进度里没有就补（不写 seen —— 下次轮询靠 done 判重）。
+				if done[ev.ID] {
+					continue
+				}
+				done[ev.ID] = true
+				delete(active, ev.ID)
+				result.Added = append(result.Added, ev)
+			}
+		}
+		if len(result.Added) == 0 && len(result.Failed) == 0 && len(result.Accepted) == 0 {
+			return false, nil
+		}
+		// 交完任务，它的前置必然也做完了 —— 和手动勾选走同一套推理。
+		var justDone []string
+		if len(result.Added) > 0 {
+			graph := loadQuestGraph(exeFolder)
+			seeds := map[string]bool{}
+			for _, ev := range result.Added {
+				seeds[ev.ID] = true
+				justDone = append(justDone, ev.ID)
+			}
+			// 先按「交任务之前」的 done 算解锁：同一轮交掉两条前置时，
+			// 用写回之后的 done 去看，后续任务永远「前置已齐」，永远漏报。
+			unlockIdx = loadUnlockIndex(exeFolder)
+			result.Unlocks = unlockIdx.unlockedBy(justDone, done, active, 6)
+			closePrereqs(graph, seeds, done, active)
+		}
+		state.Done = keysOf(done)
+		state.IDs = keysOf(active)
+		// 日志同步进来的记成 log，并打上「哪一代」。转生后这些会被 dropStaleGen 摘掉，
+		// 手动勾的和截图识别的不会。
+		gen := questCurrentGen()
+		for _, ev := range result.Added {
+			// forceLog 是给日志同步开的后门：这一条确实是「此刻从日志读到的交任务」，
+			// 和老数据的「来源不明」不是一回事 —— 必须敢标 srcLog，否则转生后
+			// 它和手动勾的混在一起，永远分不出来该清谁。
+			markSourceForce(state, ev.ID, srcLog, ev.Time)
 			state.Gens[ev.ID] = gen
 		}
-	}
-	if err := saveTaskState(state); err != nil {
+		for _, ev := range result.Accepted {
+			// 接任务同样记 log + 代次：换档之后这一代接的也不该继续挂着。
+			// 走 markSourceForce 而不是手写 —— 它已经保证「manual / shot 永不降级成 log」，
+			// 也顺手把 at 填上（dropStaleGen 靠 at 和 cutoff 比大小清旧代）。
+			markSourceForce(state, ev.ID, srcLog, ev.Time)
+			state.Gens[ev.ID] = gen
+		}
+		for _, ev := range result.Failed {
+			// 失败事件也要落账本，但**不能降级**：已经手勾 / 截图确认过的不动。
+			// 以前这里是 `if _, ok := state.Sources[ev.ID]; !ok { state.Sources[...] = srcLog }` ——
+			// 老文件读出来 Sources 是 nil map，这一行直接 panic（现在 loadTaskState 已经
+			// 保证非 nil，但走 markSourceForce 才是一处收口：nil 保护 + manual/shot 不降级）。
+			markSourceForce(state, ev.ID, srcLog, ev.Time)
+			if _, ok := state.Gens[ev.ID]; !ok || state.Gens[ev.ID] == genUnknown {
+				state.Gens[ev.ID] = gen
+			}
+		}
+		return true, nil
+	})
+	if err != nil {
+		// 写盘失败：pendingSeen 一条都不提交，下一次轮询会把同一批事件重新报出来。
 		logEvent("quest sync: save failed: %v", err)
+		return result
+	}
+	// 写盘成功才提交 seen（失败事件/接取事件各报一次）。
+	if len(pendingSeen) > 0 {
+		questApplied.Lock()
+		if questApplied.seen == nil {
+			questApplied.seen = map[string]bool{}
+		}
+		for _, key := range pendingSeen {
+			questApplied.seen[key] = true
+		}
+		questApplied.Unlock()
+	}
+	if len(result.Added) == 0 && len(result.Failed) == 0 && len(result.Accepted) == 0 {
+		// 这一轮没有任何新结论（全是已报过 / 进度里已经有）：没写盘，也就没有 Changed。
 		return result
 	}
 	// 日志交任务/接任务都改了进度，手机面板要立刻反映（不然用户会以为没同步上再点一次）。

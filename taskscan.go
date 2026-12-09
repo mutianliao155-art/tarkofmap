@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode"
@@ -57,6 +58,14 @@ func utf16LEBase64(s string) string {
 func runOcr(path string, timeout time.Duration, scale float64) (string, error) {
 	if scale <= 0 {
 		scale = 1
+	}
+	// 全局只放一个 OCR 进来（见 ocrSlots 的说明）。拿不到闸门时也按 timeout 放弃，
+	// 免得一次卡死的 OCR 把后面所有调用无限期堵在这里。
+	select {
+	case ocrSlots <- struct{}{}:
+		defer func() { <-ocrSlots }()
+	case <-time.After(timeout):
+		return "", fmt.Errorf("OCR 排队超时（%s）：另一个识别还在跑", timeout)
 	}
 	cmd := exec.Command("powershell.exe",
 		"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
@@ -192,7 +201,57 @@ type scanReply struct {
 // taskLevelByName 是任务名 → 等级，专给「编号被 OCR 吃掉」时挑段落用。
 // 例：游戏里写着「惩罚者 - 1」，OCR 只认出「惩罚者」，这个名字在库里只对应分段的几条，
 // 取等级最低的那段（玩家一般从第一段开始做），总比整条丢掉、界面上少一个任务强。
+//
+// 读它的是 bestNameIn（HTTP 扫描 + 后台截图同步，多个 goroutine 同时在跑），
+// 写它的是 taskNames / taskNameIndex（每次扫描前重读 tasks.json）。
+// 以前没有任何保护：一边遍历一边被整份替换，Go 会直接抛
+// 「fatal error: concurrent map read and map write」—— 那是 runtime 级别的崩溃，
+// recover 接不住，整个程序当场没了。现在读写都走 taskLevelMu。
 var taskLevelByName = map[string]int{}
+
+// taskLevelByID 记每个任务的等级（同名任务里有的其实是不同等级的不同章节，
+// 「新起点」就有 25/30/35/40 四段）。和 taskLevelByName 共用一把锁：
+// 两者都是 taskNameIndex 一次写、扫描线程随时读，锁分开没有意义。
+var taskLevelByID = map[string]int{}
+
+// taskLevelMu 保护上面两张「名字/ID → 等级」索引表。
+var taskLevelMu sync.RWMutex
+
+// setTaskLevels 整份换掉两张索引表（读 tasks.json 之后调）。
+func setTaskLevels(byName map[string]int, byID map[string]int) {
+	taskLevelMu.Lock()
+	if byName != nil {
+		taskLevelByName = byName
+	}
+	if byID != nil {
+		taskLevelByID = byID
+	}
+	taskLevelMu.Unlock()
+}
+
+// taskLevelOfName 取一个任务名的等级（没记过就是 0）。
+func taskLevelOfName(name string) int {
+	taskLevelMu.RLock()
+	lv := taskLevelByName[name]
+	taskLevelMu.RUnlock()
+	return lv
+}
+
+// taskLevelOfID 取一个任务 id 的等级（没记过就是 0）。
+func taskLevelOfID(id string) int {
+	taskLevelMu.RLock()
+	lv := taskLevelByID[id]
+	taskLevelMu.RUnlock()
+	return lv
+}
+
+// ocrSlots 是 OCR 子进程的全局闸门：同一时刻只允许一个 powershell 在跑。
+//
+// 为什么必须串行：一次 OCR 要起 powershell + WinRT，单张就是几百毫秒到几秒；
+// 以前「全扫」和「抓一张」/后台截图同步会同时各起一个，CPU 抢满、识别变慢，
+// 而慢到超时就会被 forceKillTree 打掉，表现为「扫到一半漏任务」。
+// 闸门放在 runOcr 里而不是各个调用点：调用点有六处，漏一处就等于没有。
+var ocrSlots = make(chan struct{}, 1)
 
 // taskNames 从 tasks.json 里取任务名（与页面用同一份数据，程序目录的文件优先）。
 func taskNames(dir string) []string {
@@ -215,7 +274,9 @@ func taskNames(dir string) []string {
 			}
 		}
 	}
+	taskLevelMu.Lock()
 	taskLevelByName = levels
+	taskLevelMu.Unlock()
 	sort.Strings(names)
 	return names
 }
@@ -468,6 +529,9 @@ func bestNameIn(line string, names, normNames []string) (int, int) {
 		return -1, best
 	}
 	cand, candLevel := -1, 0
+	// 只有这条兜底路径会读 taskLevelByName，持读锁遍历即可（写者是 taskNames）。
+	taskLevelMu.RLock()
+	defer taskLevelMu.RUnlock()
 	for i, nn := range normNames {
 		if nn == "" || len(digitRuns(nn)) == 0 {
 			continue

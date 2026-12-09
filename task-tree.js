@@ -54,6 +54,14 @@
       .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
   }
 
+  // 外链协议白名单：t.vid 来自 yx-tasks.json（第三方抓来的数据），
+  // 直接拼进 <a href> 等于让数据决定跳转协议 —— javascript: / data: 在 WebView2 里能跑。
+  // 只放行 http(s)，其余返回空串，调用处据此不输出这个 <a>。
+  function safeHttpUrl(v) {
+    var s = String(v == null ? '' : v).trim();
+    return /^https?:\/\//i.test(s) ? s : '';
+  }
+
   function ensure() {
     if (loading) return loading;
     loading = Promise.all([
@@ -508,8 +516,10 @@
     if (t.dlg) h.push('<div class="tr-sec"><h5>交任务对白</h5><div class="tr-dlg">' + esc(t.dlg) + '</div></div>');
     if (t.h) h.push('<div class="tr-sec"><h5>提示</h5><p class="tr-p">' + esc(t.h) + '</p></div>');
 
-    if (t.vid) {
-      h.push('<div class="tr-sec"><h5>视频</h5><div class="tr-row"><a class="tr-link" href="' + esc(t.vid) + '" target="_blank" rel="noopener">' + esc(t.vid) + '</a></div></div>');
+    // 协议不过白名单就整条不输出（标题还在，只是没有可点的链接）。
+    var vidUrl = safeHttpUrl(t.vid);
+    if (vidUrl) {
+      h.push('<div class="tr-sec"><h5>视频</h5><div class="tr-row"><a class="tr-link" href="' + esc(vidUrl) + '" target="_blank" rel="noopener">' + esc(vidUrl) + '</a></div></div>');
     }
 
     if (t.pre && t.pre.length) {

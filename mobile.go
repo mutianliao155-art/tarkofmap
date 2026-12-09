@@ -39,7 +39,11 @@ func phoneConfig(dir string) (port, token string) {
 		return port, ""
 	}
 	token = hex.EncodeToString(key[:])
-	if err := os.WriteFile(path, []byte(token+"\n"), 0o600); err != nil {
+	// 原子写：令牌只生成一次，半截文件会让下次启动重新生成一个新令牌 ——
+	// 手机上收藏的地址与已配好的面板全部失效，而且没有任何提示。
+	// 注意 writeFileAtomic 建临时文件用的是 0o644（Windows 上 perm 只影响只读属性，
+	// 真正的访问控制来自目录 ACL，所以与原来的 0o600 没有实际差别）。
+	if err := writeFileAtomic(path, []byte(token+"\n")); err != nil {
 		// 写不进令牌文件，手机端这一轮就用不了；只留日志没人看得见，顺手弹一下。
 		logEvent("phone token file %s: %v", path, err)
 		messageBox(fmt.Sprintf("手机令牌写不进 %s：\v%v\n这一轮手机端用不了，但地图本身不受影响。", path, err), "塔科夫本地地图")

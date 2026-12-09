@@ -161,7 +161,9 @@ func rememberMap(id, raid string) {
 	lastMap.ID, lastMap.Raid = id, raid
 	lastMap.Unlock()
 	if data, err := json.Marshal(struct{ ID, Raid string }{id, raid}); err == nil {
-		_ = os.WriteFile(lastMapPath(), data, 0o644)
+		// 原子写：每进一局都要重写一次，被杀进程时留半截 JSON 会让
+		// rememberedMap 静默退回"没有上一局"，用户看到的是开局前不铺图。
+		_ = writeFileAtomic(lastMapPath(), data)
 	}
 }
 
@@ -241,8 +243,20 @@ func filterStoryIDs(in []string) []string {
 }
 
 // loadTaskState 读任务状态：ids = 进行中，done = 已完成。旧文件只有 ids 也能正常读。
+//
+// 三张账本表（sources / gens / at）在这里就初始化成空 map，**不留 nil**：
+// 老文件里没有这几段，读出来是 nil map，任何一处 `state.Sources[id] = …` 的裸赋值
+// 都会 panic（后台截图同步就在 goroutine 里，panic 直接带走整个进程）。
+// 空 map 不会污染文件：字段都带 omitempty，空 map 序列化时整段省略，
+// 所以「老文件读进来再写出去」的字节形状和以前一样。
 func loadTaskState() taskState {
-	state := taskState{IDs: []string{}, Done: []string{}}
+	state := taskState{
+		IDs:     []string{},
+		Done:    []string{},
+		Sources: map[string]string{},
+		Gens:    map[string]int{},
+		At:      map[string]string{},
+	}
 	data, err := os.ReadFile(selectedTasksPath())
 	if err != nil || !json.Valid(data) {
 		return state
@@ -279,22 +293,22 @@ func loadTaskState() taskState {
 	state.Done = filterTaskIDs(state.Done)
 	state.Story = filterStoryIDs(state.Story)
 	state.StoryDone = filterStoryIDs(state.StoryDone)
-	// 账本：老文件里没有这几段，读不到就留 nil（表示「来源不明」）。
+	// 账本：老文件里没有这几段，读不到就留上面建好的空 map（表示「来源不明」）。
 	if value, ok := stored["sources"]; ok {
 		var m map[string]string
-		if json.Unmarshal(value, &m) == nil {
+		if json.Unmarshal(value, &m) == nil && m != nil {
 			state.Sources = m
 		}
 	}
 	if value, ok := stored["gens"]; ok {
 		var m map[string]int
-		if json.Unmarshal(value, &m) == nil {
+		if json.Unmarshal(value, &m) == nil && m != nil {
 			state.Gens = m
 		}
 	}
 	if value, ok := stored["at"]; ok {
 		var m map[string]string
-		if json.Unmarshal(value, &m) == nil {
+		if json.Unmarshal(value, &m) == nil && m != nil {
 			state.At = m
 		}
 	}
@@ -466,6 +480,13 @@ func main() {
 		}
 		return
 	}
+
+	// 单实例一拿到就建激活事件，别等窗口起来：从 CreateMutex 成功到
+	// runWindowUI 里 startActivationListener 之间有一整段（读配置、起 HTTP、
+	// WebView2 初始化，几百毫秒到几秒）。这期间用户再双击一次，第二个实例
+	// OpenEventW 拿不到句柄 → 走"已经在运行"的弹窗分支，第一次双击就白费了。
+	// ensureActivationEvent 幂等，startActivationListener 里再调不会重复建。
+	ensureActivationEvent()
 
 	logEvent("start args=%q", os.Args)
 	logEvent("version %s", versionLine())

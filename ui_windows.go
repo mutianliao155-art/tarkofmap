@@ -82,6 +82,7 @@ var (
 	procCreateWindowExW          = user32.NewProc("CreateWindowExW")
 	procLoadImageW               = user32.NewProc("LoadImageW")
 	procCreateIconFromResourceEx = user32.NewProc("CreateIconFromResourceEx")
+	procDestroyIcon              = user32.NewProc("DestroyIcon")
 	procSendMessageW             = user32.NewProc("SendMessageW")
 	procShowWindow               = user32.NewProc("ShowWindow")
 	procSetForegroundWindow      = user32.NewProc("SetForegroundWindow")
@@ -494,15 +495,21 @@ func stopTray() {
 	hwnd := desktop.trayHwnd
 	icon := desktop.trayIcon
 	desktop.trayHwnd = 0
+	desktop.trayIcon = 0
 	desktop.Unlock()
-	if hwnd == 0 {
-		return
+	// 托盘窗口没建起来（hwnd==0）时图标照样是我们建的，一样要收。
+	if hwnd != 0 {
+		iconData := notifyIconDataW{HWnd: hwnd, UID: 1}
+		iconData.CbSize = uint32(unsafe.Sizeof(iconData))
+		procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&iconData)))
+		procPostMessageW.Call(hwnd, wmClose, 0, 0)
 	}
-	iconData := notifyIconDataW{HWnd: hwnd, UID: 1}
-	iconData.CbSize = uint32(unsafe.Sizeof(iconData))
-	procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&iconData)))
-	procPostMessageW.Call(hwnd, wmClose, 0, 0)
-	_ = icon
+	// CreateIconFromResourceEx 建的是**我们自己持有**的 HICON，系统不会替我们收：
+	// Shell_NotifyIcon 只是把它画进托盘。不 DestroyIcon 就每启动一次漏一个。
+	// 顺序放在 NIM_DELETE 之后 —— 先销毁再删托盘项，托盘里会留一格空白。
+	if icon != 0 {
+		procDestroyIcon.Call(icon)
+	}
 }
 
 // windowDataPaths 返回依次尝试的 WebView2 用户数据目录。
@@ -712,6 +719,15 @@ func runWindowUI(url string) (ok bool) {
 	win.Run()
 	killMiniProcess()
 
+	// 窗口图标也是我们自己 CreateIconFromResourceEx 建的，窗口销毁后系统不会再替我们
+	// 释放；三个 HICON（大/小/托盘）各自独立，逐个收。托盘图标已在 stopTray 里收掉，
+	// 这里只管窗口上那两个。放在 win.Run() 之后：窗口还活着时销毁图标会让标题栏变白块。
+	for _, icon := range []uintptr{bigIcon, smallIcon} {
+		if icon != 0 {
+			procDestroyIcon.Call(icon)
+		}
+	}
+
 	desktop.Lock()
 	desktop.hwnd = 0
 	desktop.win = nil
@@ -725,7 +741,16 @@ const activationEventName = "Local\\TarkovLocalMap.Activate"
 // activationHandle 是第一个实例创建的命名事件；后来的实例只负责点它一下。
 var activationHandle uintptr
 
+// ensureActivationEvent 建（或复用）命名激活事件。幂等：已经建过就直接返回。
+//
+// 幂等是必须的：main 在单实例检查通过后立刻调一次（抢在窗口/WebView2 起来之前，
+// 免得第二个实例在这段空窗期里 OpenEvent 不到、只能弹"已经在运行"），
+// runWindowUI 里的 startActivationListener 还会再调一次。不判空就会每调一次
+// CreateEventW 拿一个新句柄覆盖旧句柄 —— 同一个内核对象多一个引用，旧句柄永远不关。
 func ensureActivationEvent() {
+	if activationHandle != 0 {
+		return
+	}
 	name, err := syscall.UTF16PtrFromString(activationEventName)
 	if err != nil {
 		return
@@ -942,6 +967,14 @@ func runMiniWindow(base string) (ok bool) {
 	// 之后才异步建出来的；在它之前切，PrintWindow 抓到的永远是空壳，抓帧失败
 	// 后 miniLayeredOn 根本置不了位。所以挪进 goroutine，让循环自己按 tick 重试。
 	go func() {
+		// 这条 goroutine 死掉不会带走进程，也不会有人再报错：initLayered 里的
+		// NewProc/Call、状态循环里的页面请求，任何一处 panic 都会让它静默消失，
+		// 用户看到的是"小地图开着但再也不跟随/不透明了"。兜住并留栈。
+		defer func() {
+			if r := recover(); r != nil {
+				logEvent("mini window loop failed: %v\n%s", r, debug.Stack())
+			}
+		}()
 		initLayered(hwnd)
 		// 透明度/穿透跟着主进程的状态走（主进程是唯一写者），顺带挂 Ctrl+Alt+M。
 		loopMiniWindowState(base, hwnd)
@@ -951,6 +984,12 @@ func runMiniWindow(base string) (ok bool) {
 }
 
 // watchMainServer 让置顶小窗跟着主程序走：主进程退出后自己关掉，不留孤儿窗口。
+//
+// 关窗口要**定向**发 WM_CLOSE，不能只靠 win.Terminate()：Terminate 内部是
+// PostQuitMessage，它投递的是「调用线程」的消息队列 —— 这里是探测用的 goroutine，
+// 不是建窗口的那个 UI 线程，投出去的 WM_QUIT 永远没人取，小窗照旧活着。
+// WM_CLOSE 走窗口自己的 wndproc：DestroyWindow → WM_DESTROY → PostQuitMessage，
+// 三步都在 UI 线程上，Run() 才会真的返回。
 func watchMainServer(base string, win webview.WebView) {
 	client := &http.Client{Timeout: 2 * time.Second}
 	fails := 0
@@ -961,7 +1000,12 @@ func watchMainServer(base string, win webview.WebView) {
 			fails++
 			if fails >= 3 {
 				logEvent("mini window: main server gone, closing")
-				win.Terminate()
+				if hwnd := uintptr(win.Window()); hwnd != 0 {
+					procPostMessageW.Call(hwnd, wmClose, 0, 0)
+				} else {
+					// 拿不到句柄（窗口还没建出来）时退回原路径，总比什么都不做要好。
+					win.Terminate()
+				}
 				return
 			}
 			continue

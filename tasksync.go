@@ -153,41 +153,6 @@ func applyShot(path, exeDir string) {
 		logEvent("task sync: %s matches=%d 少于 %d 个，跳过", filepath.Base(path), len(matches), taskSyncMinMatch)
 		return
 	}
-	state := loadTaskState()
-	ids := map[string]bool{}
-	for _, id := range state.IDs {
-		ids[id] = true
-	}
-	done := map[string]bool{}
-	for _, id := range state.Done {
-		done[id] = true
-	}
-	added, finished := 0, 0
-	for _, m := range matches {
-		cands := byName[m.Name]
-		if len(cands) == 0 {
-			continue
-		}
-		// 有几个任务同名（例如 PVP/PVE 两版，或「新起点」这种章节复用），
-		// 截图只给名字，所以先认当前状态里已经记着的那个；都没有才全都写。
-		for _, id := range pickTaskIDs(cands, done, ids, m.Status == "done") {
-			if m.Status == "done" {
-				if !done[id] {
-					finished++
-				}
-				done[id] = true
-				delete(ids, id)
-				continue
-			}
-			if done[id] {
-				continue // 已经标过完成的不回退成进行中
-			}
-			if !ids[id] {
-				added++
-			}
-			ids[id] = true
-		}
-	}
 	// 前置链：能接到这个任务，说明它前面那一串必然已经做完了。这里往前推到底。
 	//
 	// 认错章节的风险已经由 taskscan.go 的 digitsAgree 挡掉了（名字里的编号必须完全
@@ -195,52 +160,97 @@ func applyShot(path, exeDir string) {
 	// 差异，任务身份是准的，所以也要当推前置的证据。以前只让 dist=0 参与，
 	// 结果「化学品 - 3」是靠放大才认出（dist=1），一直没能把「化学品 - 2」推成完成。
 	graph := loadQuestGraph(exeDir)
-	seeds := map[string]bool{}
+	// 截图认出来的记成 shot：转生清理旧代时同样保留 —— 那是玩家当下这一屏的真实状态。
+	shotAt := questNowStamp()
+	shotGen := questCurrentGen()
+
+	// 整段「读 → 改 → 写」都在 taskStateMu 里：后台截图同步是 5 个写者之一，
+	// 以前它拿着一份可能已经过期的快照 save，会把网页刚勾的进度整份盖回去。
+	added, finished := 0, 0
+	var prereqAdded []string
 	weak := map[string]bool{}
-	for _, m := range matches {
-		for _, id := range pickTaskIDs(byName[m.Name], done, ids, m.Status == "done") {
-			seeds[id] = true
-			if m.Dist > 0 {
-				weak[id] = true
+	err = mutateTaskState(func(state *taskState) (bool, error) {
+		ids := map[string]bool{}
+		for _, id := range state.IDs {
+			ids[id] = true
+		}
+		done := map[string]bool{}
+		for _, id := range state.Done {
+			done[id] = true
+		}
+		added, finished = 0, 0
+		for _, m := range matches {
+			cands := byName[m.Name]
+			if len(cands) == 0 {
+				continue
+			}
+			// 有几个任务同名（例如 PVP/PVE 两版，或「新起点」这种章节复用），
+			// 截图只给名字，所以先认当前状态里已经记着的那个；都没有才全都写。
+			for _, id := range pickTaskIDs(cands, done, ids, m.Status == "done") {
+				if m.Status == "done" {
+					if !done[id] {
+						finished++
+					}
+					done[id] = true
+					delete(ids, id)
+					continue
+				}
+				if done[id] {
+					continue // 已经标过完成的不回退成进行中
+				}
+				if !ids[id] {
+					added++
+				}
+				ids[id] = true
 			}
 		}
+		seeds := map[string]bool{}
+		for _, m := range matches {
+			for _, id := range pickTaskIDs(byName[m.Name], done, ids, m.Status == "done") {
+				seeds[id] = true
+				if m.Dist > 0 {
+					weak[id] = true
+				}
+			}
+		}
+		prereqAdded, _ = closePrereqs(graph, seeds, done, ids)
+		if len(seeds) > 0 {
+			logEvent("task sync: %s 证据 %s → 补前置 %d 个", filepath.Base(path), graph.describe(keysOf(seeds), 6), len(prereqAdded))
+		}
+		for id := range done {
+			// 已经完成的任务不该还挂在「进行中」。
+			delete(ids, id)
+		}
+		if added == 0 && finished == 0 && len(prereqAdded) == 0 {
+			return false, nil
+		}
+		state.IDs = keysOf(ids)
+		state.Done = keysOf(done)
+		for _, m := range matches {
+			for _, id := range pickTaskIDs(byName[m.Name], done, ids, m.Status == "done") {
+				// 走 markSourceForce：它会先把 Sources / Gens / At 三张表初始化好。
+				// 以前这里是裸赋值 `state.Sources[id] = srcShot`，老文件（还没有来源账本）
+				// 读出来是 nil map，这一行在后台 goroutine 里直接 panic，把整个进程带走 ——
+				// 而且 applyShot 外面虽然有 recover，panic 前那一刻的进度已经丢了。
+				markSourceForce(state, id, srcShot, shotAt)
+				state.Gens[id] = shotGen
+			}
+		}
+		for _, id := range prereqAdded {
+			markSource(state, id, srcPrereq, shotAt)
+			state.Gens[id] = shotGen
+		}
+		return true, nil
+	})
+	if err != nil {
+		setTaskSyncMsg("保存失败：" + firstLine(err.Error()))
+		return
 	}
-	prereqAdded, _ := closePrereqs(graph, seeds, done, ids)
-	if len(seeds) > 0 {
-		logEvent("task sync: %s 证据 %s → 补前置 %d 个", filepath.Base(path), graph.describe(keysOf(seeds), 6), len(prereqAdded))
-	}
-	for id := range done {
-		// 已经完成的任务不该还挂在「进行中」。
-		delete(ids, id)
-	}
-
 	if added == 0 && finished == 0 && len(prereqAdded) == 0 {
 		// 这条以前也静默：图认出来了、但进度没有任何变化（同一张图反复截、
 		// 任务早已记过），用户和排查的人都看不到「它其实处理过了」。
 		setTaskSyncMsg(filepath.Base(path) + " · 认出 " + itoa(len(matches)) + " 个，无变化")
 		logEvent("task sync: %s matches=%d added=0 finished=0 prereq=0 无变化", filepath.Base(path), len(matches))
-		return
-	}
-	state.IDs = keysOf(ids)
-	state.Done = keysOf(done)
-	// 截图认出来的记成 shot：转生清理旧代时同样保留 —— 那是玩家当下这一屏的真实状态。
-	shotAt := questNowStamp()
-	shotGen := questCurrentGen()
-	for _, m := range matches {
-		for _, id := range pickTaskIDs(byName[m.Name], done, ids, m.Status == "done") {
-			if _, ok := state.Sources[id]; !ok || state.Sources[id] == srcPrereq {
-				state.Sources[id] = srcShot
-			}
-			state.Gens[id] = shotGen
-			state.At[id] = shotAt
-		}
-	}
-	for _, id := range prereqAdded {
-		markSource(&state, id, srcPrereq, shotAt)
-		state.Gens[id] = shotGen
-	}
-	if err := saveTaskState(state); err != nil {
-		setTaskSyncMsg("保存失败：" + firstLine(err.Error()))
 		return
 	}
 	taskSync.mu.Lock()
@@ -265,9 +275,8 @@ func setTaskSyncMsg(msg string) {
 	taskSync.mu.Unlock()
 }
 
-// taskLevelByID 记每个任务的等级。同名任务里有的其实是不同等级的不同章节
-// （「新起点」就有 25/30/35/40 四段），靠等级才能挑出玩家此刻该做的那一段。
-var taskLevelByID = map[string]int{}
+// taskLevelByID / taskLevelByName 与保护它们的 taskLevelMu 都定义在 taskscan.go：
+// 扫描线程（bestNameIn）与截图同步（pickTaskIDs）读的是同一份索引。
 
 // pickTaskIDs 在「同名任务」的候选里挑出这次该更新的**一个** id。
 //
@@ -283,9 +292,10 @@ func pickTaskIDs(cands []string, done, active map[string]bool, wantDone bool) []
 	}
 	lowest := func(list []string) string {
 		best := list[0]
+		bestLevel := taskLevelOfID(best)
 		for _, id := range list[1:] {
-			if taskLevelByID[id] < taskLevelByID[best] {
-				best = id
+			if lv := taskLevelOfID(id); lv < bestLevel {
+				best, bestLevel = id, lv
 			}
 		}
 		return best
@@ -340,31 +350,54 @@ func taskNameIndex(dir string) ([]string, map[string][]string) {
 		byName[t.Name] = append(byName[t.Name], t.ID)
 		levels[t.ID] = t.Level
 	}
-	taskLevelByID = levels
+	setTaskLevels(nil, levels)
 	sort.Strings(names)
 	return names, byName
 }
 
+// taskStateMu 串行化 tasks-selected.json 的「读 → 改 → 写」。
+//
+// 这个文件有 5 个写者：网页 POST /tasks-selected、POST /close-prereqs、日志同步
+// （parseQuestApply）、代次清理（questGenCheck）、后台截图同步（applyShot）。
+// 它们各自 load → 改 → save，交错执行时后写的人会用**自己那份旧快照**把前一个人的
+// 结论整份盖掉（实测：网页刚勾的任务被后台截图同步的旧状态冲回去）。
+// 锁只保护这一份内存状态，**不要**在持锁区间里调 loadTaskState 之外的会再加锁的东西。
+var taskStateMu sync.Mutex
+
+// mutateTaskState 在持锁区间里完成 load → fn → save，是上面 5 个写者的唯一入口。
+//
+// fn 拿到的是**当前文件的最新状态**（每次都在锁内重新读），返回 changed=false 表示
+// 这次什么都没改，不写盘（省掉一次备份 + 一次 rename）。
+// fn 里绝对不能再去调 mutateTaskState / 任何持 taskStateMu 的函数 —— 那是自己等自己。
+// 已知的嵌套关系：questSyncApply 先调 questGenCheck 再调 parseQuestApply，两者是
+// **先后**两次独立的短锁段，不是嵌套，所以不会死锁；以后改这里要重新确认这一点。
+func mutateTaskState(fn func(*taskState) (bool, error)) error {
+	taskStateMu.Lock()
+	defer taskStateMu.Unlock()
+	state := loadTaskState()
+	changed, err := fn(&state)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		return nil
+	}
+	return saveTaskState(state)
+}
+
 // saveTaskState 先备份现有文件再覆盖写，写坏了还能从 .bak 手工恢复。
-// 写本体走「临时文件 + rename」：直接 WriteFile 只截断不清空，进程要是写到一半
-// 被关掉/断电，这个文件就剩半截 JSON，进度会整份读不出来。rename 在同一个
-// 卷上是原子的，读的人只会看到旧版或新版。
+// 写本体走 writeFileAtomic（唯一临时名 + rename）：直接 WriteFile 只截断不清空，进程要是
+// 写到一半被关掉/断电，这个文件就剩半截 JSON，进度会整份读不出来；而手写固定名
+// `path + ".tmp"` 会让并发的两个写者互相截断对方的内容（见 atomicfile.go 的说明）。
+//
+// 调用方必须已经持有 taskStateMu（走 mutateTaskState 就是持锁的）。
 func saveTaskState(state taskState) error {
 	backupSelectedTasks()
 	data, err := json.Marshal(state)
 	if err != nil {
 		return err
 	}
-	path := selectedTasksPath()
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return nil
+	return writeFileAtomic(selectedTasksPath(), data)
 }
 
 // backupSelectedTasks 把当前文件复制成 tasks-selected.json.<时间戳>.bak，只留最近几份。

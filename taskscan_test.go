@@ -2,10 +2,11 @@ package main
 
 import (
 	"os"
-	"time"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 func TestNormOCR(t *testing.T) {
@@ -308,4 +309,77 @@ func TestBestNameInFakeDash(t *testing.T) {
 	if idx != 2 {
 		t.Fatalf("「临行密密缝一1」应命中第 2 条，得到 %d", idx)
 	}
+}
+
+// TestTaskLevelByNameConcurrent：扫描线程（bestNameIn）和「每次扫描前重读 tasks.json」
+// （taskNames / taskNameIndex）会同时动 taskLevelByName / taskLevelByID。
+//
+// 以前这两张表是裸 map：一边遍历一边被整份替换，Go 会抛
+// 「fatal error: concurrent map read and map write」—— runtime 级崩溃，recover 接不住。
+// 现在读写都走 taskLevelMu。这条测试用 -race 跑最有判别力，但即便不开 -race，
+// 「一遍遍整份替换 + 同时遍历」也足以在旧代码上把 fatal error 打出来。
+func TestTaskLevelByNameConcurrent(t *testing.T) {
+	dir := t.TempDir()
+	// 真实的一小份 tasks.json：taskNames / taskNameIndex 都从磁盘读它。
+	body := `{"tasks":[
+		{"id":"aaaaaaaaaaaaaaaaaaaaaa01","name":"惩罚者 - 1","level":0},
+		{"id":"aaaaaaaaaaaaaaaaaaaaaa02","name":"惩罚者 - 2","level":10},
+		{"id":"aaaaaaaaaaaaaaaaaaaaaa03","name":"湿活 - 5","level":8},
+		{"id":"aaaaaaaaaaaaaaaaaaaaaa04","name":"新起点","level":25},
+		{"id":"aaaaaaaaaaaaaaaaaaaaaa05","name":"新起点","level":30}
+	]}`
+	if err := os.WriteFile(filepath.Join(dir, "tasks.json"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	taskLevelMu.Lock()
+	oldByName, oldByID := taskLevelByName, taskLevelByID
+	taskLevelMu.Unlock()
+	t.Cleanup(func() {
+		taskLevelMu.Lock()
+		taskLevelByName, taskLevelByID = oldByName, oldByID
+		taskLevelMu.Unlock()
+	})
+
+	names := []string{"惩罚者 - 1", "惩罚者 - 2", "湿活 - 5"}
+	norm := make([]string, len(names))
+	for i, n := range names {
+		norm[i] = normOCR(n)
+	}
+
+	const rounds = 200
+	var wg sync.WaitGroup
+	// 写者：模拟「每次扫描前重读任务库」。
+	for w := 0; w < 2; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < rounds; i++ {
+				if got := taskNames(dir); len(got) == 0 {
+					t.Errorf("taskNames 读不到任务名")
+					return
+				}
+				taskNameIndex(dir)
+			}
+		}()
+	}
+	// 读者：模拟并发扫描（编号被吃掉时走 taskLevelByName 的兜底分支）。
+	for r := 0; r < 3; r++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < rounds; i++ {
+				if idx, _ := bestNameIn(normOCR("惩 罚 者"), names, norm); idx != 0 {
+					t.Errorf("兜底应命中等级最低的「惩罚者 - 1」，得到 %d", idx)
+					return
+				}
+				if got := pickTaskIDs([]string{"aaaaaaaaaaaaaaaaaaaaaa04", "aaaaaaaaaaaaaaaaaaaaaa05"},
+					map[string]bool{}, map[string]bool{}, false); len(got) != 1 || got[0] != "aaaaaaaaaaaaaaaaaaaaaa04" {
+					t.Errorf("同名任务应挑等级最低的 25 段，得到 %v", got)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
