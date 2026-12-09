@@ -21,7 +21,7 @@ import (
 
 // extracts.json 只在这里嵌一次：它走 /extracts.json 的白名单路由（loadLayerFile），
 // 根路径的 FileServer 永远轮不到它。以前两处都写，二进制里白躺 23 KB。
-//go:embed maps/*.svg maps/*.png maps.json index.html app.css app.js items-ui.js task-tree.js ui-shell.js mini.html phone.html manifest.webmanifest qr.js keys.json tasks.json taskgear.json story.json TarkovLocalMap.ico
+//go:embed maps/*.svg maps/*.png maps.json index.html app.css app.js app-route.js app-mini.js app-panels.js items-ui.js task-tree.js ui-shell.js mini.html phone.html manifest.webmanifest qr.js keys.json tasks.json taskgear.json story.json TarkovLocalMap.ico
 var assets embed.FS
 
 // task-steps.json / yx-taskpoints.json 不再嵌二进制：运行期没有任何代码读它们，
