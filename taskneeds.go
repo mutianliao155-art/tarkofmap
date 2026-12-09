@@ -69,7 +69,25 @@ type taskNeedSet struct {
 var taskNeedStore struct {
 	sync.Mutex
 	byTask map[string]map[string]*taskNeedItem
+	// byItem 是反过来的那张表：物品 id → 需要它的任务 id 列表（按 task id 升序）。
+	// 手机面板要回答「这件东西有没有任务要」，以前是遍历整张 byTask（1200+ 个任务）
+	// 去找同一个物品 id —— 每件物品一次全表扫描。有了它就是一次 map 查表。
+	byItem map[string][]string
 	stamp  string
+}
+
+// taskNeedSnap 是同一次构建出来的两张只读表。
+// 必须一起取：分开查会出现「按任务查是新的、按物品查还是旧的」这种半新半旧的组合。
+type taskNeedSnap struct {
+	byTask map[string]map[string]*taskNeedItem
+	byItem map[string][]string
+}
+
+// taskNeedSnapshot 返回当前索引的只读快照（建好之后不再改写，遍历是安全的）。
+func taskNeedSnapshot() taskNeedSnap {
+	taskNeedStore.Lock()
+	defer taskNeedStore.Unlock()
+	return taskNeedSnap{byTask: taskNeedStore.byTask, byItem: taskNeedStore.byItem}
 }
 
 // loadTaskNeedIndex 建「任务 → 物品」索引；三份源文件任一份变了就重建。
@@ -190,9 +208,25 @@ func buildTaskNeedIndex(stamp string) {
 		}
 	}
 
+	// 反向索引：物品 id → 需要它的任务 id 列表。
+	// 外层按 task id 排序后再攒，保证「同一件东西被哪几个任务要」这个列表的顺序固定
+	// （byTask[x] 是 map，直接迭代顺序随机，会让同一份数据两次跑出不同顺序）。
+	byItem := map[string][]string{}
+	taskIDs := make([]string, 0, len(byTask))
+	for taskID := range byTask {
+		taskIDs = append(taskIDs, taskID)
+	}
+	sort.Strings(taskIDs)
+	for _, taskID := range taskIDs {
+		for itemID := range byTask[taskID] {
+			byItem[itemID] = append(byItem[itemID], taskID)
+		}
+	}
+
 	taskNeedStore.byTask = byTask
+	taskNeedStore.byItem = byItem
 	taskNeedStore.stamp = stamp
-	logEvent("task needs: %d 个任务有物品清单", len(byTask))
+	logEvent("task needs: %d 个任务有物品清单 / %d 件物品被任务要", len(byTask), len(byItem))
 }
 
 // questItemObjective 报告这个目标类型是不是「要拿到/带上某件东西」。

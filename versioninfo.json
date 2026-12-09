@@ -3,13 +3,13 @@
 		"FileVersion": {
 			"Major": 1,
 			"Minor": 2,
-			"Patch": 88,
+			"Patch": 89,
 			"Build": 0
 		},
 		"ProductVersion": {
 			"Major": 1,
 			"Minor": 2,
-			"Patch": 88,
+			"Patch": 89,
 			"Build": 0
 		},
 		"FileFlagsMask": "3f",
@@ -22,14 +22,14 @@
 		"Comments": "本地自用的塔科夫离线地图：读截图坐标自动切图定位、任务步骤连线、小地图穿透。",
 		"CompanyName": "本地自用",
 		"FileDescription": "塔科夫本地地图",
-		"FileVersion": "1.2.88",
+		"FileVersion": "1.2.89",
 		"InternalName": "TarkovLocalMap",
 		"LegalCopyright": "本地自用，不对外分发",
 		"LegalTrademarks": "",
 		"OriginalFilename": "TarkovLocalMap.exe",
 		"PrivateBuild": "",
 		"ProductName": "塔科夫本地地图",
-		"ProductVersion": "1.2.88",
+		"ProductVersion": "1.2.89",
 		"SpecialBuild": ""
 	},
 	"VarFileInfo": {

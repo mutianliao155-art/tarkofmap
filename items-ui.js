@@ -14,8 +14,14 @@
   const btn = document.querySelector('#itembtn');
 
   const PAGE = 60;
+  // 搜索防抖：49xx 件物品每敲一个键就整份 compute 一次，中文输入法组词期间更是一串 input。
+  // 150ms 内只算最后一次；compositionend 立刻算一次（组词过程中不查）。
+  const SEARCH_DEBOUNCE = 150;
+  // 名称排序统一走同一个 Collator：Intl.Collator 构造一次比每次 localeCompare 建实例便宜得多。
+  const zhCollator = new Intl.Collator('zh-CN');
   let data = null, loading = null, visible = false;
   let rows = [], shown = 0, cur = '';
+  let searchT = 0, imeOn = false, lastQuery = null;
   const barterIdx = new Map(), craftIdx = new Map();
   // needs：物品 id → 需求画像（来自 /item-needs，启动时程序已经在后台建好索引）。
   let needs = null, needsLoading = null;
@@ -125,8 +131,12 @@ const num = n => (n === 0 || n == null) ? '—' : Number(n).toLocaleString('zh-C
   function compute() {
     if (!data) return;
     const q = searchEl.value.trim().toLowerCase();
+    lastQuery = searchEl.value.trim();
     const cat = catEl.value, sort = sortEl.value;
     const out = [];
+    // 排序前一次性把比较要用的数算好：排序比较器会被调用 O(n log n) 次（约 6 万次），
+    // 每次进去跑一遍 slotArea 的正则和 keepScore 的藏身处遍历，等于把 4993 件物品算几十遍。
+    const metrics = new Map();
     for (const id in data.items) {
       const it = data.items[id];
       if (cat && it.c !== cat) continue;
@@ -134,17 +144,27 @@ const num = n => (n === 0 || n == null) ? '—' : Number(n).toLocaleString('zh-C
         const hay = ((it.n || '') + ' ' + (it.e || '') + ' ' + (it.s || '')).toLowerCase();
         if (hay.indexOf(q) < 0) continue;
       }
+      metrics.set(id, {
+        price: priceOf(it),
+        ps: perSlot(it),
+        sell: bestSell(it),
+        weight: it.w || 0,
+        need: needScore(id),
+        keep: keepScore(id),
+        name: String(it.n || '')
+      });
       out.push([id, it]);
     }
+    const m = id => metrics.get(id);
     const cmp = {
-      flea: (a, b) => priceOf(b[1]) - priceOf(a[1]),
-      slot: (a, b) => perSlot(b[1]) - perSlot(a[1]),
-      sell: (a, b) => bestSell(b[1]) - bestSell(a[1]),
-      weight: (a, b) => (a[1].w || 0) - (b[1].w || 0),
-      need: (a, b) => needScore(b[0]) - needScore(a[0]),
-      keep: (a, b) => keepScore(b[0]) - keepScore(a[0]),
-      name: (a, b) => String(a[1].n || '').localeCompare(String(b[1].n || ''), 'zh-CN')
-    }[sort] || ((a, b) => priceOf(b[1]) - priceOf(a[1]));
+      flea: (a, b) => m(b[0]).price - m(a[0]).price,
+      slot: (a, b) => m(b[0]).ps - m(a[0]).ps,
+      sell: (a, b) => m(b[0]).sell - m(a[0]).sell,
+      weight: (a, b) => m(a[0]).weight - m(b[0]).weight,
+      need: (a, b) => m(b[0]).need - m(a[0]).need,
+      keep: (a, b) => m(b[0]).keep - m(a[0]).keep,
+      name: (a, b) => zhCollator.compare(m(a[0]).name, m(b[0]).name)
+    }[sort] || ((a, b) => m(b[0]).price - m(a[0]).price);
     out.sort(cmp);
     rows = out;
     shown = 0;
@@ -188,10 +208,8 @@ const num = n => (n === 0 || n == null) ? '—' : Number(n).toLocaleString('zh-C
       numEl.append(tag);
     }
     row.append(numEl);
-    row.onclick = () => { cur = id; renderDetail(id); markOn(); };
-    // 悬停看配方：兑换/制造在详情里要点进去才看得见，这里在列表上直接给一眼。
-    row.addEventListener('mouseenter', () => showHover(id, it, row));
-    row.addEventListener('mouseleave', hideHover);
+    // 行级监听器一律不挂：滚动加载到上万行时，每行 3 个监听器就是几万个常驻闭包。
+    // 点击 / 悬停统一走 #io-list 上的事件委托（见文件末尾），靠 data-id + closest 找回是哪一件。
     return row;
   }
 
@@ -200,9 +218,13 @@ const num = n => (n === 0 || n == null) ? '—' : Number(n).toLocaleString('zh-C
   // 数据全都已经索引好了（barterIdx / craftIdx），hover 不发请求。
   const hoverEl = document.querySelector('#io-hover');
   let hoverT = 0;
+  // 事件委托时要知道「当前悬停的是哪一行」：mouseover 会在子元素之间连续触发，
+  // 不记住上一行就会给同一行反复重画悬浮卡。
+  let hoverRowEl = null;
 
   function hideHover() {
     clearTimeout(hoverT);
+    hoverRowEl = null;
     if (hoverEl) hoverEl.hidden = true;
   }
 
@@ -644,7 +666,23 @@ const num = n => (n === 0 || n == null) ? '—' : Number(n).toLocaleString('zh-C
   if (btn) btn.onclick = open;
   document.querySelector('#io-close').onclick = close;
   el.addEventListener('mousedown', e => { if (e.target === el) close(); });
-  searchEl.addEventListener('input', compute);
+  // 搜索：150ms 防抖 + 中文输入法避让。组词过程中的 input 不查（拼音串在框里，查了全是 0 条），
+  // compositionend 立刻查一次，不用再等防抖。
+  function runSearch() {
+    clearTimeout(searchT);
+    searchT = setTimeout(() => {
+      // 组词结束那一拍已经用同样的值算过，这里再算一遍纯属白跑 4993 件。
+      if (searchEl.value.trim() === lastQuery) return;
+      compute();
+    }, SEARCH_DEBOUNCE);
+  }
+  searchEl.addEventListener('input', () => { if (!imeOn) runSearch(); });
+  searchEl.addEventListener('compositionstart', () => { imeOn = true; });
+  searchEl.addEventListener('compositionend', () => {
+    imeOn = false;
+    clearTimeout(searchT);
+    compute();
+  });
   catEl.addEventListener('change', compute);
   sortEl.addEventListener('change', compute);
   pveEl.addEventListener('change', () => { compute(); if (cur) renderDetail(cur); });
@@ -655,7 +693,36 @@ const num = n => (n === 0 || n == null) ? '—' : Number(n).toLocaleString('zh-C
   if (houseSaveEl) houseSaveEl.addEventListener('click', saveHouse);
   if (houseClearEl) houseClearEl.addEventListener('click', clearHouse);
   searchEl.addEventListener('keydown', e => {
-    if (e.key === 'Enter') { e.preventDefault(); compute(); }
+    // 组词时的回车是「上屏」，不是「立刻搜」。
+    if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); compute(); }
+  });
+  // 列表的两条事件委托：行是动态追加的（每次 60 行、可至上万行），
+  // 只在父容器上挂一次，靠 closest('.io-row') 找回行、data-id 找回物品。
+  listEl.addEventListener('click', e => {
+    const row = e.target.closest ? e.target.closest('.io-row') : null;
+    if (!row || !listEl.contains(row)) return;
+    const id = row.dataset.id;
+    if (!id || !data || !data.items[id]) return;
+    cur = id;
+    renderDetail(id);
+    markOn();
+  });
+  listEl.addEventListener('mouseover', e => {
+    const row = e.target.closest ? e.target.closest('.io-row') : null;
+    if (!row || row === hoverRowEl) return;
+    const id = row.dataset.id;
+    const it = id && data && data.items[id];
+    if (!it) return;
+    hoverRowEl = row;
+    // 悬停看配方：兑换/制造在详情里要点进去才看得见，这里在列表上直接给一眼。
+    showHover(id, it, row);
+  });
+  listEl.addEventListener('mouseout', e => {
+    const row = e.target.closest ? e.target.closest('.io-row') : null;
+    if (!row || row !== hoverRowEl) return;
+    // 在行内部（图片 / 文字）之间移动不算离开，否则悬浮卡会一闪一闪。
+    if (e.relatedTarget && row.contains(e.relatedTarget)) return;
+    hideHover();
   });
   listEl.addEventListener('scroll', () => {
     hideHover();

@@ -364,14 +364,119 @@ func latest(folder string, m Map, since time.Time) (*Position, error) {
 // 用文件 mtime 而不是文件名里的时间：文件名里没有日期，只有 `[00-23]` 这种时:分，
 // 跨天要猜。mtime 在本地截图文件夹上就是落盘那一刻，够用。
 func latestWithTime(folder string, m Map, since time.Time) (*Position, time.Time, error) {
+	pos, at, err := latestShotCached(folder, m, since)
+	return pos, at, err
+}
+
+// latestShotCacheTTL 是截图目录扫描结果的短期快照寿命。
+//
+// 主页面和小地图是**两个** 750ms 轮询者，都打 /position，也都会走到这里；
+// 目录里常态有 3000~5000 张 PNG，以前每轮都全量 stat 一遍 = 每秒几千次 stat。
+// 200ms 内同一 (folder, since) 复用同一份结果：750ms 的两个轮询者必然吃到同一份，
+// 而 since 一变（换局）key 就变，立刻重扫 —— 玩家看不到任何区别。
+const latestShotCacheTTL = 200 * time.Millisecond
+
+// latestShotFastCandidates 是逆序快路径最多看几张：截图文件名按时间递增，
+// 最新的坐标必然在这几张里。
+const latestShotFastCandidates = 12
+
+type latestShotResult struct {
+	folder string
+	// image 是这张图的底图路径：同一张截图在不同图上会算成不同的 u/v，
+	// 缓存键里必须带上它，否则手动换图后的 200ms 内会拿到按旧图投影算出来的坐标。
+	image string
+	since int64
+	pos   *Position
+	at    time.Time
+	err   error
+	built time.Time
+}
+
+var latestShotCache struct {
+	sync.Mutex
+	entry latestShotResult
+	valid bool
+}
+
+// latestShotCached 包一层 200ms 快照，真正的扫描在 scanLatestShot 里。
+func latestShotCached(folder string, m Map, since time.Time) (*Position, time.Time, error) {
+	key := since.UnixNano()
+	image := m.Image
+	if image == "" {
+		image = m.Title
+	}
+	now := time.Now()
+	latestShotCache.Lock()
+	if latestShotCache.valid && latestShotCache.entry.folder == folder && latestShotCache.entry.image == image &&
+		latestShotCache.entry.since == key && now.Sub(latestShotCache.entry.built) < latestShotCacheTTL {
+		hit := latestShotCache.entry
+		latestShotCache.Unlock()
+		return hit.pos, hit.at, hit.err
+	}
+	latestShotCache.Unlock()
+
+	pos, at, err := scanLatestShot(folder, m, since)
+
+	latestShotCache.Lock()
+	latestShotCache.entry = latestShotResult{folder: folder, image: image, since: key, pos: pos, at: at, err: err, built: now}
+	latestShotCache.valid = true
+	latestShotCache.Unlock()
+	return pos, at, err
+}
+
+// scanLatestShot 扫目录找「since 之后最新的一张带坐标截图」。
+//
+// 快路径：os.ReadDir 按文件名排序，截图文件名（`2026-12-05[17-08]_x,y,z_...png`）
+// 天然就是时间序，所以从末尾倒着最多看 12 个 PNG 就够了 —— 只对这几张调 parse() + Info()。
+// 一张带坐标的都找不到（目录里混着别的 PNG、或者有人手改过文件名）就整段回退到全量扫描，
+// 保证「遍历所有 PNG 取 mtime 最新」的原语义不丢。
+func scanLatestShot(folder string, m Map, since time.Time) (*Position, time.Time, error) {
 	entries, err := os.ReadDir(folder)
 	if err != nil {
 		return nil, time.Time{}, err
 	}
+	var tail []os.DirEntry
+	for i := len(entries) - 1; i >= 0 && len(tail) < latestShotFastCandidates; i-- {
+		if shotEntry(entries[i]) {
+			tail = append(tail, entries[i])
+		}
+	}
+	var result *Position
+	var newest time.Time
+	sawCoords := false
+	for _, entry := range tail {
+		position := parse(entry.Name(), m)
+		if position == nil {
+			continue
+		}
+		sawCoords = true
+		info, err := entry.Info()
+		if err != nil || info.ModTime().Before(since) {
+			continue
+		}
+		if result == nil || info.ModTime().After(newest) || (info.ModTime().Equal(newest) && entry.Name() > result.Name) {
+			result, newest = position, info.ModTime()
+		}
+	}
+	if result != nil {
+		return result, newest, nil
+	}
+	if sawCoords {
+		// 最新的这几张都带坐标、只是都早于 since —— 「这局还没拍过新图」。
+		// 文件名与 mtime 同序（截图工具按时间落盘），更老的名字只会更早，不必再去全量扫一遍。
+		return nil, time.Time{}, nil
+	}
+	// 快路径连一张带坐标的都没看到：目录里混着别的 PNG（`0成就.png`）、或者有人手改过文件名。
+	// 分不清是哪种，只能退回全量扫描，否则会静默少找一张。
+	return scanLatestShotAll(entries, m, since)
+}
+
+// scanLatestShotAll 是原来的全量扫描，作为快路径的兜底，语义逐字节保持不变。
+func scanLatestShotAll(entries []os.DirEntry, m Map, since time.Time) (*Position, time.Time, error) {
 	var result *Position
 	var newest time.Time
 	for _, entry := range entries {
-		if !entry.Type().IsRegular() || !strings.EqualFold(filepath.Ext(entry.Name()), ".png") {
+		if !shotEntry(entry) {
 			continue
 		}
 		position := parse(entry.Name(), m)
@@ -384,6 +489,11 @@ func latestWithTime(folder string, m Map, since time.Time) (*Position, time.Time
 		}
 	}
 	return result, newest, nil
+}
+
+// shotEntry 判断这一项是不是候选截图文件（普通文件 + .png）。
+func shotEntry(entry os.DirEntry) bool {
+	return entry.Type().IsRegular() && strings.EqualFold(filepath.Ext(entry.Name()), ".png")
 }
 
 var mapChoice struct {

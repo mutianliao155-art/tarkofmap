@@ -44,6 +44,19 @@ function miniPublish() {
   }, '*');
 }
 
+// ===== 带超时的 fetch（P1-D4）=====
+// 轮询用的是「一个布尔锁 + 下次轮询直接 return」的写法：连接半开（服务端不 RST、浏览器
+// 迟迟不 reject）时那个锁永远不释放，界面从此不再更新 —— 看起来像程序死了，其实只是
+// 一个请求挂在那儿。所有持锁轮询都必须走它，到点 abort 掉，catch/finally 才能把锁解开。
+function fetchT(url, opts, ms) {
+  const ac = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = setTimeout(() => { if (ac) { try { ac.abort(); } catch (_) {} } }, ms || 8000);
+  const o = Object.assign({}, opts);
+  if (ac) o.signal = ac.signal;
+  const done = () => clearTimeout(timer);
+  return fetch(url, o).then(r => { done(); return r; }, err => { done(); throw err; });
+}
+
 // ===== 版本号：从 /app-version 取，不写死在页面里 =====
 // 页面是 embed 进 exe 的，但同一个 exe 可能被换成不同版本；写死就会出现「exe 是 1.0.1、
 // 页脚还写 1.0.0」。exe 里 -X 注入的版本才是唯一真相，这里只负责显示。
@@ -615,12 +628,19 @@ function syncPoiBox() {
     s.removeAttribute('preserveAspectRatio');   // 默认 xMidYMid meet：和底图完全同一套映射，圆才是圆
   }
 }
+// 缓存 #map 的布局宽度（P1-D1）。clientWidth 是强制同步布局：点位层 9 个、一层几百个点，
+// 每帧又在 applyView 里逐点重算半径 —— 一帧能读上千次，全花在「重新算一遍布局」上。
+// 失效点只有三处：ResizeObserver（#map 尺寸变了）、window.resize、切图（showBase 换了底图）。
+// 缓存为 0（元素还没布局/被隐藏）时不写缓存，下次照旧直读 —— 别把 0 当成有效宽度。
+let poiPerW = 0;
+function poiPerReset() { poiPerW = 0; }
 function poiPer() {
   // 用地图元素自己的宽度，不是 #screen 的：竖图/长宽比不一时 #map 比 #screen 窄，
   // 用 #screen 算出来的点会随比例变大变小（储备站曾放大到 26px）。
   // 用布局宽度（clientWidth），不能用 getBoundingClientRect：后者已经把 view.z 的 transform 算进去了，
   // 再除一次 view.z 会让点随缩放倍数忽大忽小。
-  const mw = mapEl.clientWidth || screenEl.clientWidth || 1;
+  if (!poiPerW) poiPerW = mapEl.clientWidth || 0;
+  const mw = poiPerW || screenEl.clientWidth || 1;
   return poiW / mw;        // 1 屏幕像素 = 多少 viewBox 单位（view.z=1 时）
 }
 // 图层默认是开的（layerState 里没记录就当开）。少数几个例外记在这里：
@@ -737,8 +757,9 @@ function isPlaceMark(p) { return p && p.c === '地图标注' && p.n; }
 const PLACE_SIDES = ['r', 'l', 'b', 't', 'rb', 'lb', 'rt', 'lt'];
 // 把一条地名摆到圆点的指定一侧。updatePlaceLabels()（跟随缩放）和
 // declutterPlaceLabels()（试八个方向挑一个）都调它，避免两处各写一份 x/y 算错。
-function layoutPlaceLabel(t, side) {
-  const per = poiPer();
+// per 可选：批量摆位时由调用方在循环外算一次传进来（poiPer 读 clientWidth，能省就省）。
+function layoutPlaceLabel(t, side, per) {
+  if (per === undefined) per = poiPer();
   const r = POI_R.yxpoi;
   const gx = r + PLACE_LABEL_GAP, gy = r * 0.36;
   const down = r + PLACE_LABEL_GAP + PLACE_LABEL_PX * 0.98;
@@ -765,7 +786,7 @@ function updatePlaceLabels() {
     const cx = Number(t.dataset.cx), cy = Number(t.dataset.cy);
     t.setAttribute('font-size', fs.toFixed(3));
     t.setAttribute('stroke-width', (2.6 * per).toFixed(3));
-    layoutPlaceLabel(t, t.dataset.side || 'r');
+    layoutPlaceLabel(t, t.dataset.side || 'r', per);
     t.setAttribute('transform', 'translate(' + cx.toFixed(2) + ' ' + cy.toFixed(2) + ') scale(' + inv + ')');
   }
 }
@@ -773,20 +794,55 @@ function updatePlaceLabels() {
 // 让掉就完全认不出了，短的（大桥 / 村庄）收起来损失最小。
 // 只在缩放档位变化时重算：平移不改变彼此的相对位置，拖动时不必每帧量 174 个矩形。
 let placeLabelSig = '';
+// 八个方向各自的偏移量（屏幕像素）+ 对齐方式。必须和 layoutPlaceLabel() 里那套算法逐值一致，
+// 否则「离线算出来的框」和「真摆出来的框」对不上，会挑错方向。
+const PLACE_SIDE_GEOM = (() => {
+  const r = POI_R.yxpoi;
+  const gx = r + PLACE_LABEL_GAP, gy = r * 0.36;
+  const down = r + PLACE_LABEL_GAP + PLACE_LABEL_PX * 0.98;
+  return {
+    r: {anchor: 'start', x: gx, y: gy},
+    l: {anchor: 'end', x: -gx, y: gy},
+    b: {anchor: 'middle', x: 0, y: down},
+    t: {anchor: 'middle', x: 0, y: -gx},
+    rb: {anchor: 'start', x: gx, y: down},
+    lb: {anchor: 'end', x: -gx, y: down},
+    rt: {anchor: 'start', x: gx, y: -gx},
+    lt: {anchor: 'end', x: -gx, y: -gx},
+  };
+})();
 function declutterPlaceLabels(force) {
   // sig 里要带上「勾了几个任务」：任务圈是地名要让位的对象之一，任务一变占用就变了。
-  const sig = mapID + '|' + floorKey + '|' + view.z.toFixed(2) + '|' + layerOn('yx_label')
+  // 缩放指纹只到 0.1 档（P1-D1）：0.01 档时滚一格就要重排 170 多个地名，
+  // 而 0.1 档内字宽/偏移只差零点几个像素，重叠判定的胜负不变。
+  const sig = mapID + '|' + floorKey + '|' + view.z.toFixed(1) + '|' + layerOn('yx_label')
     + '|' + selectedTasks.size + ',' + doneTasks.size + (layerOn('showdonepoi') ? 'd' : '');
   if (!force && sig === placeLabelSig) return;
   placeLabelSig = sig;
   const nodes = [...document.querySelectorAll('#yxpoi text.plabel')];
+  const per = poiPer();   // 循环外算一次，别再每条标签读一次 clientWidth
   // 全部先放出来再判：上一轮被收起来的节点 getBoundingClientRect 是 0，直接量会一路跳过。
   for (const t of nodes) {
-    if (t.dataset.side !== 'r') layoutPlaceLabel(t, 'r');
+    if (t.dataset.side !== 'r') layoutPlaceLabel(t, 'r', per);
     t.classList.remove('overlap');
     t.classList.remove('dup');
   }
   if (!layerOn('yx_label') || !nodes.length) return;
+  // 一次批量读：每条标签的固有尺寸 + 圆点的屏幕中心。
+  // 写完 170 个节点再统一读，只在这一次触发布局 —— 8 个方向各写一遍再各量一遍的老写法
+  // 是 8×N 次读写交替，每次都强制同步回流（海关缩放时肉眼可见地卡一下）。
+  const rects = new Map();
+  for (const t of nodes) {
+    const bb = t.getBoundingClientRect();
+    const dot = t.previousSibling;
+    const db = dot && dot.getBoundingClientRect ? dot.getBoundingClientRect() : null;
+    if (!bb.width || !bb.height || !db || !db.width) { rects.set(t, null); continue; }
+    const cx = db.left + db.width / 2, cy = db.top + db.height / 2;
+    // 'r' 的锚点是 (cx+gx, cy+gy)：量出来的框相对基线的上下沿对 8 个方向通用（同字号、同基线），
+    // 横向换 anchor 只是平移，宽度 w 不变。
+    const baseline = cy + PLACE_SIDE_GEOM.r.y;
+    rects.set(t, {cx, cy, w: bb.width, top: bb.top - baseline, bottom: bb.bottom - baseline});
+  }
   // 同名点几乎重叠时只留一个：源数据里「轮机舱」在破冰船同一层有 4 条、「绿旋」「蓝旋」
   // 在实验室同一层各 3 条，坐标完全一样，不折就在同一处叠几层同样的字。
   // **同名但分开的不动** —— 街区「药店」3 家、「超市」4 家是真的不同店铺，
@@ -796,10 +852,9 @@ function declutterPlaceLabels(force) {
   const namePos = new Map();
   for (const t of nodes) {
     const nm = t.textContent || '';
-    const dot = t.previousSibling;
-    const bb = dot && dot.getBoundingClientRect ? dot.getBoundingClientRect() : null;
-    const cx = bb && bb.width ? bb.left + bb.width / 2 : null;
-    const cy = bb && bb.width ? bb.top + bb.height / 2 : null;
+    const m = rects.get(t);
+    const cx = m ? m.cx : null;
+    const cy = m ? m.cy : null;
     const prev = namePos.get(nm);
     if (prev && cx != null && Math.hypot(prev.cx - cx, prev.cy - cy) < DUP_PX) {
       t.classList.add('dup');
@@ -814,30 +869,36 @@ function declutterPlaceLabels(force) {
     if (!bb.width) continue;
     placed.push({l: bb.left - 1, r: bb.right + 1, t: bb.top - 1, b: bb.bottom + 1});
   }
-  const hits = (box) => placed.some(p => box.l < p.r && p.l < box.r && box.t < p.b && p.t < box.b);
   // 重叠面积：挑方向时用「撞了多少」排序，而不是「撞了就不显示」。
   const overlapArea = (box) => placed.reduce((s, p) => {
     const w = Math.min(box.r, p.r) - Math.max(box.l, p.l);
     const h = Math.min(box.b, p.b) - Math.max(box.t, p.t);
     return s + (w > 0 && h > 0 ? w * h : 0);
   }, 0);
+  // 某个方向摆出来会占的矩形：纯数字，不碰 DOM。
+  const boxOf = (m, g) => {
+    const ax = m.cx + g.x, ay = m.cy + g.y;
+    const l = g.anchor === 'end' ? ax - m.w : g.anchor === 'middle' ? ax - m.w / 2 : ax;
+    return {l: l - 1, r: l + m.w + 1, t: ay + m.top - 1, b: ay + m.bottom + 1};
+  };
   nodes.sort((a, b) => (a.textContent || '').length - (b.textContent || '').length);
   for (const t of nodes) {
     if (t.classList.contains('dup')) continue;
-    // 八个方向各量一次，取重叠面积最小的那个 —— **不收起任何地名**。
+    const m = rects.get(t);
+    if (!m) continue;
+    // 八个方向各算一次面积，取最小的那个 —— **不收起任何地名**。
     // 曾经的做法是「八个方向都撞就 display:none」，结果街区西侧「博物馆/调解室/金融办公室」
     // 永远不显示：那一片楼宇密集、任务圈十几个，任何方向都躲不开。
     // 地名消失比轻微压字更糟：压住了还能认出个大概，消失了就完全不知道这里叫什么。
-    let bestSide = 'r', bestBox = null, bestArea = Infinity;
+    let bestSide = 'r', bestArea = Infinity;
     for (const side of PLACE_SIDES) {
-      layoutPlaceLabel(t, side);
-      const bb = t.getBoundingClientRect();
-      if (!bb.width || !bb.height) continue;
-      const box = {l: bb.left - 1, r: bb.right + 1, t: bb.top - 1, b: bb.bottom + 1};
-      const area = overlapArea(box);
-      if (area < bestArea) { bestArea = area; bestSide = side; bestBox = box; if (area === 0) break; }
+      const area = overlapArea(boxOf(m, PLACE_SIDE_GEOM[side]));
+      if (area < bestArea) { bestArea = area; bestSide = side; if (area === 0) break; }
     }
-    if (bestBox) { layoutPlaceLabel(t, bestSide); placed.push(bestBox); }
+    const box = boxOf(m, PLACE_SIDE_GEOM[bestSide]);
+    placed.push(box);
+    // 只有最终胜出的方向才写一次 DOM。
+    layoutPlaceLabel(t, bestSide, per);
   }
 }
 function yxNode(p, ns) {
@@ -1046,7 +1107,7 @@ function mergeNearSteps(rows) {
   return groups.map(g => (g.n === 1 ? g.pts[0] : Object.assign({}, g.pts[0], { u: g.u, v: g.v })));
 }
 
-function renderDots(name) {
+function renderDots(name, deferApply) {
   const svg = poiSvg[name];
   if (!svg) return;
   syncPoiBox();
@@ -1190,7 +1251,10 @@ function renderDots(name) {
   }
   svg.replaceChildren(frag);
   if (name === 'yxpoi') { applyYxGroups(); updatePlaceLabels(); declutterPlaceLabels(true); }
-  applyView();   // 刚铺完的点是按「当前地图宽度」算的，重算一次保证屏幕像素一致
+  // 刚铺完的点是按「当前地图宽度」算的，重算一次保证屏幕像素一致。
+  // deferApply=true 时交给调用方在整轮图层渲染结束后统一补一帧 —— 以前 9 个图层
+  // 各调一次 applyView，每次都要遍历全图圆圈重算半径，等于把同一件事做 9~10 遍。
+  if (!deferApply) applyView();
 }
 function countLayer(name) {
   if (name === 'extracts') return (extractData[mapID] || []).filter(pin => pin.image === floorImage).length;
@@ -1245,10 +1309,34 @@ function renderAllLayers() {
   document.querySelector('#legends').hidden = !layerOn('spawns');
   renderExtracts();
   renderDoors();
-  for (const name of Object.keys(poiFiles)) renderDots(name);
+  // deferApply：9 个点位层各自铺完 DOM 后不各调一次 applyView，循环结束统一补一帧。
+  for (const name of Object.keys(poiFiles)) renderDots(name, true);
+  applyView();
   renderQuestMarks();
   updateCounts();
   drawOverlay();
+}
+// 单个图层开关只重画被点的那一层。以前一律 renderAllLayers()：9 个点位层全部重建
+// （每层几百个 SVG 节点 + 末尾一次 applyView），只是关掉「固定武器」也要重铺整张图。
+// 图例 / 计数这些副作用依赖在这里单独补，别为了省事回到全量重画。
+function renderLayer(name) {
+  if (poiFiles[name]) {
+    renderedDots[name] = undefined;
+    renderDots(name);
+  } else if (name === 'doors') {
+    renderedDoorKey = undefined;
+    renderDoors();
+  } else if (name === 'extracts') {
+    renderedKey = undefined;
+    exitSig = '';
+    renderExtracts();
+  } else if (name === 'quests') {
+    renderQuestMarks();
+  } else if (name === 'track') {
+    drawOverlay();
+  }
+  document.querySelector('#legends').hidden = !layerOn('spawns');
+  updateCounts();
 }
 function persistLayers() {
   // 小地图（mini 模式）是同一份页面的第二个实例：写侧只留主页面一个作者，否则两边互相覆盖。
@@ -1266,11 +1354,12 @@ function syncLayerBoxes() {
 for (const box of layerBoxes) {
   box.checked = layerOn(box.dataset.layer);
   box.onchange = () => {
-    layerState[box.dataset.layer] = box.checked;
+    const name = box.dataset.layer;
+    layerState[name] = box.checked;
     persistLayers();
-    if (box.dataset.layer.startsWith('yx_')) applyYxGroups();
-    else if (box.dataset.layer === 'showdonepoi') refreshPoiLayers();
-    else renderAllLayers();
+    if (name.startsWith('yx_')) applyYxGroups();
+    else if (name === 'showdonepoi') refreshPoiLayers();
+    else renderLayer(name);
   };
 }
 const layersAll = document.querySelector('#layersall');
@@ -1401,8 +1490,14 @@ function setSvgGroundOnly(node) {
     if (OFF_FLOOR_GROUP_RE.test(id) || ['b', '1', '2', '3', '4', '5'].includes(s)) g.style.display = 'none';
   }
 }
+// 切图代次：async 分支里 await 完要确认「这次切图还是最新那次」。
+// 以前写的是 `if (baseSrcOf(map) !== src) return;` —— 拿 src 和自己比，恒等，等于没判，
+// 切图瞬间晚到的旧 SVG 会把新图的底图顶掉（切两次图后停在上一次那张）。
+let showBaseGen = 0;
 async function showBase(map) {
   const src = baseSrcOf(map);
+  const gen = ++showBaseGen;
+  poiPerReset();   // 底图换了，#map 的布局宽度要重新量（缓存的 poiPer 立刻作废）
   if (/\.svg$/i.test(src)) {
     image.hidden = true;
     let node = svgCache.get(src);
@@ -1422,7 +1517,7 @@ async function showBase(map) {
         return;
       }
     }
-    if (baseSrcOf(map) !== src) return;
+    if (gen !== showBaseGen) return;   // 已经切到别的图了，这张晚到的别再往上贴
     if (mapsvg.firstElementChild !== node) {
       mapsvg.textContent = '';
       mapsvg.append(node);
@@ -1438,6 +1533,7 @@ async function showBase(map) {
       else image.addEventListener('load', () => miniFit(), { once: true });
     }
   }
+  poiPerReset();
 }
 const title = document.querySelector('h1');
 const marker = document.querySelector('#marker');
@@ -1452,8 +1548,10 @@ function applyView() {
     poiDirty = false;
     renderedDoorKey = undefined;
     for (const k of Object.keys(renderedDots)) renderedDots[k] = undefined;
-    for (const name of Object.keys(poiFiles)) renderDots(name);
-    return;   // renderDots 末尾会再调一次 applyView
+    for (const name of Object.keys(poiFiles)) renderDots(name, true);
+    // 上面 9 层都用了 deferApply，这里统一补一帧就够（不再每层各递归一次 applyView）。
+    applyView();
+    return;
   }
   mapEl.style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.z})`;
   mapEl.style.setProperty('--inv', String(1 / view.z));
@@ -1490,6 +1588,21 @@ function applyView() {
     cs.setAttribute('stroke-width', (4.8 * per / view.z).toFixed(3));
   }
   for (const aw of document.querySelectorAll('#tasksteps polygon.s-arrow')) placeArrow(aw, per);
+}
+// rAF 合帧（P1-D1）：拖动时 pointermove 一秒能来上百次，每次整趟 applyView
+// （全图圆圈重算半径 + 地名排重）会把主线程压满、拖动发黏。现在把「改 view」和「画」分开：
+// 事件里只改 view 再叫一次 scheduleApplyView()，同一帧里改多少次也只画一遍。
+// 初始化 / reset / 居中这类必须当场生效的路径仍直接调 applyView()。
+let viewRaf = 0, viewDirty = false;
+function scheduleApplyView() {
+  viewDirty = true;
+  if (viewRaf) return;
+  viewRaf = requestAnimationFrame(() => {
+    viewRaf = 0;
+    if (!viewDirty) return;
+    viewDirty = false;
+    applyView();
+  });
 }
 // 把 u/v（相对底图 0..1）摆到视口正中。**所有**「居中到某个点」都必须走这里。
 // 关键：u/v 是相对**内容**（#map 里那张 img/svg）的比例，所以系数只能是内容尺寸
@@ -1540,7 +1653,7 @@ function zoomAt(cx, cy, factor) {
   view.y = cy - (cy - view.y) * (nz / view.z);
   view.z = nz;
   clampView();
-  applyView();
+  scheduleApplyView();   // 滚轮/双击会连发，合并到下一帧再画
 }
 function resetView() {
   view.x = 0; view.y = 0; view.z = 1;
@@ -1576,11 +1689,14 @@ if (typeof ResizeObserver === 'function') {
     const w = mapEl.clientWidth, h = mapEl.clientHeight;
     if (w === lastW && h === lastH) return;
     lastW = w; lastH = h;
+    poiPerReset();   // 宽度变了：poiPer 的缓存（屏幕像素 ↔ viewBox 的换算率）必须重算
     // 小地图：底图是异步插进来的，尺寸一变就得重新等比塞一遍，否则会一直停在上一次的空尺寸上。
     if (MINI_MODE) miniFit();
     applyView();
   }).observe(mapEl);
 }
+// 兜底：窗口尺寸变了（#screen 的宽度是按视口算的）直接作废 poiPer 缓存，不等下一帧的观察器。
+window.addEventListener('resize', poiPerReset);
 screenEl.addEventListener('wheel', e => {
   if (e.target.closest('#floorbar')) return;
   hideExitTip();
@@ -1631,7 +1747,7 @@ screenEl.addEventListener('pointermove', e => {
     view.x += dx; view.y += dy;
   } else return;
   clampView();
-  applyView();
+  scheduleApplyView();   // 拖动/双指缩放：一帧只画一次（以前每个 pointermove 都整趟重画）
 });
 function endPointer(e) {
   pointers.delete(e.pointerId);
@@ -2095,7 +2211,26 @@ function applyPointFocus(c, floor) {
   const idx = floorIndexFor(floor);
   if (idx >= 0) {
     const floors = currentMapObj.Floors;
-    floorKey = floorKeyOf(floors[idx]);
+    const nextKey = floorKeyOf(floors[idx]);
+    if (nextKey !== floorKey) {
+      // 同图跨楼层跳转（点某个二楼点位的缩略图）：只改 floorKey 是不够的 ——
+      // 750ms 后的 refresh()/render() 会用服务端给的楼层把 floorKey 覆盖回去，
+      // 表现为「跳过去一下又弹回原来那层」。所以两边一起走：
+      //   1) POST manual-floor 让后端也切过去（下一拍 render 不会再翻回来）；
+      //   2) 本地立刻切层 + 重画当前楼层相关图层，不等那 750ms。
+      floorKey = nextKey;
+      manualFloor = nextKey;
+      renderedKey = undefined;
+      fetch('manual-floor?id=' + encodeURIComponent(nextKey), {method: 'POST'}).catch(() => {});
+      showBase(currentMapObj);      // 一层一个 svg 文件的图（实验室/迷宫）要换底图
+      try { setSvgGroups(currentMapObj); } catch (_) {}
+      renderExtracts();
+      renderDoors();
+      for (const name of Object.keys(poiFiles)) renderDots(name, true);
+      updateFloorButtons(currentMapObj);
+      updateCounts();
+      applyView();
+    }
   }
   const pad = 0.022;
   const u = Math.min(1 - pad, Math.max(pad, c[0]));
@@ -3650,6 +3785,9 @@ scanBtn.onclick = async () => {
 // 全扫任务：程序自己在游戏里截图 + 滚轮翻页，把整张任务列表扫完（后端 /scan-tasks-all）。
 const allScanBtn = document.querySelector('#taskscanall');
 let allPoll = 0;
+// 防重入 + 连续失败计数（P1-D4）：全扫一次要跑十几秒，900ms 的定时器会在请求还没回来时
+// 再发一个；失败时以前只是默默 return，按钮永远停在 disabled、用户只能重启页面。
+let allScanBusy = false, allScanFails = 0;
 allScanBtn.onclick = async () => {
   allScanBtn.disabled = true;
   scanBtn.disabled = true;
@@ -3671,17 +3809,33 @@ allScanBtn.onclick = async () => {
     return;
   }
   if (allPoll) clearInterval(allPoll);
+  allScanFails = 0;
   allPoll = setInterval(pollAllScan, 900);
 };
 
 async function pollAllScan() {
+  if (allScanBusy) return;   // 上一拍还没回来：别叠请求（全扫本身要十几秒）
+  allScanBusy = true;
   let data;
   try {
-    const res = await fetch('scan-tasks-all');
+    const res = await fetchT('scan-tasks-all', {}, 8000);
     data = await res.json();
+    allScanFails = 0;
   } catch (e) {
+    allScanBusy = false;
+    allScanFails++;
+    // 连续三次读不到状态：停表、把按钮放回可点、把原因写出来。
+    // 以前这里只是 return，按钮和定时器永远卡在「扫描中」。
+    if (allScanFails >= 3) {
+      if (allPoll) { clearInterval(allPoll); allPoll = 0; }
+      allScanBtn.disabled = false;
+      scanBtn.disabled = false;
+      scanMsg.textContent = '全扫状态读不到（连续 3 次）· 已停止轮询';
+      scanMsg.title = String((e && e.message) || e || '');
+    }
     return;
   }
+  allScanBusy = false;
   if (!data) return;
   if (data.running) {
     const n = (data.matches || []).length;
@@ -3689,6 +3843,7 @@ async function pollAllScan() {
     return;
   }
   if (allPoll) { clearInterval(allPoll); allPoll = 0; }
+  allScanFails = 0;
   allScanBtn.disabled = false;
   scanBtn.disabled = false;
   if (data.error) {
@@ -3832,7 +3987,7 @@ function applyTaskState(d) {
 function pollTaskState() {
   if (statePollBusy || savingNow || saveTimer) return;
   statePollBusy = true;
-  fetch('tasks-selected', {cache: 'no-store'})
+  fetchT('tasks-selected', {cache: 'no-store'}, 8000)
     .then(r => r.ok ? r.json() : null)
     .then(d => {
       statePollBusy = false;
@@ -3853,7 +4008,8 @@ fetch('tasks-selected', {cache: 'no-store'}).then(r => r.ok ? r.json() : null).t
   lastStateSig = stateSigOf(d);
   applyTaskState(d);
 }).catch(() => {});
-setInterval(pollTaskState, 3000);
+// mini 模式不挂这个定时器：小地图里没有任务面板，读回来只会白跑一遍 renderTasks。
+if (!MINI_MODE) setInterval(pollTaskState, 3000);
 // 任务日志同步：交完任务 / 任务失败会写进游戏日志（output_*.log 里的
 // "<模板id> successMessageText <商人id>" 那行），后端解出来后这里轮询一遍，
 // 自动把进度勾上，不用再截图 OCR。日志里认不出的任务 id 只报不改，交给截图那边。
@@ -3861,9 +4017,11 @@ let questSyncBusy = false, questSeenSig = '';
 function pollQuestEvents() {
   // mini 模式不碰 quest-events：apply=1 是写操作（写 tasks-selected.json），只能有一个作者。
   if (MINI_MODE) return;
-  if (questSyncBusy || document.hidden) return;
+  // 与 pollTaskState 对齐：本地勾选正在存盘（savingNow / saveTimer 挂着）时不要读 apply=1，
+  // 否则日志同步的落盘和手动勾选会互相覆盖 —— 表现为「刚勾的又被取消」。
+  if (questSyncBusy || savingNow || saveTimer || document.hidden) return;
   questSyncBusy = true;
-  fetch('quest-events?apply=1', {cache: 'no-store'})
+  fetchT('quest-events?apply=1', {cache: 'no-store'}, 10000)
     .then(r => r.ok ? r.json() : null)
     .then(d => {
       questSyncBusy = false;
@@ -4077,7 +4235,8 @@ function render(position, message, folder = '', map = {}, id = '') {
   }
   renderExtracts();
   renderDoors();
-  for (const name of Object.keys(poiFiles)) renderDots(name);
+  for (const name of Object.keys(poiFiles)) renderDots(name, true);
+  applyView();   // 9 层合并成一帧（每层各调一次等于把全图重算 9 遍）
   renderTasks();
   updateCounts();
   title.textContent = map.Title ? '塔科夫 · ' + map.Title + (map.Name ? ' · ' + map.Name : '') : '塔科夫 · 自动切图';
@@ -4580,9 +4739,13 @@ if (logStateEl) setInterval(() => { if (!document.hidden) renderLogState(); }, 1
 
 async function refresh() {
   clearTimeout(pending);
+  // 页面在后台（被游戏盖住/最小化）时不发请求，只挂一个 2s 的慢拍恢复轮询：
+  // 750ms 一拍的主循环在后台照跑等于白喂服务端，而且 WebView2 会把后台定时器节流成
+  // 一分钟一次，ring buffer 里堆一堆过期回调。回到前台由下面的 visibilitychange 立刻补一拍。
+  if (document.hidden) { if (!stopped) pending = setTimeout(refresh, 2000); return; }
   const request = ++generation;
   try {
-    const response = await fetch('position', {cache:'no-store'});
+    const response = await fetchT('position', {cache:'no-store'}, 10000);
     if (!response.ok) throw new Error('HTTP ' + response.status);
     const data = await response.json();
     // 代次检查必须紧跟 await：晚一行就已经在改全局状态了（shotAt / raidKey / condOk.clear()），
@@ -4612,6 +4775,8 @@ async function refresh() {
   }
   if (request === generation && !stopped) pending = setTimeout(refresh, 750);
 }
+// 页面回到前台立刻补一拍：后台期间只挂了 2s 慢拍，不补的话用户切回来还看着几十秒前的箭头。
+document.addEventListener('visibilitychange', () => { if (!document.hidden && !stopped) refresh(); });
 // 把红色箭头挪到画面中央并放大到 zMin 倍。小地图（mini 模式）也调它，所以抽成函数。
 // centerOnArrow 把视角挪到「箭头在正中」。
 // zoomTo > 0 时才改缩放（点「定位」按钮走这条，默认 4 倍看清周围）；
@@ -4704,8 +4869,42 @@ const routeListEl = document.querySelector('#routelist');
 const routeMetaEl = document.querySelector('#routemeta');
 const routeNoteEl = document.querySelector('#routenote');
 const ROUTE_MPS = 4.6;
-const NAV = { masks: new Map(), pending: new Map(), limit: 8 };
+// P1-D3：A* 的中间数组挂在 NAV 上复用。以前每次 navAstar 都 new 四个 TypedArray 再全量 .fill()
+// —— 1600 宽的掩膜半分辨率后 800×H（海关 800×800）就是 64 万格，gScore(Float32) 2.5 MB、
+// prev(Int32) 2.5 MB、closed/walls 各 0.6 MB，一趟路线要规划十几段，等于每 25 米重算一次就
+// 分配/清零 ~6.4 MB。现在按 size 懒分配，用「递增 epoch + seenEpoch」代替 .fill()：
+// 只有 seenEpoch[i] === 当前 epoch 的格子才算「这一轮访问过」，其余按未初始化处理
+// （gScore=∞ / prev=-1 / closed=0 / walls=0）。
+const NAV = {
+  masks: new Map(), pending: new Map(), limit: 8, failed: new Map(),
+  bufSize: 0, buf: null, epoch: 0
+};
+const NAV_FAIL_TTL = 30000;   // 掩膜构建失败后的负缓存时长：别每 750ms 重新序列化一遍 SVG
+function navBuffers(size) {
+  let b = NAV.buf;
+  if (!b || NAV.bufSize !== size) {
+    NAV.bufSize = size;
+    b = NAV.buf = {
+      gScore: new Float32Array(size),
+      prev: new Int32Array(size),
+      closed: new Uint8Array(size),
+      walls: new Uint8Array(size),
+      seen: new Uint32Array(size),
+    };
+    NAV.epoch = 0;
+  }
+  NAV.epoch = (NAV.epoch + 1) >>> 0;
+  if (NAV.epoch === 0) {          // Uint32 溢出（42 亿次规划才会碰到）：整表清一次再从头数
+    b.seen.fill(0);
+    NAV.epoch = 1;
+  }
+  b.epoch = NAV.epoch;
+  return b;
+}
 let routeOn = false, routeBusy = false, routeTimer = null, routeCalc = null;
+// 规划代次：每次真正开算就 +1。await 回来先核对代次 —— 晚到的旧规划（切图/换层/关掉再打开）
+// 不许把 routeCalc / 路线面板 / 小地图那份数据覆盖成上一张图的结果。
+let planGen = 0;
 // 小地图那边要的线（routeOnByWant）和用户自己关掉的时间（routeClosedByUserAt）：
 // 以前只做「want 就打开」，用户/小地图关掉之后没人往后端说，轮询又把它开回来。
 let routeOnByWant = false, routeClosedByUserAt = 0;
@@ -4716,6 +4915,10 @@ function navBuild() {
   const holder = document.querySelector('#mapsvg');
   const svgNode = holder && !holder.hidden ? holder.querySelector('svg') : null;
   const imgNode = document.querySelector('#map > img');
+  // 这一趟掩膜是为哪张底图做的：await / img.onload 之后要核对还在不在同一张图上。
+  // 切图瞬间（旧图还挂在 DOM 上、新图已在路上）不核对就会把旧掩膜写进新图的键里，
+  // 路线在新图上按旧图的墙线绕，看起来「路线乱穿墙」而且怎么重算都不变。
+  const wantBase = baseSrcOf(currentMapObj);
   let src = '', nw = 0, nh = 0, vector = false;
   if (svgNode) {
     const vb = svgNode.viewBox && svgNode.viewBox.baseVal;
@@ -4729,11 +4932,14 @@ function navBuild() {
     src = imgNode.currentSrc || imgNode.src;
   }
   if (!src || !nw || !nh) return Promise.resolve(null);
+  // 矢量底图会给一个 blob URL：任何一条提前返回的分支都要把它撤销，否则每失败一次漏一块内存。
+  const dropBlob = () => { if (vector && src.startsWith('blob:')) URL.revokeObjectURL(src); };
   const t0 = performance.now();
   const W = 1600, H = Math.max(1, Math.round(W * nh / nw));
   return new Promise(resolve => {
     const img = new Image();
     img.onload = () => {
+      if (baseSrcOf(currentMapObj) !== wantBase) { dropBlob(); resolve(null); return; }
       try {
         const cv = document.createElement('canvas');
         cv.width = W; cv.height = H;
@@ -4759,13 +4965,14 @@ function navBuild() {
             mask[y * w2 + x] = ok;
           }
         }
-        if (vector && src.startsWith('blob:')) URL.revokeObjectURL(src);
+        dropBlob();
         resolve({ W: w2, H: h2, mask, vector, ms: Math.round(performance.now() - t0) });
       } catch (err) {
+        dropBlob();
         resolve(null);
       }
     };
-    img.onerror = () => resolve(null);
+    img.onerror = () => { dropBlob(); resolve(null); };
     img.src = src;
   });
 }
@@ -4775,19 +4982,26 @@ function navMaskLoad() {
   const ready = NAV.masks.get(key);
   if (ready) return Promise.resolve(ready);
   if (NAV.pending.has(key)) return NAV.pending.get(key);
+  // 负缓存：这张底图构建不出来（画布污染、图片没加载完、序列化失败）时别每拍都重试 ——
+  // routeTick 每 750ms 就会问一次，重试等于每 750ms 序列化一遍整张 SVG。
+  const failAt = NAV.failed.get(key);
+  if (failAt && Date.now() - failAt < NAV_FAIL_TTL) return Promise.resolve(null);
   const job = navBuild().then(nav => {
     NAV.pending.delete(key);
     if (nav) {
       nav.key = key;
+      NAV.failed.delete(key);
       NAV.masks.set(key, nav);
       while (NAV.masks.size > NAV.limit) {
         const oldest = NAV.masks.keys().next();
         if (oldest.done || oldest.value === key) break;
         NAV.masks.delete(oldest.value);
       }
+    } else {
+      NAV.failed.set(key, Date.now());
     }
     return nav;
-  }).catch(() => { NAV.pending.delete(key); return null; });
+  }).catch(() => { NAV.pending.delete(key); NAV.failed.set(key, Date.now()); return null; });
   NAV.pending.set(key, job);
   return job;
 }
@@ -4816,10 +5030,13 @@ function navAstar(nav, start, goal, opts) {
   const wallCost = opts && opts.wallCost ? opts.wallCost : 0;
   const maxWalls = opts && opts.maxWalls ? opts.maxWalls : 0;
   const size = W * H;
-  const gScore = new Float32Array(size).fill(Infinity);
-  const from = new Int32Array(size).fill(-1);
-  const closed = new Uint8Array(size);
-  const walls = new Uint8Array(size);
+  // 复用 NAV 上的 TypedArray（见 navBuffers）：gScore / prev / closed / walls 都不再新分配、
+  // 不再全量 .fill()，用 epoch 标记「这一轮访问过」。
+  const B = navBuffers(size);
+  const gScore = B.gScore, from = B.prev, closed = B.closed, walls = B.walls, seen = B.seen;
+  const epoch = B.epoch;
+  const visited = i => seen[i] === epoch;
+  const scoreOf = i => (seen[i] === epoch ? gScore[i] : Infinity);
   const heapF = [], heapI = [];
   function push(f, i) {
     heapF.push(f); heapI.push(i);
@@ -4856,14 +5073,18 @@ function navAstar(nav, start, goal, opts) {
     return dx + dy + (Math.SQRT2 - 2) * Math.min(dx, dy);
   }
   const s = sy * W + sx;
+  seen[s] = epoch;
   gScore[s] = 0;
+  from[s] = -1;
+  walls[s] = 0;
+  closed[s] = 0;
   push(heur(sx, sy), s);
   const dirs = [[1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1], [1, 1, Math.SQRT2], [1, -1, Math.SQRT2], [-1, 1, Math.SQRT2], [-1, -1, Math.SQRT2]];
   let guard = 0;
   const goalIdx = ty * W + tx;
   while (heapF.length) {
     const cur = pop()[1];
-    if (closed[cur]) continue;
+    if (closed[cur]) continue;   // 进过堆的格子一定是本轮访问过的，closed 值有效
     closed[cur] = 1;
     if (cur === goalIdx) {
       const out = [];
@@ -4877,7 +5098,7 @@ function navAstar(nav, start, goal, opts) {
       const nx = cx + dx, ny = cy + dy;
       if (nx < 0 || ny < 0 || nx >= W || ny >= H) continue;
       const ni = ny * W + nx;
-      if (closed[ni]) continue;
+      if (visited(ni) && closed[ni]) continue;
       const solid = !mask[ni];
       const extra = solid ? 1 : 0;
       if (solid && (!wallCost || walls[cur] + 1 > maxWalls)) continue;
@@ -4885,8 +5106,15 @@ function navAstar(nav, start, goal, opts) {
         if (!wallCost) continue;
         if (walls[cur] + extra + 1 > maxWalls) continue;
       }
-      const ng = gScore[cur] + dirs[k][2] * (solid ? wallCost : 1);
-      if (ng < gScore[ni]) {
+      const ng = scoreOf(cur) + dirs[k][2] * (solid ? wallCost : 1);
+      if (ng < scoreOf(ni)) {
+        if (!visited(ni)) {
+          // 本轮第一次碰到这个格子：把上一轮的残留值清掉（等价于老的 .fill()）
+          seen[ni] = epoch;
+          from[ni] = -1;
+          walls[ni] = 0;
+          closed[ni] = 0;
+        }
         gScore[ni] = ng;
         from[ni] = cur;
         walls[ni] = walls[cur] + extra;
@@ -5103,11 +5331,14 @@ async function planRoute() {
     return;
   }
   if (routeBusy) { planRouteSoon(250); return; }
+  const gen = ++planGen;
   const key = navKey();
   routeBusy = true;
   if (routeMetaEl) routeMetaEl.textContent = '规划中…';
   try {
     const nav = await navMaskLoad();
+    // 只有「最新那次」规划才准往下写全局状态（routeCalc / 面板 / 小地图）。
+    if (gen !== planGen) return;
     if (!routeOn || key !== navKey() || !lastPosition) return;
     if (!nav) {
       routeCalc = null;
@@ -5445,6 +5676,7 @@ function paintRoutePanel(errorText) {
 const VOICE = {
   on: false,
   pack: null,          // id -> {text,dur}
+  packRetryAt: 0,      // pack.json 加载失败后的下次重试时刻（失败不写缓存，允许后续重试）
   ctx: null,           // AudioContext
   buffers: {},         // id -> AudioBuffer
   fetching: {},        // id -> Promise
@@ -5503,13 +5735,22 @@ const VOICE_SAY = {
 
 function voicePackLoad() {
   if (VOICE.pack) return Promise.resolve(VOICE.pack);
+  // 失败**不**写 VOICE.pack = {}：以前一失败就把空包永久缓存住，语音从此彻底不出声，
+  // 只能重启页面。现在允许后续重试，但 30 秒内不再打（voiceTick 每 1.2 秒问一次）。
+  if (VOICE.packRetryAt && Date.now() < VOICE.packRetryAt) return Promise.resolve(null);
   return fetch('voice/pack.json', { cache: 'no-cache' }).then(r => r.ok ? r.json() : null).then(list => {
     const pack = {};
     for (const it of (list || [])) pack[it.id] = it;
     VOICE.pack = pack;
     VOICE.ready = Object.keys(pack).length > 0;
+    VOICE.packRetryAt = 0;
     return pack;
-  }).catch(() => { VOICE.pack = {}; return VOICE.pack; });
+  }).catch(() => {
+    VOICE.pack = null;
+    VOICE.ready = false;
+    VOICE.packRetryAt = Date.now() + 30000;
+    return null;
+  });
 }
 
 // 掉头有两种说法，每次随机挑一个：同一句反复播会腻，也能掩盖单版的句尾残余
@@ -5861,8 +6102,8 @@ if (document.querySelector('#routevoice')) {
   // 小地图（mini 模式）不播报：它和主页面放同一个声音就是双份回声。
   if (!MINI_MODE) setInterval(voiceTick, 1200);
 // 摘要条上的「位置 N 秒未更新」得跟着走：那只在 refresh() 里画一次的话，
-// 秒数会永远停在第一次渲染那一格，看着像卡住了。
-setInterval(() => { if (lastPosition) renderSummary(); }, 1000);
+// 秒数会永远停在第一次渲染那一格，看着像卡住了。小地图没有这条摘要，不挂。
+if (!MINI_MODE) setInterval(() => { if (lastPosition) renderSummary(); }, 1000);
   window.__voice = VOICE;   // 排查用：控制台看 __voice.ready / .playing / .el.currentTime
 }
 
@@ -5911,7 +6152,8 @@ if (!MINI_MODE) setInterval(async () => {
   if (wantPollBusy) return;
   wantPollBusy = true;
   try {
-    const response = await fetch('route-want', { cache: 'no-store' });
+    // 带超时：这个锁是单布尔量，连接半开时会永远 busy，手机/小地图点了「连线」就再没人接。
+    const response = await fetchT('route-want', { cache: 'no-store' }, 8000);
     if (response.ok) {
       const data = await response.json();
       const want = !!(data && data.want);
@@ -6467,6 +6709,11 @@ bindMiniHost();
     temperature: document.querySelector('#gTemperatureVal'),
   };
   let state = null;
+  // 拖滑块期间不许被轮询结果覆盖（P1-D4）：8 秒一次的 load() 会走 take() → showSliders()，
+  // 手还按在滑块上时轮询回来就把 value 改回去 —— 用户看到的是「滑块自己弹回」。
+  // 保护窗：pointerdown 起到 change/pointerup 之后 1.2 秒。
+  let slideHeld = false, slideAt = 0;
+  const sliderBusy = () => slideHeld || (slideAt > 0 && Date.now() - slideAt < 1200);
 
   function showLabels() {
     for (const key of Object.keys(labels)) {
@@ -6475,6 +6722,7 @@ bindMiniHost();
   }
 
   function showSliders() {
+    if (sliderBusy()) return;   // 正在拖：保留用户手上的值
     const p = (state && state.params) || {};
     const values = {
       gamma: Math.round((p.gamma === undefined ? 1 : p.gamma) * 100),
@@ -6561,9 +6809,23 @@ bindMiniHost();
   const resetBtn = document.querySelector('#gReset');
   if (resetBtn) resetBtn.onclick = reset;
   for (const key of Object.keys(sliders)) {
-    if (sliders[key]) sliders[key].oninput = showLabels;
+    const el = sliders[key];
+    if (!el) continue;
+    el.oninput = showLabels;
+    const hold = () => { slideHeld = true; };
+    const release = () => { slideHeld = false; slideAt = Date.now(); };
+    el.addEventListener('pointerdown', hold);
+    el.addEventListener('pointerup', release);
+    el.addEventListener('pointercancel', release);
+    el.addEventListener('change', release);
+    el.addEventListener('blur', release);
   }
   load();
+  // 亮度（gamma）状态每 8 秒对一次盘：小地图不参与，它不是这份数据的主人。
+  // 这条轮询以前挂在下面那个「万能 IIFE」的最末尾 —— 亮度面板 DOM 不在时整个 IIFE 提前
+  // return，连它一起没了。现在已经拆成独立块，这里就地收尾。
+  if (!MINI_MODE) setInterval(load, 8000);
+})();
 // ===== 全局快捷键面板 =====
 // 动作表在 hotkeys.go（hotkeyActions），页面只负责渲染和提交。
 // 「改键」用 keydown 抓一次组合键：按下时只看修饰键状态，主键取 event.key，
@@ -6976,8 +7238,4 @@ function stepTipShow(g, ev) {
     stepPinned = same ? new Set() : new Set(tids);
     refreshLight();
   }, {passive: true});
-})();
-// 亮度（gamma）状态每 8 秒对一次盘：小地图不参与，它不是这份数据的主人。
-if (!MINI_MODE) setInterval(load, 8000);
-
 })();

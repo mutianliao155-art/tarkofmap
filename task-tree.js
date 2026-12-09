@@ -45,6 +45,12 @@
   var mapSel = document.getElementById('tr-map');
   var dimBox = document.getElementById('tr-dim');
   var edgeEls = [];
+  // 848 张卡片在 build() 之后就固定不变了（筛选只改 class，不重建节点），
+  // 所以节点数组和视口尺寸都缓存下来：否则每次按键筛选都 querySelectorAll 扫一遍 848 个节点，
+  // 每格滚轮都 getBoundingClientRect 强制一次同步布局。
+  var cardEls = [];
+  var viewRect = null;
+  var transformRaf = 0;
 
   if (!over) return;
 
@@ -219,6 +225,7 @@
     });
     svg.innerHTML = paths.join('');
     edgeEls = Array.prototype.slice.call(svg.querySelectorAll('.tr-edge'));
+    cardEls = Array.prototype.slice.call(nodes.querySelectorAll('.tr-card'));
 
     nodes.addEventListener('click', function (e) {
       var card = e.target.closest ? e.target.closest('.tr-card') : null;
@@ -233,7 +240,7 @@
 
   function select(id, scroll) {
     selId = id;
-    Array.prototype.forEach.call(nodes.querySelectorAll('.tr-card'), function (el) {
+    cardEls.forEach(function (el) {
       if (el.getAttribute('data-id') === id) el.classList.add('sel');
       else el.classList.remove('sel');
     });
@@ -245,10 +252,32 @@
     if (scroll) centerOn(id);
   }
 
+  // 视口尺寸缓存：只在打开面板与 window.resize 时刷新。
+  // 滚动缩放以前每次 wheel 都 getBoundingClientRect —— 上一帧刚改过 transform，
+  // 浏览器必须先把 848 张卡片的布局重算一遍才能返回 rect，等于每格滚轮一次强制同步布局。
+  function refreshViewRect() {
+    viewRect = view.getBoundingClientRect();
+    return viewRect;
+  }
+
+  function viewSize() {
+    if (!viewRect || !viewRect.width || !viewRect.height) refreshViewRect();
+    return viewRect;
+  }
+
+  // 合帧：一次滚轮手势会连发十几条 wheel，tx/ty/scale 同步累加，画面一帧只写一次 transform。
+  function paintTransform() {
+    if (transformRaf) return;
+    transformRaf = requestAnimationFrame(function () {
+      transformRaf = 0;
+      applyTransform();
+    });
+  }
+
   function centerOn(id) {
     var c = tree.cards[id];
     if (!c) return;
-    var rect = view.getBoundingClientRect();
+    var rect = viewSize();
     var cx = c.x + CARD_W / 2;
     var cy = c.y + CARD_H / 2;
     tx = rect.width / 2 - cx * scale;
@@ -269,7 +298,7 @@
     var b = tree.bounds;
     var w = b[2] - b[0];
     var h = b[3] - b[1];
-    var rect = view.getBoundingClientRect();
+    var rect = viewSize();
     if (!rect.width || !rect.height) return;
     scale = Math.min(rect.width / w, rect.height / h) * 0.97;
     if (scale > 1) scale = 1;
@@ -279,7 +308,7 @@
   }
 
   function oneToOne() {
-    var rect = view.getBoundingClientRect();
+    var rect = viewSize();
     var c = selId ? tree.cards[selId] : null;
     scale = 1.05;
     if (c) {
@@ -305,7 +334,7 @@
   function updateStat() {
     var total = Object.keys(tree.cards).length;
     var n = 0;
-    var list = nodes.querySelectorAll('.tr-card');
+    var list = cardEls;
     for (var i = 0; i < list.length; i++) {
       var id = list[i].getAttribute('data-id');
       var ok = matches(id);
@@ -587,7 +616,7 @@
   view.addEventListener('wheel', function (e) {
     if (!tree) return;
     e.preventDefault();
-    var rect = view.getBoundingClientRect();
+    var rect = viewSize();
     var mx = e.clientX - rect.left;
     var my = e.clientY - rect.top;
     var old = scale;
@@ -597,12 +626,37 @@
     scale = Math.min(2.4, Math.max(floor, scale * f));
     tx = mx - (mx - tx) * (scale / old);
     ty = my - (my - ty) * (scale / old);
-    applyTransform();
+    paintTransform();
   }, { passive: false });
+  window.addEventListener('resize', refreshViewRect);
 
-  search.addEventListener('input', function () {
+  // 搜索：120ms 防抖 + 中文输入法避让。组词过程中不筛（拼音串在框里，筛出来全是 0 条），
+  // compositionend 立刻筛一次。updateStat 要遍历 848 张卡，所以错过一拍就少扫 848 个节点。
+  var FILTER_DEBOUNCE = 120;
+  var filterT = 0;
+  var imeOn = false;
+  var lastQ = '';
+
+  function applyFilter() {
     filter.q = search.value.trim().toLowerCase();
+    lastQ = filter.q;
     updateStat();
+  }
+
+  search.addEventListener('input', function (e) {
+    if (imeOn || (e && e.isComposing)) return;
+    clearTimeout(filterT);
+    filterT = setTimeout(function () {
+      // 组词结束那一次已经用同样的值扫过，这里再扫一遍纯属白跑。
+      if (search.value.trim().toLowerCase() === lastQ) return;
+      applyFilter();
+    }, FILTER_DEBOUNCE);
+  });
+  search.addEventListener('compositionstart', function () { imeOn = true; });
+  search.addEventListener('compositionend', function () {
+    imeOn = false;
+    clearTimeout(filterT);
+    applyFilter();
   });
   traderSel.addEventListener('change', function () {
     filter.trader = traderSel.value;
@@ -619,9 +673,11 @@
 
   function open() {
     over.hidden = false;
+    refreshViewRect();       // 面板刚显示出来，量一次给滚轮/居中/全图复用
     ensure().then(function () {
       setTimeout(function () {
         if (!tree) return;
+        refreshViewRect();     // 首帧布局落定后再校一次（字体/滚动条可能改高度）
         // 第一次打开、或者上次被缩成了「看不清」的倍率（点过全图、滚轮缩到底），
         // 都重新按可读倍率落到商人区；上次留在可读范围里就保持原样。
         if (!opened || scale < MIN_READABLE) {

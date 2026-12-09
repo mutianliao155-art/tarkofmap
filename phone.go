@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 // phone.go —— 手机「行动面板」：这趟带什么 / 做什么 / 刚拿到的留不留。
@@ -43,6 +44,35 @@ type phoneItemInfo struct {
 	// Lootable 表示 items.json 的 ct 字段非空 —— 也就是它会在某个容器/箱子里刷出来。
 	// 近战武器靠这个区分「局内能捡」和「只能任务奖励/Boss 掉落」。
 	Lootable bool
+
+	// 归一化名在建库时算一次就存下来。
+	//
+	// 以前 phoneItemInDesc / phoneItemByName / phoneFindItems / matchInSlotCats 都在循环里
+	// 对全库（近万个别名 = 上万次 normPhoneName）现算：手机面板一轮要判几十条，
+	// 每条都重复扫一遍全库。归一化是纯函数、输入只有名字，没理由每次重算。
+	Norm         string // normPhoneName(Name)
+	NormLen      int
+	NormShort    string // normPhoneName(Short)
+	NormShortLen int
+}
+
+// phoneNameNorm 是一个归一化名 + 它的字数（建库时算好，循环里直接用，不再 runeLen）。
+type phoneNameNorm struct {
+	Text string
+	Len  int
+}
+
+// norms 返回全名与简称两个归一化名。返回数组值（不落地到堆），range 它零分配。
+func (p *phoneItemInfo) norms() [2]phoneNameNorm {
+	return [2]phoneNameNorm{{p.Norm, p.NormLen}, {p.NormShort, p.NormShortLen}}
+}
+
+// setNorms 预计算归一化名与字数。建库时调一次，热路径只读。
+func (p *phoneItemInfo) setNorms() {
+	p.Norm = normPhoneName(p.Name)
+	p.NormLen = utf8.RuneCountInString(p.Norm)
+	p.NormShort = normPhoneName(p.Short)
+	p.NormShortLen = utf8.RuneCountInString(p.NormShort)
 }
 
 type phoneItemIndex struct {
@@ -118,6 +148,7 @@ func buildPhoneItems(raw []byte) (*phoneItemIndex, bool) {
 	}
 	for id, v := range file.Items {
 		info := &phoneItemInfo{ID: id, Name: strings.TrimSpace(v.N), Short: strings.TrimSpace(v.S), Cat: v.C, Icon: v.IC, Slot: 1, Lootable: len(v.CT) > 0}
+		info.setNorms()
 		if m := phoneSlotRe.FindStringSubmatch(v.SL); len(m) == 3 {
 			w, _ := strconv.Atoi(m[1])
 			h, _ := strconv.Atoi(m[2])
@@ -159,7 +190,13 @@ func buildPhoneItems(raw []byte) (*phoneItemIndex, bool) {
 				continue
 			}
 			idx.aliases[norm] = append(idx.aliases[norm], id)
-			idx.sorted = append(idx.sorted, &phoneItemInfo{ID: id, Name: cand, Short: norm})
+			// 别名条目的 Short 存的就是归一化后的名字（bestPhoneMatch 直接拿它做包含比对），
+			// 同时把 Norm/NormLen 填上：phoneItemInDesc / phoneFindItems 遍历的就是这张表。
+			idx.sorted = append(idx.sorted, &phoneItemInfo{
+				ID: id, Name: cand, Short: norm,
+				Norm: norm, NormLen: utf8.RuneCountInString(norm),
+				NormShort: norm, NormShortLen: utf8.RuneCountInString(norm),
+			})
 		}
 	}
 	// 只有唯一指向一件物品的别名才进 exact。歧义别名（「臂带」→ 臂带（Beta）/（蓝）/（为了全人类））
@@ -261,10 +298,68 @@ type phoneLootRow struct {
 	Text string `json:"text,omitempty"`
 }
 
+// phoneJudgeCtx 是一次请求里要反复用的判定上下文。
+//
+// 为什么要有它：phoneJudge 每判一件东西都要重建 selected/done/nameOf 三张 map，
+// 再 for range 整张 taskNeedStore.byTask（1200+ 个任务）去找「谁要它」。
+// 手机面板一轮最多 40 条刚拿到的 + 一屏需求，等于几百次全表扫描。
+// 现在三张表 + 反向索引 + 物品库 + 藏身处都只建一次，判定本身只查表。
+type phoneJudgeCtx struct {
+	selected map[string]bool
+	done     map[string]bool
+	nameOf   map[string]string
+	// byItem / byTask 是 taskneeds 的同一次构建出来的两张表（快照，只读）。
+	byItem map[string][]string
+	byTask map[string]map[string]*taskNeedItem
+	items  *phoneItemIndex
+	house  *itemNeeds
+	levels map[string]int
+}
+
+// buildPhoneJudgeCtx 建一份判定上下文（一次请求一次）。
+func buildPhoneJudgeCtx(tf *tasksFile, state taskState) *phoneJudgeCtx {
+	ctx := &phoneJudgeCtx{
+		selected: make(map[string]bool, len(state.IDs)),
+		done:     make(map[string]bool, len(state.Done)),
+		nameOf:   map[string]string{},
+		items:    loadPhoneItems(),
+		house:    loadItemNeeds(exeFolder),
+		levels:   loadHideoutLevels(),
+	}
+	for _, tid := range state.IDs {
+		ctx.selected[tid] = true
+	}
+	for _, tid := range state.Done {
+		ctx.done[tid] = true
+	}
+	if tf != nil {
+		for _, t := range tf.Tasks {
+			ctx.nameOf[t.ID] = t.Name
+		}
+	}
+	loadTaskNeedIndex()
+	snap := taskNeedSnapshot()
+	ctx.byTask, ctx.byItem = snap.byTask, snap.byItem
+	return ctx
+}
+
 // phoneJudge 是唯一的判定入口。tf / state 由调用方传进来，避免每个物品都重读一次任务表。
+// 批量判定时请自己建一次上下文再调 phoneJudgeWithCtx —— 这个包装是给单条判定和单测用的。
 func phoneJudge(tf *tasksFile, state taskState, id, name string) phoneLootRow {
+	return phoneJudgeWithCtx(buildPhoneJudgeCtx(tf, state), id, name)
+}
+
+// phoneJudgeWithCtx 是判定本体：语义、字段、顺序与老 phoneJudge 完全一致，
+// 只是「查什么」都从 ctx 里拿，不再每次重建。
+func phoneJudgeWithCtx(ctx *phoneJudgeCtx, id, name string) phoneLootRow {
+	if ctx == nil {
+		ctx = buildPhoneJudgeCtx(nil, taskState{})
+	}
 	row := phoneLootRow{ID: id, Name: name, Verdict: phoneNone, Head: "数据里查不到"}
-	items := loadPhoneItems()
+	items := ctx.items
+	if items == nil {
+		items = loadPhoneItems()
+	}
 	info := items.byID[id]
 	if info == nil && name != "" {
 		info = items.exact[normPhoneName(name)]
@@ -283,51 +378,34 @@ func phoneJudge(tf *tasksFile, state taskState, id, name string) phoneLootRow {
 	}
 	itemID := row.ID
 
-	selected := map[string]bool{}
-	for _, tid := range state.IDs {
-		selected[tid] = true
-	}
-	done := map[string]bool{}
-	for _, tid := range state.Done {
-		done[tid] = true
-	}
-	nameOf := map[string]string{}
-	if tf != nil {
-		for _, t := range tf.Tasks {
-			nameOf[t.ID] = t.Name
-		}
-	}
-
 	// 1) 任务要：把「谁要它」列全，进行中的排前面
-	loadTaskNeedIndex()
+	// 走 byItem 反向索引（物品 id → 任务 id），不再遍历整张 byTask 表。
 	var active, pending []string
 	fir := false
-	needCount := 0
-	for taskID, byItem := range taskNeedStore.byTask {
-		need, ok := byItem[itemID]
-		if itemID == "" || !ok {
-			continue
-		}
-		if need.FIR {
-			fir = true
-		}
-		if need.Count > needCount {
-			needCount = need.Count
-		}
-		label := nameOf[taskID]
-		if label == "" {
-			label = taskID
-		}
-		if need.Count > 0 {
-			label += " ×" + strconv.Itoa(need.Count)
-		}
-		if done[taskID] {
-			continue
-		}
-		if selected[taskID] {
-			active = append(active, label)
-		} else {
-			pending = append(pending, label)
+	if itemID != "" {
+		for _, taskID := range ctx.byItem[itemID] {
+			need := ctx.byTask[taskID][itemID]
+			if need == nil {
+				continue
+			}
+			if need.FIR {
+				fir = true
+			}
+			label := ctx.nameOf[taskID]
+			if label == "" {
+				label = taskID
+			}
+			if need.Count > 0 {
+				label += " ×" + strconv.Itoa(need.Count)
+			}
+			if ctx.done[taskID] {
+				continue
+			}
+			if ctx.selected[taskID] {
+				active = append(active, label)
+			} else {
+				pending = append(pending, label)
+			}
 		}
 	}
 	sort.Strings(active)
@@ -335,8 +413,8 @@ func phoneJudge(tf *tasksFile, state taskState, id, name string) phoneLootRow {
 
 	// 2) 藏身处要（只算已经建到的等级）
 	var houseText string
-	if idx := loadItemNeeds(exeFolder); idx != nil && itemID != "" {
-		needs := filterHideoutNeeds(idx.HouseRaw[itemID], loadHideoutLevels())
+	if idx := ctx.house; idx != nil && itemID != "" {
+		needs := filterHideoutNeeds(idx.HouseRaw[itemID], ctx.levels)
 		total, parts := 0, []string{}
 		for _, h := range needs {
 			total += h.Qty
@@ -741,15 +819,17 @@ func matchInSlotCats(idx *phoneItemIndex, norm, hint string) *phoneItemInfo {
 	bestLen := 0
 	for _, cat := range cats {
 		for _, info := range idx.byCat[cat] {
-			for _, a := range []string{normPhoneName(info.Name), normPhoneName(info.Short)} {
-				if runeLen(a) < 3 {
+			// 归一化名在建库时就算好了（info.norms），这里不再对全库调 normPhoneName。
+			for _, cand := range info.norms() {
+				a := cand.Text
+				if cand.Len < 3 {
 					continue
 				}
 				ok := strings.Contains(norm, a) // 库名整个出现在这一行里
 				if !ok {
 					// OCR 只读到半截：库名以这行为前缀（「SAS硬盘」之于「SAS硬盘64G」），
 					// 或者这行是库名的一部分（「弹簧刀」之于「Eberlestock F5 弹簧刀 背包」）。
-					rest := runeLen(a) - runeLen(norm)
+					rest := cand.Len - runeLen(norm)
 					// 前缀补全至少要 3 个字：「ps」补成「ps12a」是型号级别的错认
 					//（5.45 步枪弹 → 12.7 亚音速弹），「6l2」补成「6l20」才是 OCR 截断。
 					if rest >= 0 && rest <= 3 && runeLen(norm) >= 3 && strings.HasPrefix(a, norm) {
@@ -760,8 +840,8 @@ func matchInSlotCats(idx *phoneItemIndex, norm, hint string) *phoneItemInfo {
 						ok = true
 					}
 				}
-				if ok && runeLen(a) > bestLen {
-					bestLen, best = runeLen(a), info
+				if ok && cand.Len > bestLen {
+					bestLen, best = cand.Len, info
 				}
 			}
 		}
@@ -779,16 +859,16 @@ func matchInSlotCats(idx *phoneItemIndex, norm, hint string) *phoneItemInfo {
 	bestDist, bestLen := 3, 0
 	for _, cat := range cats {
 		for _, info := range idx.byCat[cat] {
-			for _, a := range []string{normPhoneName(info.Name), normPhoneName(info.Short)} {
-				if runeLen(a) < 4 {
+			for _, cand := range info.norms() {
+				if cand.Len < 4 {
 					continue
 				}
-				d := editDistance(norm, a, 2)
+				d := editDistance(norm, cand.Text, 2)
 				if d > 2 {
 					continue
 				}
-				if d < bestDist || (d == bestDist && runeLen(a) > bestLen) {
-					bestDist, bestLen, best = d, runeLen(a), info
+				if d < bestDist || (d == bestDist && cand.Len > bestLen) {
+					bestDist, bestLen, best = d, cand.Len, info
 				}
 			}
 		}
@@ -1237,8 +1317,10 @@ func ingestPhoneRows(raidID string, rows []ocrRow, tf *tasksFile, state taskStat
 	now := time.Now().Unix()
 	reply := phoneSnapReply{OK: true, Rows: len(rows), Total: len(items), At: now}
 	judged := make([]phoneLootRow, len(items))
+	// 判定上下文建一次：一张截图几十上百条，每条都重建三张 map + 全表扫任务索引就是这里的热点。
+	jctx := buildPhoneJudgeCtx(tf, state)
 	for i, it := range items {
-		judged[i] = phoneJudge(tf, state, it.ID, it.Name)
+		judged[i] = phoneJudgeWithCtx(jctx, it.ID, it.Name)
 		judged[i].Count = it.Count
 		judged[i].Text = it.Text
 	}
@@ -1751,8 +1833,9 @@ func phoneItemInDesc(desc string) *phoneItemInfo {
 		return nil
 	}
 	for _, it := range idx.sorted {
-		nn := normPhoneName(it.Name)
-		if runeLen(nn) < 3 {
+		// 归一化名建库时算好了（it.Norm / it.NormLen），这里不再对全库现算。
+		nn := it.Norm
+		if it.NormLen < 3 {
 			continue
 		}
 		// 地图名 / 商人名在 items.json 里也有同名道具（「塔科夫街区」「Prapor」），
@@ -1761,7 +1844,7 @@ func phoneItemInDesc(desc string) *phoneItemInfo {
 			continue
 		}
 		// 三四个字母的缩写（PRA / ADAR）在中文描述里到处碰巧出现，不能当物品名用。
-		if asciiOnly(it.Name) && runeLen(nn) <= 4 {
+		if asciiOnly(it.Name) && it.NormLen <= 4 {
 			continue
 		}
 		if strings.Contains(nd, nn) {
@@ -1796,11 +1879,11 @@ func phoneItemByName(name string) *phoneItemInfo {
 		return nil
 	}
 	for _, it := range idx.sorted {
-		lib := normPhoneName(it.Name)
-		if runeLen(lib) < runeLen(nn) {
+		lib := it.Norm
+		if it.NormLen < runeLen(nn) {
 			break
 		}
-		if runeLen(lib)-runeLen(nn) > 6 {
+		if it.NormLen-runeLen(nn) > 6 {
 			continue
 		}
 		if strings.Contains(lib, nn) {
@@ -1850,27 +1933,37 @@ func phoneNoiseName(nn string) bool {
 // 优先级：库里命中的物品全名 → 正则抽出的短语 → 目标原文裁短后的名词；
 // 最后一步只收「看着像物品」的结果，否则返回空（宁可这条目标不列出，也不编一个假名字）。
 func phoneCarryName(desc, typ string) (string, string) {
+	name, icon, _ := phoneCarryItem(desc, typ)
+	return name, icon
+}
+
+// phoneCarryItem 和 phoneCarryName 完全一样，只是把「库里命中的那件物品」也带回来。
+//
+// 为什么要多这个返回值：buildPhoneBoard 先拿名字/图标，紧接着又对同一条 o.Desc 调了一次
+// phoneItemInDesc(o.Desc) 去取 itemID —— 那是第二次全库（上万个别名）扫描，
+// 每个任务每条目标都要多扫一遍。命中结果本来就产生了，顺手带出去就行。
+func phoneCarryItem(desc, typ string) (string, string, *phoneItemInfo) {
 	if it := phoneItemInDesc(desc); it != nil {
-		return it.Name, it.Icon
+		return it.Name, it.Icon, it
 	}
 	if names := phoneCarryIn(desc, typ); len(names) > 0 {
 		for _, n := range names {
 			if fixed, ok := phoneFixItemName(n); ok {
-				return fixed, ""
+				return fixed, "", nil
 			}
 		}
 		if fixed, _ := phoneFixItemName(names[0]); fixed != "" {
-			return fixed, ""
+			return fixed, "", nil
 		}
 	}
 	if s := phoneDescShort(desc); s != "" {
 		// 只认物品库里真的存在的名字：从整句里截出来的片段（「找到的物品」
 		// 「并获取第一个单轴光纤陀螺仪」）宁可这一条不列，也不往清单里塞假名字。
 		if fixed, ok := phoneFixItemName(s); ok && phonePlausibleNoun(fixed) {
-			return fixed, ""
+			return fixed, "", nil
 		}
 	}
-	return "", ""
+	return "", "", nil
 }
 
 // asciiOnly 判断是不是纯 ASCII 字符串。
@@ -2031,6 +2124,17 @@ func buildPhoneBoard(env *appEnv, mapID string) phoneBoard {
 	tf := parsePhoneTasks()
 	guides := loadPhoneGuides()
 	mapKeys := phoneKeysForMap(mapID)
+	// 点位库在任务循环外取一次：loadTaskPoints 以前写在循环里，每个任务重取一遍。
+	tpAll := loadTaskPoints()
+	// 判定上下文只给「刚拿到」那一段用，所以是懒建的：
+	// 这一屏没有要判的东西时（刚进局、清单是空的），连一次物品库/任务索引都不用碰。
+	var jctx *phoneJudgeCtx
+	judgeCtx := func() *phoneJudgeCtx {
+		if jctx == nil {
+			jctx = buildPhoneJudgeCtx(tf, state)
+		}
+		return jctx
+	}
 
 	bringSeen := map[string]*phoneBring{}
 	addBring := func(b phoneBring, from string) {
@@ -2160,15 +2264,17 @@ func buildPhoneBoard(env *appEnv, mapID string) phoneBoard {
 				if role == phoneRoleSkip {
 					continue
 				}
-				name, icon := phoneCarryName(o.Desc, o.Type)
+				name, icon, hitItem := phoneCarryItem(o.Desc, o.Type)
 				if name == "" {
 					continue
 				}
 				itemID := ""
-				if it := phoneItemInDesc(o.Desc); it != nil {
-					itemID = it.ID
+				// 命中的那件物品随 phoneCarryItem 一起带回来，不再对同一条 o.Desc
+				// 重调一次 phoneItemInDesc（那是第二次全库扫描）。
+				if hitItem != nil {
+					itemID = hitItem.ID
 					if icon == "" {
-						icon = it.Icon
+						icon = hitItem.Icon
 					}
 				}
 				row := phoneNeed{ID: itemID, Name: name, Icon: icon, Need: phoneCountIn(o.Desc), Where: o.Desc}
@@ -2215,10 +2321,17 @@ func buildPhoneBoard(env *appEnv, mapID string) phoneBoard {
 			}
 			// 整任务的描述拼在一起：taskNeedsOf 会把「用突击步枪消灭」展开成几十把枪，
 			// 只有描述里真的点到名字的项才可能是你要捡的东西。
-			descAll := ""
+			//
+			// 分隔符必须是 "\x00" 而不是空串：首尾直接相接会让上一条目标的结尾和下一条的开头
+			// 拼出一个库里根本不存在的「假物品名」（「…取得U盘」+「交易员…」→ 命中「U盘交易员」）。
+			// 归一化后的物品名不可能含 NUL，所以跨目标匹配到这里就被截断了。
+			objParts := make([]string, 0, len(task.Objectives))
 			for _, o := range task.Objectives {
-				descAll += normPhoneName(o.Desc)
+				if d := normPhoneName(o.Desc); d != "" {
+					objParts = append(objParts, d)
+				}
 			}
+			descAll := strings.Join(objParts, "\x00")
 			for _, it := range set.Items {
 				if it.Opt && it.Count == 0 {
 					continue
@@ -2240,8 +2353,8 @@ func buildPhoneBoard(env *appEnv, mapID string) phoneBoard {
 				addNeed(needSeen, row, task.Name)
 			}
 			// 点位 + 攻略图（task-points.json 里 g 是 guide-images 下的文件名）
-			tp := loadTaskPoints()
-			for _, p := range tp.pointsOf(task.ID, mapID) {
+			// tpAll 在任务循环外取一次：loadTaskPoints 每调一次都要重新取数据。
+			for _, p := range tpAll.pointsOf(task.ID, mapID) {
 				pp := phonePoint{Floor: p.Floor, Desc: p.Desc, Step: p.Step}
 				if p.Guide != "" {
 					// 相对路径：桌面是 /phone/ → /guide-images/；手机走带令牌的网关 /<token>/phone/ → /<token>/guide-images/。
@@ -2321,17 +2434,13 @@ func buildPhoneBoard(env *appEnv, mapID string) phoneBoard {
 	board.Pick = append(board.Pick, buildPhonePicks(mapID, needSeen)...)
 
 	// 刚拿到的（判决现算，跟着任务进度刷新）
-	got := map[string]int{}
-	for _, it := range loot.Items {
-		got[it.ID+it.Name]++
-	}
 	recent := loot.Items
 	if len(recent) > 40 {
 		recent = recent[len(recent)-40:]
 	}
 	for i := len(recent) - 1; i >= 0; i-- {
 		it := recent[i]
-		row := phoneJudge(tf, state, it.ID, it.Name)
+		row := phoneJudgeWithCtx(judgeCtx(), it.ID, it.Name)
 		row.Count = it.Count
 		row.At = it.At
 		row.Text = it.Text
@@ -2586,8 +2695,10 @@ func phoneFindItems(tf *tasksFile, state taskState, query string, limit int) []p
 	}
 	out := []phoneLootRow{}
 	seen := map[string]bool{}
+	// 判定上下文（进度三张表 + 任务物品反向索引 + 物品库）建一次，N 条候选共用。
+	jctx := buildPhoneJudgeCtx(tf, state)
 	for _, cand := range idx.sorted {
-		cn := normPhoneName(cand.Name)
+		cn := cand.Norm
 		if cn == "" || !strings.Contains(cn, q) {
 			continue
 		}
@@ -2596,7 +2707,7 @@ func phoneFindItems(tf *tasksFile, state taskState, query string, limit int) []p
 			continue
 		}
 		seen[info.ID] = true
-		out = append(out, phoneJudge(tf, state, info.ID, info.Name))
+		out = append(out, phoneJudgeWithCtx(jctx, info.ID, info.Name))
 		if len(out) >= limit {
 			break
 		}

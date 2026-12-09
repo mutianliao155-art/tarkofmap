@@ -184,6 +184,17 @@
     margin: 10px 12px 0; padding: 10px 12px; border-radius: 10px; font-size: 13px;
     background: #241c0d; border: 1px solid #5a4a20; color: #ffd9a0;
   }
+  /* 连不上电脑时的轻提示：贴在顶部栏下方，不占正文、恢复后自己消失 */
+  .linkbar {
+    margin-top: 8px; padding: 6px 10px; border-radius: 8px; font-size: 12px;
+    background: #1a1408; border: 1px solid #4a3a1a; color: #ffd9a0;
+    display: flex; align-items: center; gap: 7px;
+  }
+  .linkbar .dot {
+    width: 7px; height: 7px; border-radius: 50%; background: var(--accent); flex: none;
+    animation: blink 1.2s ease-in-out infinite;
+  }
+  @keyframes blink { 0%, 100% { opacity: .25; } 50% { opacity: 1; } }
   .snap-out { margin: 0 12px; }
   .spin { animation: spin 1s linear infinite; display: inline-block; }
   @keyframes spin { to { transform: rotate(360deg); } }
@@ -203,6 +214,7 @@
     <button class="btn primary grow" id="snapBtn">📷 抓一张 · 看拿到什么</button>
     <button class="btn sm" id="fsBtn" title="全屏">⤢</button>
   </div>
+  <div id="linkbar" class="linkbar" style="display:none"><span class="dot"></span>与电脑连接中断，正在重连…</div>
 </header>
 
 <main>
@@ -653,22 +665,38 @@ $('fsBtn').onclick = async () => {
   } catch (e) { banner('这个浏览器不支持全屏，可以手动「添加到主屏幕」'); }
 };
 
+// boardSeq 是「请求代次」：每次发请求自增，回包时代次已经不是最新就直接丢掉。
+// 手选图（force 带 ?map=）和 3 秒轮询会同时在飞，没有这个令牌时晚到的旧回包会把新图覆盖回去。
+let boardSeq = 0;
+let boardFail = 0;          // 连续失败次数：一次失败多半是撞上换档，连着两次才算真断
+const LINK_FAIL_SHOW = 2;
+
+function showLinkBar(on) {
+  const bar = $('linkbar');
+  if (bar) bar.style.display = on ? '' : 'none';
+}
+
 async function loadBoard(force) {
   if (document.hidden && !force) return;
-  if (force) {
-    try {
-      const r = await fetch('board' + (state.board && state.board.map ? '?map=' + encodeURIComponent(state.board.map) : ''));
-      if (r.ok) { state.board = await r.json(); renderBoard(); }
-      return;
-    } catch (e) { /* 下拉刷新失败就等下一拍 */ }
-  }
+  const seq = ++boardSeq;
+  const url = 'board' + (force && state.board && state.board.map
+    ? '?map=' + encodeURIComponent(state.board.map) : '');
   try {
-    const r = await fetch('board');
-    if (!r.ok) return;
-    state.board = await r.json();
+    const r = await fetch(url);
+    if (seq !== boardSeq) return;          // 更新的一次已经在路上，这份过期
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const data = await r.json();
+    if (seq !== boardSeq) return;
+    state.board = data;
+    boardFail = 0;
+    showLinkBar(false);
     renderBoard();
     if (state.tab === 'task' && state.taskID) renderTask();
-  } catch (e) { /* 轮询失败下次再试 */ }
+  } catch (e) {
+    if (seq !== boardSeq) return;
+    boardFail++;
+    if (boardFail >= LINK_FAIL_SHOW) showLinkBar(true);
+  }
 }
 
 loadBoard();

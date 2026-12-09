@@ -204,6 +204,8 @@ func registerSystemRoutes(mux *http.ServeMux, env *appEnv) {
 		shotState.Unlock()
 		follow.reset()
 		refreshShotKey()
+		// 关掉自动截图时后台循环是 2 秒一拍，这里捅一下让它立刻认新配置。
+		pokeAutoShot()
 		w.WriteHeader(204)
 	})
 	mux.HandleFunc("POST /autoshot/test", func(w http.ResponseWriter, r *http.Request) {

@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 // 扫任务：把游戏里「任务」界面的截图交给 Windows 自带的 OCR（Windows.Media.Ocr），
@@ -435,8 +436,25 @@ func normOCR(s string) string {
 func runeLen(s string) int { return len([]rune(s)) }
 
 // editDistance 计算两个字符串的编辑距离；超过 cap 就提前返回 cap+1，省得白算。
+//
+// 先用 utf8.RuneCountInString 做长度差剪枝：编辑距离至少是字数差，差超过 cap 时
+// 连 []rune 都不用转。扫描时是「每条 OCR 行 × 几百个候选名字」，绝大多数候选在这一步
+// 就被淘汰，省下的是成片的临时切片（以前每次调用都现转两份 []rune + 两个 DP 切片）。
 func editDistance(a, b string, cap int) int {
-	ar, br := []rune(a), []rune(b)
+	la, lb := utf8.RuneCountInString(a), utf8.RuneCountInString(b)
+	if d := la - lb; d > cap || -d > cap {
+		return cap + 1
+	}
+	if a == b {
+		return 0
+	}
+	return editDistanceRunes([]rune(a), []rune(b), cap)
+}
+
+// editDistanceRunes 是 editDistance 的「已转好 []rune」版本：给在循环外预转一次的
+// 调用方（bestNameIn 的任务名表、matchInSlotCats 的槽位类别）复用，避免重复转换。
+// 语义与 editDistance(a, b, cap) 完全一致（含长度差剪枝与超 cap 提前返回 cap+1）。
+func editDistanceRunes(ar, br []rune, cap int) int {
 	if d := len(ar) - len(br); d > cap || -d > cap {
 		return cap + 1
 	}
@@ -522,15 +540,18 @@ func matchTasks(lines, names []string) ([]scanMatch, []string) {
 	for i, n := range names {
 		normNames[i] = normOCR(n)
 	}
+	tab := newScanNameTable(names, normNames)
 	best := map[string]scanMatch{}
 	unknown := make([]string, 0, len(lines))
 	seenUnknown := map[string]bool{}
-	for _, raw := range mergeDigitFragments(lines) {
+	// mergeDigitFragments 只调一次：上面已经合并过了，再套一层纯属重复劳动
+	//（以前这里写成 `range mergeDigitFragments(lines)`，等于每行都重算一遍）。
+	for _, raw := range lines {
 		line := normOCR(raw)
 		if runeLen(line) < 2 {
 			continue
 		}
-		idx, dist := bestNameIn(line, names, normNames)
+		idx, dist := bestNameInTable(line, tab)
 		if idx < 0 {
 			if !seenUnknown[line] {
 				seenUnknown[line] = true
@@ -559,19 +580,70 @@ func matchTasks(lines, names []string) ([]scanMatch, []string) {
 	return matches, unknown
 }
 
+// scanNameTable 是「归一化后的任务名表」：bestNameIn 每扫一行都要用到的东西全在这里算好。
+//
+// 以前 bestNameIn 在 `for _, nn := range normNames` 循环里现算 runeLen(nn)、tolerance(nn)、
+// digitRuns(nn)、stripDigits(nn)，还要 editDistance 现转 []rune —— 一条 OCR 行 × 几百个名字，
+// 全是同一份数据的重复劳动。一次扫描几百行，这里省下的是几十万次小分配。
+type scanNameTable struct {
+	names  []string
+	norm   []string
+	runes  [][]rune
+	length []int
+	toler  []int
+	// digitRuns 是名字里的编号段（digitsAgree 用）；hasDigit 是它的快捷判断。
+	digitRuns [][]string
+	hasDigit  []bool
+	// stripped 是 stripDigits 之后的样子（「编号被整条吃掉」那条兜底比对用）。
+	stripped []string
+}
+
+func newScanNameTable(names, normNames []string) *scanNameTable {
+	n := len(normNames)
+	tab := &scanNameTable{
+		names:     names,
+		norm:      normNames,
+		runes:     make([][]rune, n),
+		length:    make([]int, n),
+		toler:     make([]int, n),
+		digitRuns: make([][]string, n),
+		hasDigit:  make([]bool, n),
+		stripped:  make([]string, n),
+	}
+	for i, nn := range normNames {
+		rs := []rune(nn)
+		tab.runes[i] = rs
+		tab.length[i] = len(rs)
+		tab.toler[i] = tolerance(nn)
+		tab.digitRuns[i] = digitRuns(nn)
+		tab.hasDigit[i] = len(tab.digitRuns[i]) > 0
+		tab.stripped[i] = stripDigits(nn)
+	}
+	return tab
+}
+
 // bestNameIn 在一串归一化文字里找最像的任务名，返回任务名下标和编辑距离；找不到返回 -1。
 // 先看包含关系（OCR 常把任务名和等级/地点粘在一行），再用编辑距离兜底。
+// 批量比对（一条屏幕几百行）请自己建一次 scanNameTable 再调 bestNameInTable。
 func bestNameIn(line string, names, normNames []string) (int, int) {
+	return bestNameInTable(line, newScanNameTable(names, normNames))
+}
+
+// bestNameInTable 是 bestNameIn 的本体，名字表由调用方在循环外建好。
+func bestNameInTable(line string, tab *scanNameTable) (int, int) {
 	// OCR 经常把任务名里的连字符认成汉字「一」：「湿活 - 1」→「湿活一1」。
 	// 多出来一个字，编辑距离就从 0 变成 1，短名字（容差 0）直接判不中，
 	// 界面上就凭空少一条任务。先把「数字前面那个假一」去掉再比。
 	if alt := dropFakeDashes(line); alt != line {
-		if i, d := bestNameIn(alt, names, normNames); i >= 0 {
+		if i, d := bestNameInTable(alt, tab); i >= 0 {
 			return i, d
 		}
 	}
+	lineRunes := []rune(line)
+	// 这一行的编号段只切一次，不必对每个候选名字重切。
+	lineRuns := digitRuns(line)
 	idx, best := -1, 1<<30
-	for i, nn := range normNames {
+	for i, nn := range tab.norm {
 		if nn == "" {
 			continue
 		}
@@ -579,22 +651,22 @@ func bestNameIn(line string, names, normNames []string) (int, int) {
 		// 数字直接吃掉；这时候按编辑距离「化学品」离「化学品 - 1/2/3/4」都是 1，
 		// 于是随机挑中一章（踩过：「化学品 - 3」被写成「化学品 - 1」，
 		// 界面上的进度就永远对不上）。缺编号的严格比对放到下面的兜底里单独处理。
-		if !digitsAgree(line, nn) {
+		if !digitsAgreeRuns(lineRuns, tab.digitRuns[i]) {
 			continue
 		}
-		limit := tolerance(nn)
+		limit := tab.toler[i]
 		dist := 1 << 30
 		if line == nn {
 			dist = 0
-		} else if runeLen(nn) >= 4 && strings.Contains(line, nn) {
+		} else if tab.length[i] >= 4 && strings.Contains(line, nn) {
 			dist = 0
 		} else {
-			dist = editDistance(line, nn, limit)
+			dist = editDistanceRunes(lineRunes, tab.runes[i], limit)
 		}
 		// 距离一样时挑名字更长的那个：「惩 罚 者 - 1」这一格既能被「惩罚者」包含，
 		// 也能和「惩罚者 - 1」完全相等；先到先得会让没有编号的那条抢走，
 		// 于是游戏里在做 - 1，界面上勾成了别的段。
-		if dist <= limit && (dist < best || (dist == best && runeLen(nn) > runeLen(normNames[idx]))) {
+		if dist <= limit && (dist < best || (dist == best && (idx < 0 || tab.length[i] > tab.length[idx]))) {
 			idx, best = i, dist
 		}
 	}
@@ -612,14 +684,17 @@ func bestNameIn(line string, names, normNames []string) (int, int) {
 	// 只有这条兜底路径会读 taskLevelByName，持读锁遍历即可（写者是 taskNames）。
 	taskLevelMu.RLock()
 	defer taskLevelMu.RUnlock()
-	for i, nn := range normNames {
-		if nn == "" || len(digitRuns(nn)) == 0 {
+	for i, nn := range tab.norm {
+		if nn == "" || !tab.hasDigit[i] {
 			continue
 		}
-		if stripDigits(nn) != ls {
+		if tab.stripped[i] != ls {
 			continue
 		}
-		lv := taskLevelByName[names[i]]
+		lv := 0
+		if i < len(tab.names) {
+			lv = taskLevelByName[tab.names[i]]
+		}
 		if cand < 0 || lv < candLevel {
 			cand, candLevel = i, lv
 		}
@@ -684,11 +759,15 @@ func digitRuns(s string) []string {
 // digitsAgree 判断 OCR 文本里的编号和任务名里的编号是否一致。
 // 任务名没有编号 → 不限制；任务名有编号而 OCR 文本没有 → 不一致（数字被吃掉了）。
 func digitsAgree(line, name string) bool {
-	want := digitRuns(name)
+	return digitsAgreeRuns(digitRuns(line), digitRuns(name))
+}
+
+// digitsAgreeRuns 是 digitsAgree 的「编号段已经切好」版本：
+// want（名字那侧的编号段）由 scanNameTable 预先算好，got（这一行）一次切完给所有候选复用。
+func digitsAgreeRuns(got, want []string) bool {
 	if len(want) == 0 {
 		return true
 	}
-	got := digitRuns(line)
 	if len(got) != len(want) {
 		return false
 	}
@@ -707,17 +786,20 @@ func digitDoubt(texts, names []string) bool {
 	for i, n := range names {
 		normNames[i] = normOCR(n)
 	}
+	tab := newScanNameTable(names, normNames)
 	for _, t := range texts {
 		line := normOCR(t)
 		if runeLen(line) < 2 {
 			continue
 		}
-		for _, nn := range normNames {
-			if nn == "" || digitsAgree(line, nn) {
+		lineRunes := []rune(line)
+		lineRuns := digitRuns(line)
+		for i, nn := range tab.norm {
+			if nn == "" || digitsAgreeRuns(lineRuns, tab.digitRuns[i]) {
 				continue
 			}
-			limit := tolerance(nn)
-			if editDistance(line, nn, limit) <= limit {
+			limit := tab.toler[i]
+			if editDistanceRunes(lineRunes, tab.runes[i], limit) <= limit {
 				return true
 			}
 		}
@@ -864,6 +946,8 @@ func matchRowTasks(rows []ocrRow, names []string) ([]scanMatch, []string) {
 	for i, n := range names {
 		normNames[i] = normOCR(n)
 	}
+	// 名字表一次扫描建一次：几百个格子 × 几百个任务名都共用它。
+	tab := newScanNameTable(names, normNames)
 	bands := groupBands(rows)
 	best := map[string]scanMatch{}
 	seen := map[string]bool{}
@@ -884,7 +968,7 @@ func matchRowTasks(rows []ocrRow, names []string) ([]scanMatch, []string) {
 			if runeLen(line) < 2 {
 				continue
 			}
-			idx, dist := bestNameIn(line, names, normNames)
+			idx, dist := bestNameInTable(line, tab)
 			if idx < 0 {
 				continue
 			}

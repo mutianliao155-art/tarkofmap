@@ -151,8 +151,43 @@ func saveAutoShotConfig(cfg autoShotConfig) error {
 	return os.Rename(tmp, path)
 }
 
+// foregroundTTL 是「游戏在前台吗」的缓存寿命。
+//
+// 这个判断要 OpenProcess + QueryFullProcessImageNameW，一次两三个系统调用；
+// 而 autoshot 循环（500ms/2s 一拍）和 GET /autoshot（页面 3 秒一轮，还跟着小地图）
+// 都在反复问同一个问题。300ms 内复用同一个答案：两个调用方必然吃到对方刚测的那一份，
+// 而 300ms 内切出游戏再被判定为「还在前台」，最坏只是多发一张截图，不影响任何判定语义。
+const foregroundTTL = 300 * time.Millisecond
+
+var foregroundCache struct {
+	sync.Mutex
+	at    time.Time
+	value bool
+	valid bool
+}
+
 // foregroundTarkov reports whether the focused window belongs to the game.
+// 结果带 300ms 缓存（见 foregroundTTL），系统调用只在缓存过期时才做。
 func foregroundTarkov() bool {
+	now := time.Now()
+	foregroundCache.Lock()
+	if foregroundCache.valid && now.Sub(foregroundCache.at) < foregroundTTL {
+		value := foregroundCache.value
+		foregroundCache.Unlock()
+		return value
+	}
+	foregroundCache.Unlock()
+
+	value := queryForegroundTarkov()
+
+	foregroundCache.Lock()
+	foregroundCache.at, foregroundCache.value, foregroundCache.valid = now, value, true
+	foregroundCache.Unlock()
+	return value
+}
+
+// queryForegroundTarkov 是真正去问 Windows 的那一份（无缓存）。
+func queryForegroundTarkov() bool {
 	hwnd, _, _ := procGetForegroundWindow.Call()
 	if hwnd == 0 {
 		return false
@@ -311,6 +346,35 @@ func inRaidNow() bool {
 }
 
 // startAutoShot 起一个后台循环，按 autoshot.json 的间隔发截图。
+//
+// 空转频率分两档：开着的时候 500ms 一拍（跟随模式要尽快看到玩家的手动截图），
+// 关着的时候 2000ms 一拍 —— 关掉自动截图后这一圈什么都不做，再每秒问两次就是在白烧 CPU。
+const (
+	autoShotIdle    = 500 * time.Millisecond
+	autoShotIdleOff = 2000 * time.Millisecond
+)
+
+// shotWake 提前叫醒后台循环：关着的时候它是 2 秒一拍，
+// 用户点「开启自动截图」不该还要等满这 2 秒才生效。
+var shotWake = make(chan struct{}, 1)
+
+func pokeAutoShot() {
+	select {
+	case shotWake <- struct{}{}:
+	default:
+	}
+}
+
+// shotWait 等一拍，期间被 pokeAutoShot 叫醒就立刻返回。
+func shotWait(d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-shotWake:
+	}
+}
+
 func startAutoShot(folder, logs string) {
 	shotFolder, shotLogs = folder, logs
 	refreshShotKey()
@@ -322,12 +386,14 @@ func startAutoShot(folder, logs string) {
 
 	go func() {
 		next := time.Now()
+		idle := autoShotIdle
 		for {
-			time.Sleep(500 * time.Millisecond)
+			shotWait(idle)
 			shotState.Lock()
 			enabled, seconds, followMode := shotState.Enabled, shotState.Seconds, shotState.Follow
 			shotState.Unlock()
 			if !enabled {
+				idle = autoShotIdleOff
 				follow.reset()
 				next = time.Now()
 				shotState.Lock()
@@ -335,6 +401,7 @@ func startAutoShot(folder, logs string) {
 				shotState.Unlock()
 				continue
 			}
+			idle = autoShotIdle
 			interval := time.Duration(seconds) * time.Second
 
 			if followMode {
