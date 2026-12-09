@@ -302,6 +302,8 @@ func hotkeyConflicts() []string {
 // 页面上从「热键 Ctrl+Alt+0~7」改叫「全局快捷键总开关」。
 func startHotkeys() {
 	loadHotkeys()
+	// 后台 worker 串行执行动作；轮询循环只负责判断，不再被截图/HTTP 卡住。
+	go hotkeyDispatch.run(runHotkeyAction)
 	go func() {
 		prev := map[string]bool{}
 		for {
@@ -337,13 +339,77 @@ func startHotkeys() {
 				down := keyDown(vk) && modsOK["ctrl"] == combo.Ctrl && modsOK["alt"] == combo.Alt &&
 					modsOK["shift"] == combo.Shift
 				if down && !prev[a.ID] {
-					runHotkeyAction(a)
+					// 只入队、不在这里跑：动作再慢也不耽误下一次采样。
+					hotkeyDispatch.submit(a)
 				}
 				prev[a.ID] = down
 			}
 		}
 	}()
 }
+
+// ===== 动作派发 =====
+//
+// 轮询 goroutine 每 40ms 采样一次键位，命中就同步跑动作 —— 而动作里有两个是会阻塞的：
+// 截图要等 70ms 让游戏落盘（autoshot.go），mini-toggle 要发 HTTP 起/停子进程（可达秒级）。
+// 同步执行期间不再采样，紧随其后的按键直接被吞掉（按了 Ctrl+Alt+N 再按 Ctrl+Alt+S，
+// 第二下没反应），长按还会把轮询线程占住。
+//
+// 现在改成「轮询线程只判断、动作丢后台」：带缓冲队列 + 按动作防重入。
+// 同一个动作还在排队/执行时不再入队，长按既不会堆 goroutine，也不会把消息循环堵住。
+const hotkeyQueueCap = 4
+
+// hotkeyDispatcher 把动作从轮询线程挪到后台执行，submit 永不阻塞。
+type hotkeyDispatcher struct {
+	queue   chan hotkeyAction
+	mu      sync.Mutex
+	pending map[string]bool
+}
+
+func newHotkeyDispatcher(buf int) *hotkeyDispatcher {
+	if buf < 1 {
+		buf = 1
+	}
+	return &hotkeyDispatcher{queue: make(chan hotkeyAction, buf), pending: map[string]bool{}}
+}
+
+// submit 尝试把动作丢进队列，永不阻塞。返回 false 表示这次没排上：
+// 该动作已经在排队/执行中（防长按堆积），或者队列被别的动作占满了。
+func (d *hotkeyDispatcher) submit(a hotkeyAction) bool {
+	d.mu.Lock()
+	if d.pending[a.ID] {
+		d.mu.Unlock()
+		return false
+	}
+	d.pending[a.ID] = true
+	d.mu.Unlock()
+	select {
+	case d.queue <- a:
+		return true
+	default:
+		d.release(a.ID)
+		return false
+	}
+}
+
+func (d *hotkeyDispatcher) release(id string) {
+	d.mu.Lock()
+	delete(d.pending, id)
+	d.mu.Unlock()
+}
+
+// run 是后台 worker：串行执行（伽马预设的先后顺序必须保持），
+// 每个动作结束都释放重入占位。动作自己的 panic 由 runHotkeyAction 兜住，
+// 不会把 worker 带走。
+func (d *hotkeyDispatcher) run(run func(hotkeyAction)) {
+	for a := range d.queue {
+		run(a)
+		d.release(a.ID)
+	}
+}
+
+// hotkeyDispatch 是全局唯一的那条派发队列。
+var hotkeyDispatch = newHotkeyDispatcher(hotkeyQueueCap)
 
 // runHotkeyAction 单条动作的 panic 不能把整个轮询协程带走 —— 否则一个动作出错，
 // 后面所有快捷键（包括还原提亮）全哑，用户还找不到原因。

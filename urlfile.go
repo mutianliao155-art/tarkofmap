@@ -5,9 +5,11 @@ package main
 import (
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -42,13 +44,36 @@ func writeURLFile(url string) {
 	_ = writeFileAtomic(urlFilePath(), []byte(url+"\n"))
 }
 
-// savedURL 读上次写下的地址；读不到返回空串。
+// savedURL 读上次写下的地址；读不到、或者内容不是本机回环地址，都返回空串。
 func savedURL() string {
 	data, err := os.ReadFile(urlFilePath())
 	if err != nil {
 		return ""
 	}
-	return strings.TrimSpace(string(data))
+	return validatedLocalURL(string(data))
+}
+
+// validatedLocalURL 只认 `http://127.0.0.1:<port>…` 这种形状。
+//
+// 为什么必须校验：url.txt 是程序目录下一个纯文本文件，谁都能改。openBookmark()
+// 会把它直接交给 rundll32 的 FileProtocolHandler —— 内容被改成 https://某站 之后，
+// 双击程序就变成「浏览器被导向外部页面」，而且全程没有任何提示。
+// 这里只放行 writeURLFile 那一侧真正会写的形状：listenLocal 永远绑 127.0.0.1。
+// 除了前缀，再用 url.Parse 复核 Host —— 只做 HasPrefix 挡不住
+// "http://127.0.0.1:8787@evil.com/" 这种把真正主机藏在 userinfo 后面的写法。
+func validatedLocalURL(raw string) string {
+	value := strings.TrimSpace(raw)
+	if !strings.HasPrefix(value, "http://127.0.0.1:") {
+		return ""
+	}
+	parsed, err := url.Parse(value)
+	if err != nil || parsed.Scheme != "http" || parsed.Hostname() != "127.0.0.1" || parsed.User != nil {
+		return ""
+	}
+	if n, err := strconv.Atoi(parsed.Port()); err != nil || n <= 0 || n > 65535 {
+		return ""
+	}
+	return value
 }
 
 // openBookmark 在已经有一份在跑、但窗口叫不出来时，用浏览器打开上次的地址。

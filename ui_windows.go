@@ -373,6 +373,8 @@ func quitProgram() {
 	}
 	killMiniProcess()
 	logEvent("quit via tray")
+	// os.Exit 不走 main 的 defer：自动截图标记在这里补一次落盘。
+	flushShotMarks()
 	os.Exit(0)
 }
 
@@ -953,7 +955,7 @@ func runMiniWindow(base string) (ok bool) {
 	// 置顶：盖在游戏（无边框/窗口化）上面；独占全屏时任何窗口都盖不上去。
 	// 位置：上次拖到哪儿就开在哪儿（mini-window.json 没记过位置就保持居中）。
 	if st := loadMiniWindowState(); hasMiniPosition(st) {
-		x, y := clampMiniPosition(st)
+		x, y := clampMiniPosition(st, 0, 0)
 		procSetWindowPos.Call(hwnd, hwndTopmost, uintptr(x), uintptr(y), 0, 0, swpNoSize|swpShowWindow|swpNoActivate)
 	} else {
 		procSetWindowPos.Call(hwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpShowWindow|swpNoActivate)

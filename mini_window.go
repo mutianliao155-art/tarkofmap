@@ -55,6 +55,18 @@ const (
 	smCyScreen  = 1
 	smCyCaption = 4
 	smCyFrame   = 33 // SM_CYFRAME = 33；32 是 SM_CXFRAME（横向边框），取错会把纵向边框算成横向的厚度
+
+	// 虚拟桌面：整组显示器拼起来的那块矩形，左上角在左/上副屏时是负数。
+	// 只认 SM_CXSCREEN/SM_CYSCREEN 会把副屏上的合法负坐标夹回主屏，
+	// 表现就是「窗口拖到副屏立刻跳回来」。
+	smXVirtualScreen  = 76
+	smYVirtualScreen  = 77
+	smCxVirtualScreen = 78
+	smCyVirtualScreen = 79
+
+	// miniClampKeep 是「至少留在虚拟桌面里」的像素：标题条在窗口顶部，
+	// 这一条露出来用户才拖得回来，所以横向纵向都保这么多。
+	miniClampKeep = 120
 )
 
 var (
@@ -659,28 +671,80 @@ func cursorInHotZone(hwnd uintptr) (bool, winRect, bool) {
 	return false, r, true
 }
 
-// clampMiniPosition 把存下来的位置收回到屏幕内（换过分辨率/拔过副屏时不至于开在墙外）。
-func clampMiniPosition(st miniWindowState) (int, int) {
-	cx, _, _ := procGetSystemMetrics.Call(smCxScreen)
-	cy, _, _ := procGetSystemMetrics.Call(smCyScreen)
-	w, h := int(cx), int(cy)
-	if w <= 0 || h <= 0 {
-		return st.X, st.Y
+// clampMiniRect 把窗口左上角夹进虚拟桌面 [vx, vx+vw) × [vy, vy+vh)。
+//
+// 纯函数，不碰 Win32：调用方从 virtualScreenRect() 拿桌面矩形，测试可以随便构造。
+// 允许负坐标（主屏左侧/上方的副屏，窗口坐标可能就是 -1920 这类值），
+// 只要求横竖各至少有 miniClampKeep 像素留在桌面内 —— 标题条在顶部，
+// 保住了这一条，窗口就永远拖得回来。
+//
+// w/h 传 0（窗口还没建出来、量不到尺寸）时按「左上角不出界」处理，与旧行为一致。
+func clampMiniRect(x, y, w, h, vx, vy, vw, vh int) (int, int) {
+	if vw <= 0 || vh <= 0 {
+		// 桌面矩形不可信：原样返回，别把好坐标改成 0。
+		return x, y
 	}
-	x, y := st.X, st.Y
-	if x < 0 {
-		x = 0
+	keepW, keepH := miniClampKeep, miniClampKeep
+	if w > 0 && w < keepW {
+		keepW = w
 	}
-	if y < 0 {
-		y = 0
+	if h > 0 && h < keepH {
+		keepH = h
 	}
-	if x > w-120 {
-		x = w - 120
+	// 右下角至少留 keepW：x+w >= vx+keepW；左边距不超过 vx+vw-keepW。
+	minX, maxX := vx+keepW-w, vx+vw-keepW
+	if w <= 0 {
+		minX = vx
 	}
-	if y > h-120 {
-		y = h - 120
+	if minX > maxX {
+		// 窗口比虚拟桌面还宽：退回「左上角贴桌面左上角」，至少不是完全看不见的位置。
+		minX, maxX = vx, vx
 	}
-	return x, y
+	minY, maxY := vy+keepH-h, vy+vh-keepH
+	if h <= 0 {
+		minY = vy
+	}
+	if minY > maxY {
+		minY, maxY = vy, vy
+	}
+	return clampInt(x, minX, maxX), clampInt(y, minY, maxY)
+}
+
+// clampInt 把 v 夹到 [low, high]。low 比 high 大时返回 low（窗口比桌面还大那种极端情况）。
+func clampInt(v, low, high int) int {
+	if v < low {
+		return low
+	}
+	if v > high {
+		return high
+	}
+	return v
+}
+
+// virtualScreenRect 返回虚拟桌面矩形 (x, y, w, h)，左/上副屏时 x/y 是负数。
+// 四个指标拿不到（0 或负）时退回主屏 (0, 0, cxScreen, cyScreen)；
+// 主屏也拿不到就返回全 0，clampMiniRect 见到 vw<=0 会原样放行。
+func virtualScreenRect() (int, int, int, int) {
+	vx, _, _ := procGetSystemMetrics.Call(smXVirtualScreen)
+	vy, _, _ := procGetSystemMetrics.Call(smYVirtualScreen)
+	vw, _, _ := procGetSystemMetrics.Call(smCxVirtualScreen)
+	vh, _, _ := procGetSystemMetrics.Call(smCyVirtualScreen)
+	if int32(vw) <= 0 || int32(vh) <= 0 {
+		cx, _, _ := procGetSystemMetrics.Call(smCxScreen)
+		cy, _, _ := procGetSystemMetrics.Call(smCyScreen)
+		if int32(cx) <= 0 || int32(cy) <= 0 {
+			return 0, 0, 0, 0
+		}
+		return 0, 0, int(int32(cx)), int(int32(cy))
+	}
+	return int(int32(vx)), int(int32(vy)), int(int32(vw)), int(int32(vh))
+}
+
+// clampMiniPosition 把存下来的位置收回到虚拟桌面内（换过分辨率/拔过副屏时不至于开在墙外）。
+// w/h 是窗口尺寸，量不到就传 0。
+func clampMiniPosition(st miniWindowState, w, h int) (int, int) {
+	vx, vy, vw, vh := virtualScreenRect()
+	return clampMiniRect(st.X, st.Y, w, h, vx, vy, vw, vh)
 }
 
 // findMiniWindow 找小地图窗口。主进程靠它在「还原位置」时把窗口摆回默认角落。
@@ -851,7 +915,7 @@ func loopMiniWindowState(base string, hwnd uintptr) {
 		// 这里在开头一秒内反复以状态文件为准对齐一次，之后就不再插手（拖动由用户说了算）。
 		if have && hasMiniPosition(st) && alignTries < 25 {
 			if r, ok := getMiniWindowRect(hwnd); ok {
-				x, y := clampMiniPosition(st)
+				x, y := clampMiniPosition(st, int(r.Right-r.Left), int(r.Bottom-r.Top))
 				if int(r.Left) != x || int(r.Top) != y {
 					procSetWindowPos.Call(hwnd, hwndTopmost, uintptr(x), uintptr(y), 0, 0, swpNoSize|swpNoActivate)
 					alignTries++

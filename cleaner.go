@@ -27,6 +27,7 @@ var shotMarks struct {
 	sync.Mutex
 	times    []int64
 	loaded   bool
+	dirty    bool // 有还没落盘的新标记：退出时 flushShotMarks 靠它判断要不要写
 	lastSave time.Time
 }
 
@@ -82,6 +83,7 @@ func saveShotMarksLocked() {
 	}
 	if os.Rename(tmp, path) == nil {
 		shotMarks.lastSave = time.Now()
+		shotMarks.dirty = false
 	}
 }
 
@@ -90,13 +92,51 @@ func markAutoShot(t time.Time) {
 	loadShotMarks()
 	shotMarks.Lock()
 	defer shotMarks.Unlock()
-	shotMarks.times = append(shotMarks.times, t.Unix())
-	if len(shotMarks.times) > shotMarkCap {
-		shotMarks.times = shotMarks.times[len(shotMarks.times)-shotMarkCap:]
-	}
+	shotMarks.times = appendShotMark(shotMarks.times, t.Unix(), shotMarkCap)
+	shotMarks.dirty = true
 	if time.Since(shotMarks.lastSave) > 10*time.Second {
 		saveShotMarksLocked()
 	}
+}
+
+// appendShotMark 把 sec 放进已按升序排好的标记列表，并保持升序。
+//
+// 正常情况就是 append（快路径）。但本机时钟回拨时新标记会比尾部小，
+// 直接 append 就破坏了 isAutoShot 二分查找依赖的有序前提 ——
+// 回拨那段时间的截图全部认不出来，等于永远清不掉（漏清）。
+// 回拨是罕见事件，所以只有真正乱序时才做一次插入。
+func appendShotMark(times []int64, sec int64, maxLen int) []int64 {
+	if len(times) == 0 || sec >= times[len(times)-1] {
+		times = append(times, sec)
+	} else {
+		i := sort.Search(len(times), func(i int) bool { return times[i] > sec })
+		times = append(times, 0)
+		copy(times[i+1:], times[i:])
+		times[i] = sec
+	}
+	if maxLen > 0 && len(times) > maxLen {
+		times = times[len(times)-maxLen:]
+	}
+	return times
+}
+
+// flushShotMarks 立刻把内存里的自动截图标记落盘，返回是否真的写了。
+//
+// markAutoShot 只在「距上次落盘超过 10 秒」时才写文件（一局几百张，逐张写盘太吵），
+// 于是最后不满 10 秒的那几次按键只在内存里。进程一退（窗口关掉 / 托盘退出 /
+// POST /quit / fatal），这些标记就丢了，对应截图以后会被当成手动截图、永远清不掉。
+// 主程序的每条退出路径都必须调一次。
+//
+// 只写程序目录下的 shotmarks.json（shotMarksPath），不碰别处：火绒只放行 exe 目录，
+// 见 cleaner_purge.go 顶部那段 HIPS 说明。
+func flushShotMarks() bool {
+	shotMarks.Lock()
+	defer shotMarks.Unlock()
+	if !shotMarks.loaded || !shotMarks.dirty {
+		return false
+	}
+	saveShotMarksLocked()
+	return !shotMarks.dirty
 }
 
 // isAutoShot 判断某个文件的修改时间是否落在某次自动按键附近。
@@ -178,8 +218,51 @@ func listShotFiles(dir string) ([]shotFile, error) {
 		}
 		files = append(files, shotFile{Name: e.Name(), Mod: info.ModTime(), Size: info.Size()})
 	}
-	sort.Slice(files, func(i, j int) bool { return files[i].Mod.Before(files[j].Mod) })
+	sortShots(files)
 	return files, nil
+}
+
+// shotNameTime 抠出游戏截图文件名里的时间：形如 2026-12-08[23-15]_80.41,...png。
+// 游戏自己写进名字里，精度到分钟；名字不是这个格式（手动截图、改过名）时返回 false。
+func shotNameTime(name string) (time.Time, bool) {
+	if len(name) < 17 {
+		return time.Time{}, false
+	}
+	t, err := time.Parse("2006-01-02[15-04]", name[:17])
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+// shotSortTime 是单个文件的排序时刻：名字里有游戏时间就用它，否则退回 mtime。
+//
+// 每个文件独立算 key 再比较，才是严格全序。若改成「两边都有名字时间才比名字、
+// 否则比 mtime」，比较关系会出现 a<b、b<c、c<a 的环，排序结果随目录枚举顺序变。
+func shotSortTime(f shotFile) time.Time {
+	if t, ok := shotNameTime(f.Name); ok {
+		return t
+	}
+	return f.Mod
+}
+
+// sortShots 把截图按「旧 → 新」排好，给「保留最近 Keep 张」用。
+//
+// 主键是文件名里的游戏时间，不是 mtime：本机时钟回拨/夏令时跳变时 mtime 会整体倒退，
+// 按 mtime 排序会把旧图当成最新留下、把刚拍的新图当最早删掉。
+// 同一分钟里可能连拍十几张（间隔 5 秒），第二键用 mtime；最后用文件名兜底 ——
+// 任何情况下顺序都确定，同秒并列也不会随实现变化翻来覆去。
+func sortShots(files []shotFile) {
+	sort.SliceStable(files, func(i, j int) bool {
+		ti, tj := shotSortTime(files[i]), shotSortTime(files[j])
+		if !ti.Equal(tj) {
+			return ti.Before(tj)
+		}
+		if !files[i].Mod.Equal(files[j].Mod) {
+			return files[i].Mod.Before(files[j].Mod)
+		}
+		return files[i].Name < files[j].Name
+	})
 }
 
 var shotClean struct {

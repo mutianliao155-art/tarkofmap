@@ -57,7 +57,11 @@ func startTaskSync(folder, exeDir string) {
 			ticks++
 			seenFresh += f
 			if ticks%12 == 0 {
-				logEvent("task sync: 心跳 %d 轮，期间新图 %d 张", ticks, seenFresh)
+				// 指纹里只放「期间新图张数」：有图就会变，立即写；没图说明扫描线闲着，
+				// 每 5 分钟一行就够。原来无条件每分钟一行，实测占了 app.log 一半以上（1001/1986）。
+				fp := "fresh=" + itoa(seenFresh)
+				logEventWhenChanged("task-sync-beat", fp, heartbeatQuietEvery,
+					"task sync: 心跳 %d 轮，期间新图 %d 张", ticks, seenFresh)
 			}
 		}
 	}()
@@ -68,7 +72,10 @@ func startTaskSync(folder, exeDir string) {
 func syncNewShots(folder, exeDir string) (freshCount, doneCount int) {
 	entries, err := os.ReadDir(folder)
 	if err != nil {
-		logEvent("task sync: 读截图目录失败: %v", err)
+		// 这个循环 5 秒一轮：目录一直不可用（外接盘拔了/路径删了）会让同一句话刷屏。
+		// 错误文本作为指纹 —— 首次失败立即写，错误变了立即写，同样的错误 5 分钟一行。
+		logEventWhenChanged("task-sync-readerr", err.Error(), heartbeatQuietEvery,
+			"task sync: 读截图目录失败: %v", err)
 		return 0, 0
 	}
 	cutoff := time.Now().Add(-taskSyncFreshFor)

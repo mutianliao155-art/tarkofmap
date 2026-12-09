@@ -95,6 +95,20 @@ func phoneBoardCachedBuild(env *appEnv, key, mapID string) phoneBoard {
 // （invalidatePhoneBoardCache 只碰后者，所以随时可调、不会死锁）。
 var phoneBoardBuildMu sync.Mutex
 
+// phoneIconSVG 是 PWA manifest 里 icons 的图形（ZIP 里不另存二进制图标）。
+// 深底 + 青色圆环 + 一个 T，纯矢量、任何 DPI 都清楚；两份只差 width/height 属性。
+// 内容全部落在中心 80% 的内切圆里，purpose 写 maskable 也能过安卓的裁切安全区。
+const phoneIconSVG = `<svg xmlns="http://www.w3.org/2000/svg" width="{{N}}" height="{{N}}" viewBox="0 0 512 512">` +
+	`<rect width="512" height="512" rx="112" fill="#0d1114"/>` +
+	`<circle cx="256" cy="262" r="156" fill="none" stroke="#5cc9f5" stroke-width="26"/>` +
+	`<path d="M150 176h212v52h-80v160h-52V228h-80z" fill="#9fe4ff"/></svg>`
+
+// phoneIcon 把模板里的 {{N}} 换成一个尺寸。只认 "192" / "512"（调用点在 handler 里写死），
+// 不接任意字符串，免得变成反射式的「参数进响应体」。
+func phoneIcon(size string) string {
+	return strings.ReplaceAll(phoneIconSVG, "{{N}}", size)
+}
+
 func registerPhoneRoutes(mux *http.ServeMux, env *appEnv) {
 	mux.HandleFunc("/phone/", func(w http.ResponseWriter, r *http.Request) {
 		// 清单文件必须和页面同源同目录：手机「添加到主屏幕」后按 standalone 打开，
@@ -108,6 +122,18 @@ func registerPhoneRoutes(mux *http.ServeMux, env *appEnv) {
 			w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			w.Write(page)
+			return
+		}
+		// PWA 图标：manifest 的相对 icons（./icon-192.svg / ./icon-512.svg）解析到这里。
+		// 这两条必须 200，否则手机「添加到主屏幕」拿不到图标，manifest 形同没写。
+		if r.URL.Path == "/phone/icon-192.svg" || r.URL.Path == "/phone/icon-512.svg" {
+			size := "192"
+			if strings.HasSuffix(r.URL.Path, "-512.svg") {
+				size = "512"
+			}
+			w.Header().Set("Content-Type", "image/svg+xml; charset=utf-8")
+			w.Header().Set("Cache-Control", "public, max-age=86400")
+			w.Write([]byte(phoneIcon(size)))
 			return
 		}
 		if r.URL.Path != "/phone/" {

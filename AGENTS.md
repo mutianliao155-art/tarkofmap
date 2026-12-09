@@ -1,7 +1,7 @@
 # 塔科夫本地地图 · 项目笔记
 
 工作区：`C:\Users\XOS\Desktop\自定义\塔科夫地图`（Go + WebView2 + 静态页面）
-当前版本：**v1.2.90**（`version.go` appVersion / `versioninfo.json` / `rsrc_windows_amd64.syso` 由 `build.ps1` 统一维护，不要手改单个文件）
+当前版本：**v1.2.91**（`version.go` appVersion / `versioninfo.json` / `rsrc_windows_amd64.syso` 由 `build.ps1` 统一维护，不要手改单个文件）
 
 ## 目录（找东西从这里进）
 

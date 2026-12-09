@@ -692,6 +692,9 @@ func main() {
 	// defer 放在这里，窗口关掉、回退浏览器这两条正常退出路径都会执行还原。
 	recoverGammaOnStart()
 	defer gammaShutdown()
+	// 退出前把内存里的自动截图标记落盘：markAutoShot 只在距上次落盘 10 秒以上才写，
+	// 最后几次按键 otherwise 会随进程一起消失，那些截图以后被当成手动图、永远清不掉。
+	defer flushShotMarks()
 	// 全局快捷键（含伽马那几条）统一由 hotkeys.go 轮询；小地图开关这个动作要连主进程。
 	hotkeyBase = url
 	startGammaHotkeys()
@@ -863,11 +866,12 @@ func main() {
 			phoneHosts = append(phoneHosts, "http://"+name+":"+port+"/"+token+"/")
 		}
 		for _, url := range phoneURLs {
-			logEvent("phone %s", url)
+			// app.log 里不留明文令牌：打码只作用于这一行，phoneURLs 本身照旧是完整地址。
+			logEvent("phone %s", redactTokens(url))
 		}
 		if len(phoneURLs) > 0 {
 			phonePanelURL = strings.TrimRight(phoneURLs[0], "/") + "/phone/"
-			logEvent("phone panel %s", phonePanelURL)
+			logEvent("phone panel %s", redactTokens(phonePanelURL))
 		}
 		if len(phoneURLs) == 0 {
 			logEvent("phone: no private IPv4 network interface found")

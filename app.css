@@ -96,7 +96,10 @@ img[hidden]{display:none}img{width:100%;height:auto;display:block}#mapsvg[hidden
 #scanlost[hidden]{display:none}
 #scanlostbar{display:flex;width:100%;gap:6px;align-items:center;padding:5px 8px;border:0;background:none;color:#e0b877;font-size:12px;text-align:left;cursor:pointer;font-family:inherit}
 #scanlostbar i{margin-left:auto;font-style:normal;color:#a68b5c;font-size:11px;flex:none}
-#scanlostlist{display:none;border-top:1px solid #4a3a22;padding:6px 8px;max-height:150px;overflow:auto;overscroll-behavior:contain}
+/* 失配行列表不再自己滚（v1.2.91，Batch 4.2c）：原来 max-height:150px + overflow:auto，
+   展开之后最多露 8 行，剩下的靠一条 4px 滚条去发现 —— 和 #gearlist / #tasklist 是同一个病。
+   现在整块跟着 #side 滚，侧栏是全页唯一滚动条。 */
+#scanlostlist{display:none;border-top:1px solid #4a3a22;padding:6px 8px}
 #scanlost.open #scanlostlist{display:block}
 #scanlostlist .l{display:flex;gap:6px;font-size:12px;line-height:1.6;color:#cbb08a}
 #scanlostlist .l b{flex:none;color:#8c7a5e;font-weight:400;min-width:20px;text-align:right}
@@ -284,7 +287,10 @@ img[hidden]{display:none}img{width:100%;height:auto;display:block}#mapsvg[hidden
 #routepanel{margin:10px 0 0}#routepanel[hidden]{display:none}
 #routepanel h2{font-size:12px;color:#8fd8ff;letter-spacing:.06em;margin:0 0 6px;font-weight:600;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
 #routepanel h2 span{color:#7cf7c4;font-size:11.5px;letter-spacing:0}
-#routepanel ol{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px;max-height:230px;overflow:auto}
+/* 路线步骤也不再自己滚（v1.2.91，Batch 4.2c）：原来 max-height:230px + overflow:auto，
+   一条长路线会有两个滚条（步骤列表一个、#side 一个），滚轮不知道自己在滚谁。
+   去掉上限，整块跟着 #side 走 —— 侧栏单滚动条，没有例外。 */
+#routepanel ol{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px}
 #routepanel li{display:flex;align-items:center;gap:6px;font-size:12.5px;color:#d9ffe6}
 #routepanel li b{flex:none;width:19px;height:19px;border-radius:50%;background:#7cf7c4;color:#062018;font:700 11px/19px system-ui,sans-serif;text-align:center}
 #routepanel li.start b{background:#9ecbff}

@@ -38,6 +38,8 @@ func fatal(v ...any) {
 	// os.Exit 不会跑 main 里的 defer gammaShutdown()，这里得自己还原一次：
 	// 走到 fatal 的常见路径是启动早期失败，而上一轮可能已经套过伽马。
 	gammaShutdown()
+	// 同一个理由：os.Exit 不跑 main 的 defer，自动截图标记在这里补一次落盘。
+	flushShotMarks()
 	os.Exit(1)
 }
 

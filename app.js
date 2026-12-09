@@ -1740,7 +1740,9 @@ asEnabled.onchange = asSave;
 asFollow.onchange = asSave;
 asSeconds.onchange = asSave;
 asLoad();
-setInterval(() => { if (!document.hidden && !MINI_MODE) asLoad(); }, 2000);
+// 自动截图状态只服务左侧 #side 那块面板；小地图（MINI_MODE）里没有这块 UI，
+// 回调里的守卫是在每 2 秒空跑一次之后才 return —— 定时器本身就不该挂。
+if (!MINI_MODE) setInterval(() => { if (!document.hidden) asLoad(); }, 2000);
 
 // 截图清理：只删本程序按出来的自动截图（shotmarks.json 记的按键时间点），手动截图不动。
 const scEnabled = document.querySelector('#scEnabled');
@@ -1826,7 +1828,8 @@ function scRunNote(d) {
 scEnabled.onchange = scSave;
 scKeep.onchange = scSave;
 scLoad();
-setInterval(() => { if (!document.hidden && !MINI_MODE) scLoad(); }, 4000);
+// 截图清理状态同上：只喂 #side 里的那一块，小地图不参与、也不该每 4 秒空跑。
+if (!MINI_MODE) setInterval(() => { if (!document.hidden) scLoad(); }, 4000);
 let updateTimer = null;
 function updatePaint(s) {
   if (!s) return;
@@ -2971,7 +2974,8 @@ document.addEventListener('click', (ev) => {
   const href = a.getAttribute('href') || '';
   if (!/^https?:\/\//i.test(href)) return;
   ev.preventDefault();
-  fetch('/open-external?u=' + encodeURIComponent(a.href)).catch(() => {
+  // POST：/open-external 现在只收 POST（GET 会被 mux 直接 405）。参数仍走 query 的 u=。
+  fetch('/open-external?u=' + encodeURIComponent(a.href), { method: 'POST' }).catch(() => {
     try { window.open(a.href, '_blank'); } catch (_) {}
   });
 });
@@ -3844,8 +3848,13 @@ fetch('task-guides.json', {cache: 'no-store'}).then(r => r.ok ? r.json() : null)
 // 就会出现「截图了界面不动、非要自己点一次扫描才更新」。所以每 3 秒对一次服务端状态，
 // 真的不一样才重画；自己正在保存的时候跳过，免得把刚勾的覆盖回去。
 let lastStateSig = '', statePollBusy = false;
+// 轮询判「有没有变」的指纹。**必须覆盖 tasks-selected.json 里全部会被别人改的字段**：
+// 只比 ids/done 的话，手机端推进剧情章节（story/storyDone）在这边看着就是「没变」，
+// 每 3 秒读回来一次却永远不重画，主线页要手动刷新才动。空数组和缺字段都折成 ''，
+// 因为后端回包对空集合走 `omitempty`，不会带这两个键。
 function stateSigOf(d) {
-  return ((d && d.ids) || []).slice().sort().join(',') + '|' + ((d && d.done) || []).slice().sort().join(',');
+  const list = v => ((v || []).slice().sort().join(','));
+  return list(d && d.ids) + '|' + list(d && d.done) + '|' + list(d && d.story) + '|' + list(d && d.storyDone);
 }
 function applyTaskState(d) {
   selectedTasks = new Set((d && d.ids) || []);
@@ -3933,7 +3942,8 @@ function pollQuestEvents() {
     })
     .catch(() => { questSyncBusy = false; });
 }
-setInterval(pollQuestEvents, 3000);
+// 小地图不挂这条定时器：pollQuestEvents 第一行就 return，挂着只是每 3 秒白醒一次。
+if (!MINI_MODE) setInterval(pollQuestEvents, 3000);
 // 任务解锁提示：一条常驻的小面板（不是 toast），交完任务后不挡操作、几秒后自己淡出。
 // 刻意不复用 logNote —— 那条是「战局中 12:34 · PVE · 海关」那行的注脚，几秒就被下一帧顶掉，
 // 而「解锁了哪些任务」玩家要回头看。
@@ -4610,7 +4620,8 @@ function applyRaidState(data) {
   logSeen = logSeen || phase;
   renderLogState();
 }
-if (logStateEl) setInterval(() => { if (!document.hidden) renderLogState(); }, 1000);
+// 战局状态那行文字挂在 #side 里；小地图没有这条，别每秒空跑一遍 renderLogState。
+if (logStateEl && !MINI_MODE) setInterval(() => { if (!document.hidden) renderLogState(); }, 1000);
 
 async function refresh() {
   clearTimeout(pending);
@@ -5351,7 +5362,9 @@ function publishRoute() {
 }
 // 小地图那边 25 秒收不到新数据就不画了，而路线不变时 publishRoute 不会被调用，
 // 于是开着小地图看着线，过一会儿线就自己消失了。开着路线时每 10 秒重发一次保鲜。
-setInterval(() => { if (routeOn && !MINI_MODE) publishRoute(); }, 10000);
+// 小地图不挂这条保鲜定时器：它是发布方（主页面），小地图只是读 route 的那一端，
+// 挂上去只会每 10 秒空跑一次 `routeOn && false`。
+if (!MINI_MODE) setInterval(() => { if (routeOn) publishRoute(); }, 10000);
 
 function planRouteSoon(delay) {
   if (!routeOn) return;

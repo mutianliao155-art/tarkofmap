@@ -461,7 +461,7 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 		})
 	})
 
-	mux.HandleFunc("/scan-tasks", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/scan-tasks", desktopOnlyHandler(env, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		if r.Method != http.MethodPost {
@@ -500,8 +500,8 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 			Unknown: unknown,
 			Millis:  time.Since(start).Milliseconds(),
 		})
-	})
-	mux.HandleFunc("/scan-tasks-all", func(w http.ResponseWriter, r *http.Request) {
+	}))
+	mux.HandleFunc("/scan-tasks-all", desktopWriteOnlyHandler(env, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		if r.Method == http.MethodGet {
@@ -522,5 +522,5 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 		}
 		go runAllTaskScan(env.folder, exeFolder)
 		json.NewEncoder(w).Encode(map[string]bool{"started": true})
-	})
+	}))
 }
