@@ -58,6 +58,12 @@ func logEvent(format string, a ...any) {
 	_, _ = f.WriteString(line)
 }
 
+// appLogf 是「往 app.log 记一行」的显式别名。调用方写 appLogf 只是把意图写在名字上：
+// 记日志，不弹框、不中断调用方的主流程。实现在 logEvent 一处，别在旁边再造第二份写文件的代码。
+func appLogf(format string, a ...any) {
+	logEvent(format, a...)
+}
+
 // startHeartbeat 每分钟记一行 alive；进程要是突然没了，最后一行的时间就是死掉的时刻。
 func startHeartbeat() {
 	go func() {

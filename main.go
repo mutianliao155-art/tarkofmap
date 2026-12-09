@@ -29,18 +29,10 @@ var assets embed.FS
 //go:embed doors.json loot.json caches.json spawns.json switches.json transits.json weapons.json mapinfo.json extracts.json yx-markers.json items.json yx-tree.json yx-tasks.json task-points.json task-fir.json task-unlock.json extract-switchneed.json
 var layerAssets embed.FS
 
-//go:embed keys.json
-var keysEmbedded []byte
-
-//go:embed tasks.json
-var tasksEmbedded []byte
-
 // 语音片段是 Opus（.ogg）：原始 wav 24 MB，同内容转 Opus 32k/24kHz 单声道只有 2.3 MB。
 // 重生成流程：tools/gen_voice_pack.py 出 wav → tools/wav2ogg.py --replace 转 ogg 并删 wav。
 //go:embed voice/*.ogg voice/pack.json
 var voiceAssets embed.FS
-
-var keyData = keysEmbedded
 
 // exeFolder 是程序所在目录；keys.json 每次请求都从那里重读，改完不用重启。
 var exeFolder string
@@ -90,7 +82,10 @@ func loadKeys(dir string) []byte {
 	if data, ok := readCachedJSON(filepath.Join(dir, "keys.json")); ok {
 		return data
 	}
-	return keysEmbedded
+	if data, err := assets.ReadFile("keys.json"); err == nil {
+		return data
+	}
+	return nil
 }
 
 // loadTasks 同样优先生效程序目录下的 tasks.json，方便补任务/改标注。
@@ -98,7 +93,10 @@ func loadTasks(dir string) []byte {
 	if data, ok := readCachedJSON(filepath.Join(dir, "tasks.json")); ok {
 		return data
 	}
-	return tasksEmbedded
+	if data, err := assets.ReadFile("tasks.json"); err == nil {
+		return data
+	}
+	return nil
 }
 
 // 图层数据（钥匙门、资源点、散落物资）同样优先用程序目录下的文件，方便以后替换。
@@ -676,7 +674,6 @@ func main() {
 	exeFolder = filepath.Dir(exePath)
 	writeURLFile(url)
 	logEvent("listening %s", url)
-	keyData = loadKeys(exeFolder)
 	logs, logErr := logsFolder(filepath.Dir(exePath))
 	if len(positional) > 1 {
 		logs, logErr = positional[1], nil

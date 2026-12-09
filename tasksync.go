@@ -19,7 +19,7 @@ const (
 	taskSyncInterval = 5 * time.Second
 	taskSyncFreshFor = 10 * time.Minute // 只处理最近 10 分钟内的新截图
 	taskSyncMinMatch = 3                // 至少命中 3 个任务名才认为是任务界面
-	taskSyncKeepBak  = 10               // 保留最近 10 份备份
+	taskSyncKeepBak  = 5                // 保留最近 5 份备份
 	// 单张图最多看这么久，超了就跳过，不能让一张图把整条扫描线堵死。
 	taskSyncShotBudget = 90 * time.Second
 )
@@ -412,7 +412,11 @@ func backupSelectedTasks() {
 		return
 	}
 	stamp := time.Now().Format("20060102-150405")
-	_ = os.WriteFile(src+"."+stamp+".bak", data, 0o644)
+	// 备份失败只记一行警告：备份是兜底手段，不能因为它写不出去就中断本次保存 ——
+	// 那样等于「为了留退路，把正事也停了」。更早的 .bak 还在，真写坏了照样能手工恢复。
+	if err := os.WriteFile(src+"."+stamp+".bak", data, 0o644); err != nil {
+		appLogf("warn: tasks-selected 备份写失败（%s），本次保存继续：%v", filepath.Base(src), err)
+	}
 
 	entries, err := os.ReadDir(filepath.Dir(src))
 	if err != nil {

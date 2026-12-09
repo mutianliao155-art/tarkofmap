@@ -5,7 +5,16 @@
 # WebView2 运行时数据（每个实例几百 MB）
 webview2-data/
 webview2-mini-data/
-/*ata/
+webview2-*/
+/*data/
+# 任何层级下的 EBWebView 都是 WebView2 的用户数据目录。
+# 这条兜住一种实际情况：路径编码出错时会在根目录下建出一个乱码名目录（内容只有一个 EBWebView/），
+# 它是纯运行态缓存、每次启动都可能重建，不该入库、也不该让 git status 一直挂着一个 `??`。
+*/EBWebView/
+
+# Python 残留（tools/*.py 跑完留下的字节码）
+__pycache__/
+*.pyc
 
 # 编译产物与历史备份
 *.exe

@@ -1,7 +1,7 @@
 # 塔科夫本地地图 · 项目笔记
 
 工作区：`C:\Users\XOS\Desktop\自定义\塔科夫地图`（Go + WebView2 + 静态页面）
-当前版本：**v1.2.86**（`version.go` appVersion / `versioninfo.json` / `rsrc_windows_amd64.syso` 由 `build.ps1` 统一维护，不要手改单个文件）
+当前版本：**v1.2.90**（`version.go` appVersion / `versioninfo.json` / `rsrc_windows_amd64.syso` 由 `build.ps1` 统一维护，不要手改单个文件）
 
 ## 目录（找东西从这里进）
 
@@ -145,7 +145,7 @@ v1.0.4 修掉的三条**静默丢行**：
 ## 小地图窗口（当前架构）
 
 - 根因记忆：以前 **两个绘制源** 往同一块分层面推帧——WebView2 自己挂 `WS_EX_LAYERED` 走 DirectComposition，本项目 `PrintWindow → UpdateLayeredWindow` 每 160ms 也推一帧，交替覆盖 = 「背后多一层在闪」。另有 32px 系统标题栏压在页面 `#title` 上。
-- `mini_window.go:` `miniNativeComposite = true` → `initLayered` 跳过 `setLayeredPaintMode`/`engineLayeredFrame`；`applyMiniWindowState` 跳过 SWA；抓帧周期 `if !miniNativeComposite && (...)`。回退开关：`miniNativeComposite=false`。
+- `mini_window.go:` 已移除旧 `PrintWindow → UpdateLayeredWindow` 自绘死代码，完全走 WebView2 原生合成 + `WS_POPUP` 无框（v1.2.90 起连 `miniNativeComposite` 开关本身也删了 —— **只剩一条合成路径，没有可回退的第二种**：`initLayered` 只挂子类化 + 清一遍子窗底色，`applyMiniWindowState` 只切 `WS_EX_TRANSPARENT`，透明度由页面 `--map-alpha` 负责；我们每改一次窗口样式，WebView2 就重建分层面、丢掉 DComp 那帧，表现就是画面跟着闪）。
 - `third_party\go-webview2\webview.go`：`WindowOptions.Frameless` → `winstyle 0x80000000`（WS_POPUP）；`ui_windows.go` `createMiniWebview` 传 `Frameless: true`。
 - 透明：`miniOpacityMin = 0.05`；`mini.html` 的 `#inner` 整块 `opacity:var(--map-alpha,1)`（只调面板底色 rgba 是不够的，线条文字仍 100% 不透明）；滑块 `min="5"`。标题条 `#0B1418` 与底部按钮栏保持不透明。
 - **「居中到某个点」只许走 `centerViewOn(u, v, zMin)`（v1.2.71）**：`u/v` 是相对**底图内容**的比例，

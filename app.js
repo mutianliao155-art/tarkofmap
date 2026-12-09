@@ -164,133 +164,14 @@ function setPreferExit(pin) {
   renderNearby();
   planRouteSoon(120);
 }
-// 撤离点 / 转移点文字避让（B4）：标签可能是「往右出」（锚点在左沿）也可能是「往左出」（锚点在右沿）；
-// 缩放越大标签的实际屏宽越大，所以必须按实时 zoom 重新判断哪一侧更宽裕，并夹在贴图范围内。
-function exitBBox() {
-  return mapEl.getBoundingClientRect();
-}
+// 撤离点 / 转移点文字摆放：现在只有一种标签形态 —— `.exit.pin`（17px 圆角胶囊，全名走 title）。
+// 点位直接压在坐标上：不往左/往右出、不做贴边夹取、也不参与去冲突 ——
+// 原来那套「按 -u/(-u-宽度) 决定左右出 + 贴边 dx 夹取」是给全名字符串标签用的，
+// 对 17px 的圆点只会让点位系统性地偏到锚点一侧，那就不是「点位」了。
 function placeExitLabel(label) {
-  // 点位形态（v1.2.64 起）：小圆标签直接压在坐标上，不需要往左/往右出，也不需要贴边夹取。
-  // 原来那套「按 -u/(-u-宽度) 决定左右出 + 贴边 dx 夹取」是给全名字符串标签用的，
-  // 对 17px 的圆点只会让点位系统性地偏到锚点一侧 —— 那就不是「点位」了。
-  if (label.classList.contains('pin')) {
-    label.dataset.side = 'c';
-    label.style.setProperty('transform', 'translate(-50%, -50%) scale(var(--inv,1))', 'important');
-    return;
-  }
-  const box = exitBBox();
-  const wView = label.offsetWidth || 60, h = label.offsetHeight || 18;
-  const zoom = (view && view.z) || 1;
-  // offsetWidth 落在缩放空间里，已经乘过 --inv；再乘一次 zoom 就把它放大成了两倍宽，贴边判断永远算过度。
-  const u = parseFloat(label.dataset.u || '0');
-  const v = parseFloat(label.dataset.v || '0');
-  const x = u * box.width;
-  // 右侧可用宽度不足标签的一半、而左侧够，就翻到左边；反之亦然。
-  const roomRight = box.width - x;
-  const side = roomRight >= wView * 0.9 ? 'r' : (x >= wView * 0.9 ? 'l' : label.dataset.side);
-  label.dataset.side = side;
-  // 贴边夹取：不让标签整体跑到地图外面去。
-  let dx = 0;
-  if (side === 'l' && x - wView < 0) dx = Math.min(x, wView);
-  if (side === 'r' && x + wView > box.width) dx = -(Math.min(box.width - x, wView));
-  // 竖直方向同理，但只夹底部两成，省得贴得乱七八糟。
-  let dy = 0;
-  const y = v * box.height;
-  if (y + h > box.height) dy = -(h * 0.6);
-  const base = side === 'l'
-    ? 'translate(-100%, -50%)'
-    : side === 'r' ? 'translate(0, -50%)' : 'translate(-50%, -50%)';
-  // 竖直夹取只在真的贴到底边时生效：dy 本来就是 px 偏移，别再加 %（加了就成了「相对自身宽高」的百分比，位置会整体窜开）。
-  // dataset.dy 是「错开档位」（0 原位 / -1 往上让一格 / 1 往下让一格），由 deconflictExitLabels 写进来。
-  const step = (label.dataset.dy ? Number(label.dataset.dy) : 0) * (h + 2);
-  // side === 'c'（去冲突兜底用的居中摆法）时，dataset.dy 存的是「往下挪几格」的像素值本身，
-  // 不再是 0/-1/1/2 这种档位 —— 否则两条同锚点的标签会一起被夹到底边同一个 dy 上。
-  // 右边距贴边时的夹取（dx 为负）只在「往右出」时才有意义；往左 / 居中出时它是错的 ——
-  // 原来居中兜底两条同锚点标签会被这个 dx 一起夹到同一个位置，于是永远分不开（实测拖车停车场）。
-  if (side !== 'r' && dx < 0) dx = 0;
-  const off = side === 'c' && label.dataset.cy ? Number(label.dataset.cy) : dy + step;
-  label.style.setProperty('transform', base + ' translate(' + Math.round(dx) + 'px,' + Math.round(off) + 'px)', 'important');
-}
-// 撤离点文字互相压（B4 第二步）：同一屏的点位离得太近时，「往左 / 往右 / 居中」三种摆法里挑
-// 第一个不压别人的；三种都压就上下错开一档（-50% / -150% / 50%），仍压就缩到 88% 再试。
-// 顺序按「名字长的先摆」—— 短标签好塞，先给长标签让位。
-// 撤离点去冲突的正式版（B4 第二步，替换第一版两段式）。
-// 第一版把「测宽(cx/w)」和「落地(设 side/dy → 量 top/left)」分成两段：
-// 节点刚 append 时按内容最小宽度报 69px（真实 81～129px），所以判压全错；等它真放下后 cx/cy 又整体平移 72px，
-// 按旧圆心摆回去等于没动 —— 所以量到的宽度必须与圆心同源。
-// 办法：先把每个标签临时摆到 (0,0)、量出各自的 offsetWidth/offsetHeight，再用 dataset.u/v × 地图尺寸
-// 直接算锚点在视口里的坐标。这套换算不依赖 layout 是否已算完。
-function exitLabelSize(el) {
-  const keepLeft = el.style.left, keepTop = el.style.top, keepTf = el.style.transform;
-  el.style.left = '0px';
-  el.style.top = '0px';
-  el.style.transform = 'none';
-  const w = el.offsetWidth, h = el.offsetHeight;
-  el.style.left = keepLeft;
-  el.style.top = keepTop;
-  el.style.transform = keepTf;
-  return {w, h};
-}
-// occupancy 可选：外部把「任务点 / 钥匙点 / 转移点」这类已在同一层的其它标签也塞进来，
-// 撤离点就会被排开，而不是在不动的任务点底下改名。
-// 排列顺序的「距离」：两条锚点离得越近越该挨着排（同一簇里才存在互相让位的必要）。
-function deconflictExitLabels(labels, occupancy) {
-  // 点位形态（.pin）不参与去冲突：它们是「圆圈 + 2~4 字」，叠在一起和任务点一样是真实的地形重叠，
-  // 强行错位反而失去定位意义。只有全名字符串标签才需要排开。
-  labels = (labels || []).filter(el => !el.classList.contains('pin'));
-  if (!labels.length) return;
-  // 尺寸必须与锚点同源：节点刚 append 时 getBoundingClientRect 报的是「内容最小宽度」（69px，真实 81–129px），
-  // 等它真排好版又整体平移了几十像素 —— 拿那份残影去算，判压全错。所以先临时摆到 (0,0) 量 offsetWidth，
-  // 锚点则用 dataset.u/v × 地图尺寸直接算（不依赖 layout 是否算完）。
-  const booked = (occupancy || []).map(b => ({l: b.l, r: b.r, t: b.t, b: b.b}));
-  const box = exitBBox();
-  const items = labels.map(el => {
-    el.style.fontSize = '';
-    el.dataset.dy = '0';
-    const size = exitLabelSize(el);
-    const u = parseFloat(el.dataset.u || '0');
-    const v = parseFloat(el.dataset.v || '0');
-    return {el, w: size.w, h: size.h, ax: box.left + box.width * u, ay: box.top + box.height * v};
-  }).filter(it => it.w > 0 && it.h > 0).sort((a, b) => b.w - a.w);
-  // 确定性贪心：名字长的先摆（短的好塞）。顺序是「往右 → 往左 → 居中」，每档先试原位、再上下各让一格、
-  // 再各让两格……最多 ±6 格，字号 1 / .88 / .8 三档走完还压才进兜底（居中 + cy 像素直落）。
-  // 注意别从「dy=0 然后直接 1、2、3…」那样排：密集处会先被 ±2 格占满，看着像跳着排。
-  const placed = booked.slice();
-  items.forEach(it => {
-    const pick = pickExitSpot(it, placed);
-    it.el.dataset.side = pick.side;
-    it.el.dataset.dy = String(pick.dy);
-    it.el.dataset.cy = String(pick.cy || 0);
-    it.el.style.fontSize = pick.scale < 1 ? Math.round(12 * pick.scale) + 'px' : '';
-    placeExitLabel(it.el);
-    placed.push(pick.box);
-  });
-}
-// 给一条撤离点标签挑位置。placed 里是已经被占掉的位置（视口坐标）。
-function pickExitSpot(it, placed) {
-  const overlaps = (b) => placed.some(p => b.l < p.r - 1 && p.l < b.r - 1 && b.t < p.b - 1 && p.t < b.b - 1);
-  const STEPS = [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6];
-  for (const scale of [1, 0.88, 0.8]) {
-    const w = Math.ceil(it.w * scale), h = Math.ceil(it.h * scale);
-    for (const side of ['r', 'l', 'c']) {
-      for (const dy of [0, 1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6]) {
-        const left = side === 'l' ? it.ax - w : side === 'r' ? it.ax : it.ax - w / 2;
-        const top = it.ay - h / 2 + dy * (h + 2);
-        const cand = {l: left, r: left + w, t: top, b: top + h};
-        if (!overlaps(cand)) return {scale, side, dy, cy: 0, box: cand};
-      }
-    }
-  }
-  // 兜底：居中摆，然后一格一格往下 / 往上让，直到不压（地图边缘那几条会挤在一起，这里保证不重叠）。
-  const w = Math.ceil(it.w * 0.88), h = Math.ceil(it.h * 0.88);
-  const left = it.ax - w / 2;
-  for (const dy of [1, -1, 2, -2, 3, -3, 4, -4, 5, -5, 6, -6]) {
-    const top = it.ay - h / 2 + dy * (h + 2);
-    const cand = {l: left, r: left + w, t: top, b: top + h};
-    if (!overlaps(cand)) return {scale: 0.88, side: 'c', dy: 0, cy: dy * (h + 2), box: cand};
-  }
-  const top = it.ay - h / 2;
-  return {scale: 0.8, side: 'c', dy: 0, cy: 0, box: {l: left, r: left + w, t: top, b: top + h}};
+  if (!label.classList.contains('pin')) return;
+  label.dataset.side = 'c';
+  label.style.setProperty('transform', 'translate(-50%, -50%) scale(var(--inv,1))', 'important');
 }
 // 撤离点的图上短名（`.exit.pin` 只放 1~4 个字符，全名留给 title）。
 //
@@ -519,15 +400,9 @@ function renderExtracts() {
     label.onclick = () => setPreferExit(pin);
     label.style.left = (pin.u * 100) + '%';
     label.style.top = (pin.v * 100) + '%';
-    // 按 -u/(-u-宽度) 决定往左还是往右出：锚点在缩放空间里，label 实际宽度会被 zoom 放大，
-    // 所以判断要按「锚点离地图右沿还剩多少」来算，而不是写死 .82。
-    label.dataset.side = pin.u >= 0.55 ? 'l' : 'r';
     placeExitLabel(label);
     return label;
   }));
-  // 量尺必须强制一次样式重算：同一批节点在这段同步代码里刚被 append，还没走过真正的 layout，
-  // getBoundingClientRect 会按「内容最小宽度」算（实测 69px，真实 81–129px），贪心的判压全是错的。
-  deconflictExitLabels([...extracts.querySelectorAll('.exit')]);
 }
 fetch('extracts.json').then(r => r.json()).then(data => {
   extractData = data;
