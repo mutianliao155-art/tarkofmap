@@ -59,20 +59,43 @@ type taskNeedSet struct {
 	HideoutFiltered bool `json:"hideoutFiltered,omitempty"`
 }
 
+// taskNeedStore 是「任务 → 物品」索引的缓存。
+//
+// 以前它挂在 sync.Once 上：这张表依赖三份文件（items.json 的 q、tasks.json 的目标、
+// task-guides.json 的 goals），只要进程还活着，任何一份被换掉都不会重建 ——
+// /update-data 之后、手工补攻略之后，任务物品清单一直是启动时那份，只能重启 exe。
+// 现在照 taskpoints.go 的范式：按三份源的组合 sourceStamp 判重，谁变了整份重建；
+// 赋值一律在写锁里做，读方拿到的 map 建完就不再改写，因此是安全的只读快照。
 var taskNeedStore struct {
-	sync.Once
+	sync.Mutex
 	byTask map[string]map[string]*taskNeedItem
-	loaded bool
+	stamp  string
 }
 
-// loadTaskNeedIndex 建「任务 → 物品」索引，只建一次。
+// loadTaskNeedIndex 建「任务 → 物品」索引；三份源文件任一份变了就重建。
 func loadTaskNeedIndex() {
-	taskNeedStore.Do(func() {
-		buildTaskNeedIndex()
-	})
+	itemsRaw := loadLayerFile(exeFolder, "items.json")
+	tasksRaw := loadTasks(exeFolder)
+	guidesRaw := loadLayerFile(exeFolder, "task-guides.json")
+	stamp := sourceStamp(itemsRaw) + "|" + sourceStamp(tasksRaw) + "|" + sourceStamp(guidesRaw)
+	taskNeedStore.Lock()
+	defer taskNeedStore.Unlock()
+	if taskNeedStore.byTask != nil && taskNeedStore.stamp == stamp {
+		return
+	}
+	buildTaskNeedIndex(stamp)
 }
 
-func buildTaskNeedIndex() {
+// taskNeedByTask 返回当前索引的只读快照。建好之后不会再往这张 map 里写
+// （重建是整体换一张新的），所以调用方拿着它遍历时不会被别的 goroutine 改到。
+func taskNeedByTask() map[string]map[string]*taskNeedItem {
+	taskNeedStore.Lock()
+	defer taskNeedStore.Unlock()
+	return taskNeedStore.byTask
+}
+
+// buildTaskNeedIndex 真正干活。**调用方必须持有 taskNeedStore 的锁**。
+func buildTaskNeedIndex(stamp string) {
 	byTask := map[string]map[string]*taskNeedItem{}
 	names := map[string]string{}
 
@@ -168,7 +191,7 @@ func buildTaskNeedIndex() {
 	}
 
 	taskNeedStore.byTask = byTask
-	taskNeedStore.loaded = true
+	taskNeedStore.stamp = stamp
 	logEvent("task needs: %d 个任务有物品清单", len(byTask))
 }
 
@@ -225,45 +248,57 @@ type nameHit struct {
 	Name string
 }
 
+// itemNameCache 是「全部物品名（含英文与简称）」的缓存，同样按 items.json 的
+// sourceStamp 判重。它以前也是 sync.Once：items.json 一换，名字表还是旧的，
+// 新物品的任务目标就永远认不出来（静默少条，不报错）。
 var itemNameCache struct {
-	sync.Once
-	list []nameHit
+	sync.Mutex
+	list  []nameHit
+	stamp string
 }
 
 // sortedItemNames 全部物品名（含英文与简称），按长度降序 —— 贪心匹配时长的先命中。
 func sortedItemNames() []nameHit {
-	itemNameCache.Do(func() {
-		var inv struct {
-			Items map[string]struct {
-				N string `json:"n"`
-				E string `json:"e"`
-				S string `json:"s"`
-			} `json:"items"`
-		}
-		if err := json.Unmarshal(loadLayerFile(exeFolder, "items.json"), &inv); err != nil {
-			logEvent("task needs: 物品名表解析失败: %v", err)
-			return
-		}
-		seen := map[string]bool{}
-		for id, v := range inv.Items {
-			for _, cand := range []string{strings.TrimSpace(v.N), strings.TrimSpace(v.E), strings.TrimSpace(v.S)} {
-				if len([]rune(cand)) < 3 || seen[cand] {
-					continue // 两字名（"钥匙""卢布"）在句子里几乎必然误命中
-				}
-				seen[cand] = true
-				itemNameCache.list = append(itemNameCache.list, nameHit{ID: id, Name: cand})
+	raw := loadLayerFile(exeFolder, "items.json")
+	stamp := sourceStamp(raw)
+	itemNameCache.Lock()
+	defer itemNameCache.Unlock()
+	if itemNameCache.list != nil && itemNameCache.stamp == stamp {
+		return itemNameCache.list
+	}
+	var inv struct {
+		Items map[string]struct {
+			N string `json:"n"`
+			E string `json:"e"`
+			S string `json:"s"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &inv); err != nil {
+		// 解析失败不写缓存：文件修好之后下一次调用要能自愈。
+		logEvent("task needs: 物品名表解析失败: %v", err)
+		return itemNameCache.list
+	}
+	list := make([]nameHit, 0, len(inv.Items)*2)
+	seen := map[string]bool{}
+	for id, v := range inv.Items {
+		for _, cand := range []string{strings.TrimSpace(v.N), strings.TrimSpace(v.E), strings.TrimSpace(v.S)} {
+			if len([]rune(cand)) < 3 || seen[cand] {
+				continue // 两字名（"钥匙""卢布"）在句子里几乎必然误命中
 			}
+			seen[cand] = true
+			list = append(list, nameHit{ID: id, Name: cand})
 		}
-		sort.Slice(itemNameCache.list, func(i, j int) bool {
-			ri, rj := len([]rune(itemNameCache.list[i].Name)), len([]rune(itemNameCache.list[j].Name))
-			if ri != rj {
-				return ri > rj
-			}
-			return itemNameCache.list[i].Name < itemNameCache.list[j].Name
-		})
-		logEvent("task needs: 物品名表 %d 条", len(itemNameCache.list))
+	}
+	sort.Slice(list, func(i, j int) bool {
+		ri, rj := len([]rune(list[i].Name)), len([]rune(list[j].Name))
+		if ri != rj {
+			return ri > rj
+		}
+		return list[i].Name < list[j].Name
 	})
-	return itemNameCache.list
+	itemNameCache.list, itemNameCache.stamp = list, stamp
+	logEvent("task needs: 物品名表 %d 条", len(list))
+	return list
 }
 
 // sniffItemNames 从一句描述里认出物品。命中长名之后跳过它的子串。
@@ -300,7 +335,7 @@ func sniffItemNames(text string, names []nameHit, limit int) []nameHit {
 func taskNeedsOf(taskID, name string) taskNeedSet {
 	loadTaskNeedIndex()
 	set := taskNeedSet{TaskID: taskID, Name: name}
-	m := taskNeedStore.byTask[taskID]
+	m := taskNeedByTask()[taskID]
 	if len(m) == 0 {
 		return set
 	}
@@ -356,8 +391,9 @@ func attachHideout(row *taskNeedItem, needs []hideoutNeed) {
 // taskNeedsWithItems 返回「有物品清单」的任务 id 列表，前端拿它给任务行打角标。
 func taskNeedsWithItems() []string {
 	loadTaskNeedIndex()
-	out := make([]string, 0, len(taskNeedStore.byTask))
-	for id, m := range taskNeedStore.byTask {
+	byTask := taskNeedByTask()
+	out := make([]string, 0, len(byTask))
+	for id, m := range byTask {
 		if len(m) > 0 {
 			out = append(out, id)
 		}

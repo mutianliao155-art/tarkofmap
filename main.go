@@ -392,6 +392,27 @@ var mapChoice struct {
 	Raid string
 }
 
+// pickedMap 读「桌面端手动选的图」，并顺手维护「只对选时那一局有效」的规则：
+// 一旦日志识别出的是另一局（RaidId 变了），手动选择自动交还给日志。
+//
+// 这段逻辑原来只长在 /position 里，手机面板要用就得再抄一份 —— 抄出来的第二份
+// 一定会和第一份分叉（这个仓库已经踩过好几次：地名摆位、居中公式）。所以收口到这里。
+func pickedMap(activeRaid string) string {
+	mapChoice.Lock()
+	defer mapChoice.Unlock()
+	manual := mapChoice.ID
+	if manual == "" {
+		return ""
+	}
+	if mapChoice.Raid == "" && activeRaid != "" {
+		mapChoice.Raid = activeRaid
+	}
+	if mapChoice.Raid != "" && activeRaid != "" && mapChoice.Raid != activeRaid {
+		mapChoice.ID, mapChoice.Raid, manual = "", "", ""
+	}
+	return manual
+}
+
 // floorChoice 记住"手动切的楼层"：只对当时那张图那一局有效，换图或换局自动交还给按高度判断。
 var floorChoice struct {
 	sync.RWMutex
@@ -514,13 +535,19 @@ func main() {
 		positional = append(positional, arg)
 	}
 	folder := defaultFolder
-	if exe, err := os.Executable(); err == nil {
-		config := filepath.Join(filepath.Dir(exe), "screenshots-folder.txt")
-		if data, err := os.ReadFile(config); err == nil {
-			folder = strings.TrimSpace(strings.TrimPrefix(string(data), "\uFEFF"))
-		} else if !os.IsNotExist(err) {
-			fatal(err)
-		}
+	// os.Executable() 只调一次：以前这里调一次、下面 exeFolder 又调一次，而且两次都
+	// `err == nil` / `err = _` 地把错误吞掉。拿不到自身路径时 exeFolder 会退化成 "."
+	// （进程当前工作目录），于是所有「磁盘优先、embed 兜底」的覆盖层 JSON 全都落空、
+	// 更新写进别的地方 —— 而且全程没有一行报错。这属于「静默退化」，直接拒绝启动。
+	exePath, err := os.Executable()
+	if err != nil {
+		fatal(err)
+	}
+	config := filepath.Join(filepath.Dir(exePath), "screenshots-folder.txt")
+	if data, err := os.ReadFile(config); err == nil {
+		folder = strings.TrimSpace(strings.TrimPrefix(string(data), "\uFEFF"))
+	} else if !os.IsNotExist(err) {
+		fatal(err)
 	}
 	if len(positional) > 0 {
 		folder = positional[0]
@@ -536,12 +563,11 @@ func main() {
 	// windowsgui 子系统没有控制台，写 stdout 等于丢进黑洞；启动信息一律进 app.log。
 	logEvent("ready url=%s", url)
 	logEvent("screenshots %s", folder)
-	exe, _ := os.Executable()
-	exeFolder = filepath.Dir(exe)
+	exeFolder = filepath.Dir(exePath)
 	writeURLFile(url)
 	logEvent("listening %s", url)
 	keyData = loadKeys(exeFolder)
-	logs, logErr := logsFolder(filepath.Dir(exe))
+	logs, logErr := logsFolder(filepath.Dir(exePath))
 	if len(positional) > 1 {
 		logs, logErr = positional[1], nil
 	}
@@ -711,7 +737,7 @@ func main() {
 	})
 	var phoneURLs, phoneHosts []string
 	if mobile {
-		port, token := phoneConfig(filepath.Dir(exe))
+		port, token := phoneConfig(filepath.Dir(exePath))
 		name, _ := os.Hostname()
 		listeners, listenErr := mobileListeners(port)
 		if listenErr != nil {

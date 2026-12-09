@@ -55,6 +55,11 @@ func utf16LEBase64(s string) string {
 // 实测 80 秒都不返回，而扫描是串行的，一张卡住后面所有截图全都不再处理
 // （2026-11-28 用户就是「截了图程序一点反应都没有」）。这里到点就放弃等待、
 // 顺手把进程树打掉，保证一张图最多占用 timeout。
+//
+// 管道自己建（不把 bytes.Buffer 塞给 cmd.Stdout）：那样 exec 会自己起两个复制 goroutine，
+// 而 cmd.Wait() 要等它们读到 EOF —— 孙进程握着写端时 EOF 永远不来，每超时一张图
+// 就永久漏两个 goroutine + 两个句柄（日志里看不出任何异常，只是句柄数一直涨）。
+// 现在写端只交给子进程、读端在我们手里：到点先杀树，再显式关读端，读取 goroutine 立刻收尾。
 func runOcr(path string, timeout time.Duration, scale float64) (string, error) {
 	if scale <= 0 {
 		scale = 1
@@ -75,28 +80,103 @@ func runOcr(path string, timeout time.Duration, scale float64) (string, error) {
 	// 起不了 WinRT 的 OCR（进程一直不返回、也不报错），ui_windows.go:837 记的是同一个坑。
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x08000000}
 	cmd.Env = append(os.Environ(), "OCR_IMAGE="+path, "OCR_SCALE="+strconv.FormatFloat(scale, 'f', 2, 64))
-	var out, errBuf bytes.Buffer
-	cmd.Stdout = &out
-	cmd.Stderr = &errBuf
+
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		return "", fmt.Errorf("OCR 管道创建失败：%v", err)
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		outR.Close()
+		outW.Close()
+		return "", fmt.Errorf("OCR 管道创建失败：%v", err)
+	}
+	cmd.Stdout, cmd.Stderr = outW, errW
 	start := time.Now()
 	if err := cmd.Start(); err != nil {
+		outR.Close()
+		outW.Close()
+		errR.Close()
+		errW.Close()
 		return "", fmt.Errorf("OCR 启动失败：%v", err)
 	}
+	// 父进程这侧不再需要写端：留给子进程和它拉起的 WinRT 子进程持有，
+	// 它们全部退出后读端才会读到 EOF。
+	outW.Close()
+	errW.Close()
+
+	var mu sync.Mutex
+	var out, errBuf bytes.Buffer
+	readersDone := make(chan struct{}, 2)
+	readInto := func(r *os.File, dst *bytes.Buffer) {
+		defer func() { readersDone <- struct{}{} }()
+		buf := make([]byte, 32<<10)
+		for {
+			n, rerr := r.Read(buf)
+			if n > 0 {
+				mu.Lock()
+				dst.Write(buf[:n])
+				mu.Unlock()
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}
+	go readInto(outR, &out)
+	go readInto(errR, &errBuf)
+	// collect 等两个读取 goroutine 收尾，最多等 d，返回等到几个。
+	collect := func(d time.Duration) int {
+		done := 0
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		for done < 2 {
+			select {
+			case <-readersDone:
+				done++
+			case <-timer.C:
+				return done
+			}
+		}
+		return done
+	}
+
 	waited := make(chan error, 1)
 	go func() { waited <- cmd.Wait() }()
-	var err error
+	var werr error
 	select {
-	case err = <-waited:
+	case werr = <-waited:
 	case <-time.After(timeout):
+		// 超时：先把整棵树打掉（powershell + 它拉起的 WinRT 子进程），再显式关读端。
+		// 只 Kill 父进程不够 —— 孙进程继承着写端，读 goroutine 会一直等 EOF，
+		// 这个调用就会永久挂着一个 goroutine 和一个句柄（每张超时的图漏一份）。
 		go forceKillTree(cmd.Process.Pid)
-		logEvent("ocr: scale=%.1f 超过 %s 没读完，放弃这一张", scale, timeout)
+		_ = cmd.Process.Kill()
+		outR.Close()
+		errR.Close()
+		collect(2 * time.Second)
+		mu.Lock()
+		partial := out.Len()
+		mu.Unlock()
+		logEvent("ocr: scale=%.1f 超过 %s 没读完，放弃这一张（已读 %d 字节）", scale, timeout, partial)
 		return "", fmt.Errorf("OCR 超时（%s）", timeout)
 	}
-	logEvent("ocr: scale=%.1f 用时 %s err=%v 输出=%d 字节", scale, time.Since(start).Round(time.Millisecond), err, out.Len())
-	if err != nil {
-		return "", fmt.Errorf("OCR 失败：%v %s", err, firstLine(errBuf.String()))
+	// Wait 回来了说明进程已经退出。读取 goroutine 通常早就读到 EOF；
+	// 万一还有孙进程握着写端，这里最多再等 500ms 就拿走输出并关掉读端 ——
+	// 绝不能为了「读干净」把调用方再卡住（一条输出流写完就在退出前，500ms 足够排空）。
+	if collect(500*time.Millisecond) < 2 {
+		outR.Close()
+		errR.Close()
+		collect(time.Second)
 	}
-	return out.String(), nil
+	mu.Lock()
+	text, errText := out.String(), errBuf.String()
+	mu.Unlock()
+	logEvent("ocr: scale=%.1f 用时 %s err=%v 输出=%d 字节", scale, time.Since(start).Round(time.Millisecond), werr, len(text))
+	if werr != nil {
+		return "", fmt.Errorf("OCR 失败：%v %s", werr, firstLine(errText))
+	}
+	return text, nil
 }
 
 // forceKillTree 异步把 powershell 和它拉起的子进程一起打掉，绝不阻塞调用方。

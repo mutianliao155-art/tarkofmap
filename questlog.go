@@ -22,6 +22,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -163,7 +164,13 @@ func questLogFilesLimit(root string, maxDirs int) []string {
 // 否则「最近两个会话目录」里只要有旧会话，它那些已经交过的任务会在每轮
 // 都因为没有新增字节而被重新视为新事件（症状：进度一动就涨、甚至涨到历史全量）。
 func questLogFilesSince(root string, since string) []string {
-	files := questLogFiles(root)
+	return filterQuestLogFilesSince(questLogFiles(root), since)
+}
+
+// filterQuestLogFilesSince 是上一条的「列表已经列好」版本。
+// questEventsSince 每轮本来就要列一次文件，再套 questLogFilesSince 等于 3 秒扫三遍目录；
+// 拆成纯过滤之后它复用同一份列表（同一轮里目录不会在两次读之间变出日志来）。
+func filterQuestLogFilesSince(files []string, since string) []string {
 	if since == "" {
 		return files
 	}
@@ -177,10 +184,10 @@ func questLogFilesSince(root string, since string) []string {
 	return kept
 }
 
-// questLogFilesBefore 取「水线之前最早的**一个**会话目录」里的日志：
+// filterQuestLogFilesBefore 从已列好的日志列表里取「水线之前最早的**一个**会话目录」：
 // 每局都比上一局晚，所以保留水线前一天那一份就够了；再往前的内容上一轮已经吃进进度。
-func questLogFilesBefore(root string, since string) []string {
-	files := questLogFiles(root)
+// 收「列表」而不是收 root，理由同 filterQuestLogFilesSince。
+func filterQuestLogFilesBefore(files []string, since string) []string {
 	var day string
 	kept := []string{}
 	for i := len(files) - 1; i >= 0; i-- {
@@ -235,7 +242,18 @@ func logDirDay(dir string) string {
 // 注意 "text" 字段区分不了三类（successMessageText 那边也是 "quest started"），
 // 唯一可靠的判据是 templateId 后面那个 l10n 字段名。
 func parseQuestLines(state []questEvent, text string) []questEvent {
+	return parseQuestLinesRange(state, text, 0, len(text))
+}
+
+// parseQuestLinesRange 只收「起点落在 [minStart, maxStart) 里」的事件。
+// 给分块流式解析用：一块的 text 前面要带上一块的尾巴（给第一条事件回看时间戳）、
+// 后面要带 1200 字节（给最后一条完成事件回看奖励快照），这两段都不能再产出事件，
+// 否则同一件事会被解析两遍 —— 靠后的那次没有上下文，时间戳是空的，还会盖掉正确的那条。
+func parseQuestLinesRange(state []questEvent, text string, minStart, maxStart int) []questEvent {
 	for _, m := range questEventRe.FindAllStringSubmatchIndex(text, -1) {
+		if m[0] < minStart || m[0] >= maxStart {
+			continue
+		}
 		field := text[m[4]:m[5]]
 		ev := questEvent{ID: text[m[2]:m[3]], Kind: questFail}
 		switch field {
@@ -331,7 +349,9 @@ const questTailFirstRead = 8 << 20
 
 // questBackfillDirs 是「进度还没打过水线」时补历史扫多少个会话目录。
 // 只在第一次见到新会话目录时做一次，扫完就有水线了，之后不重复。
-const questBackfillDirs = 30
+// 从 30 降到 5：30 个会话目录 ≈ 几十 MB 日志，补一次要几秒，而这段以前还攥着 questTail 的锁；
+// 真要把很久以前的历史补进来走「补历史」那条显式入口（questHistory），不在轮询路径上做。
+const questBackfillDirs = 5
 
 
 // readFrom 读文件 [from, EOF) 这一段；from < 0 按时当 0。
@@ -369,14 +389,22 @@ func fileHead(path string) string {
 	return string(stamp[:n])
 }
 
-// tailQuestLog 读一份日志新追加的部分，返回新增事件。
-// 文件变短（被重建）时从头读；换文件时前面几 MB 一次性读完，够覆盖最近事件。
-func tailQuestLog(path string) ([]questEvent, error) {
+// questTailAdvance 在锁里推进增量尾巴，返回「这一轮要解析的新文本」。
+//
+// fresh=true 表示第一次见这份文件（或文件被截短），data 是尾巴那一段的原始字节；
+// fresh=false 时 data 是 rest + 新追加字节里**完整的那些行**（末尾半行留在 rest 里等下一轮）。
+// 两种情况下 data == nil 都表示「没有新内容」。
+//
+// 为什么把推进动作单独拆出来：首读那条分支要补历史（scanQuestLogsLimit 会读好几个会话目录），
+// 这段以前连同解析一起攥着 questTail 的锁做。拿锁的地方（questEventsSince / questSyncApply）
+// 每 3 秒一次，补历史那几百毫秒里别的轮询全卡在这把锁上，页面表现就是「点了没反应」。
+// 现在锁只包 stat / seek / read，补历史和正则解析都在锁外。
+func questTailAdvance(path string) (data []byte, fresh bool, err error) {
 	questTail.Lock()
 	defer questTail.Unlock()
 	info, err := os.Stat(path)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if questTail.path != path || info.Size() < questTail.offset {
 		// 第一次见这个文件（或者文件被截短）：只读尾巴那一段，别把 26 MB 整份读进来 ——
@@ -384,41 +412,29 @@ func tailQuestLog(path string) ([]questEvent, error) {
 		// 老的 log_<日期>_<时间>_<版本> output_000.log 实测单份 26 MB，前面全是无关行。
 		data, err := readFrom(path, info.Size()-questTailFirstRead)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		questTail.path, questTail.offset = path, info.Size()
 		questTail.rest = ""
 		questTail.head = fileHead(path)
-		// 新会话是「几行不完整的历史」：如果这份定时在补历史，
-		// 先扫最近 30 个会话目录（内存去重），再把尾巴对齐到最新，
-		// 这样「游戏里交了任务但程序当时没开」下次也能补上，且一点不慢。
-		if loadStateSyncSince() == "" {
-			backfill := decorateQuestEvents(scanQuestLogsLimit(filepath.Dir(filepath.Dir(path)), questBackfillDirs))
-			if len(backfill) > 0 {
-				questCache.Lock()
-				questCache.events = dedupeQuestEvents(append(questCache.events, backfill...))
-				questCache.Unlock()
-				return parseQuestLines(nil, string(data)+"\n"), nil
-			}
-		}
-		return parseQuestLines(nil, string(data)+"\n"), nil
+		return data, true, nil
 	}
 	if info.Size() == questTail.offset {
-		return nil, nil
+		return nil, false, nil
 	}
 	questTail.head = fileHead(path)
 	file, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer file.Close()
 	if _, err := file.Seek(questTail.offset, io.SeekStart); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	buf := make([]byte, info.Size()-questTail.offset)
 	n, err := io.ReadFull(file, buf)
 	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
-		return nil, err
+		return nil, false, err
 	}
 	buf = buf[:n]
 	text := questTail.rest + string(buf)
@@ -426,11 +442,39 @@ func tailQuestLog(path string) ([]questEvent, error) {
 	if cut < 0 {
 		questTail.rest = text
 		questTail.offset = info.Size()
-		return nil, nil
+		return nil, false, nil
 	}
 	questTail.rest = text[cut+1:]
 	questTail.offset = info.Size()
-	return parseQuestLines(nil, text[:cut]), nil
+	return []byte(text[:cut]), false, nil
+}
+
+// tailQuestLog 读一份日志新追加的部分，返回新增事件。
+// 文件变短（被重建）时从头读；换文件时前面几 MB 一次性读完，够覆盖最近事件。
+func tailQuestLog(path string) ([]questEvent, error) {
+	data, fresh, err := questTailAdvance(path)
+	if err != nil {
+		return nil, err
+	}
+	if data == nil {
+		return nil, nil
+	}
+	if fresh {
+		// 新会话是「几行不完整的历史」：如果进度还没打过水线，
+		// 先扫最近几个会话目录（内存去重），再把尾巴对齐到最新，
+		// 这样「游戏里交了任务但程序当时没开」下次也能补上，且一点不慢。
+		// 注意这段在 questTail 的锁外（见 questTailAdvance）。
+		if loadStateSyncSince() == "" {
+			backfill := decorateQuestEvents(scanQuestLogsLimit(filepath.Dir(filepath.Dir(path)), questBackfillDirs))
+			if len(backfill) > 0 {
+				questCache.Lock()
+				questCache.events = dedupeQuestEvents(append(questCache.events, backfill...))
+				questCache.Unlock()
+			}
+		}
+		return parseQuestLines(nil, string(data)+"\n"), nil
+	}
+	return parseQuestLines(nil, string(data)), nil
 }
 
 // scanQuestLogs 全量读一遍（不进增量缓存），给「补历史」和测试用。
@@ -440,27 +484,92 @@ func scanQuestLogs(root string) []questEvent {
 	return scanQuestLogsLimit(root, 2)
 }
 
+// questScanChunk 是补历史时一次喂给 parseQuestLines 的字节数（按行攒满一块就解析）。
+// 以前是把整份日志拼进一个 strings.Builder 再一次性解析：单份 26 MB 的 output 要在
+// []byte 之外再占 26 MB 常驻内存（还多一次整串拷贝），补历史那几百毫秒里页面是卡的。
+const questScanChunk = 512 << 10
+
+const (
+	// questScanOverlap 是块与块之间留给 parseQuestLines 回看的上下文长度。
+	// 它往前看 4096 字节找最近的日志时间戳；块边界正好切在时间戳行和事件行之间时，
+	// 丢了这段上下文 = 那条事件 Time 为空 = eventLogDay 返回空 = 水线抬不上去 = 每轮重读。
+	questScanOverlap = 4096
+	// questRewardLookahead 是 parseQuestLines 往后看奖励快照的字节数（和里面那个 1200 对齐）。
+	// 切块时给已解析的末尾留够这么多，边界上那条完成事件的奖励物品名才不会掉到下一块去。
+	questRewardLookahead = 1200
+	// questScanLineMax 是单行长度上限。日志里有整段 JSON 的奖励快照，默认 64 KB 会被判成
+	// "bufio.Scanner: token too long"，那一行连同里面的任务事件一起消失（静默丢事件）。
+	questScanLineMax = 32 << 20
+)
+
 func scanQuestLogsLimit(root string, maxDirs int) []questEvent {
 	var out []questEvent
 	for _, path := range questLogFilesLimit(root, maxDirs) {
-		file, err := os.Open(path)
-		if err != nil {
-			continue
-		}
-		scan := bufio.NewScanner(file)
-		scan.Buffer(make([]byte, 64*1024), 8*1024*1024)
-		var buf strings.Builder
-		for scan.Scan() {
-			buf.WriteString(scan.Text())
-			buf.WriteByte('\n')
-		}
-		file.Close()
-		out = parseQuestLines(out, buf.String())
+		out = scanQuestLogFile(out, path)
 	}
 	out = dedupeQuestEvents(out)
 	// 按日志里的时间排序：先发生的先应用，任务「先失败后成功」之类的顺序才不会乱。
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Wall < out[j].Wall })
 	return out
+}
+
+// scanQuestLogFile 流式读一份日志：按行攒到 questScanChunk 就交给 parseQuestLines，
+// 解析过的字节立刻丢掉，内存里只留一块 + 一点回看上下文。
+// 结果必须和「整份一次解析」逐条一致（questlog_stream_test.go 钉着这一条）。
+func scanQuestLogFile(out []questEvent, path string) []questEvent {
+	file, err := os.Open(path)
+	if err != nil {
+		return out
+	}
+	defer file.Close()
+	scan := bufio.NewScanner(file)
+	scan.Buffer(make([]byte, 64*1024), questScanLineMax)
+	var body []byte // 还没解析的完整行
+	ctx := ""       // 上一块已解析文本的尾巴，只用来给本块第一条事件回看时间戳
+	for scan.Scan() {
+		body = append(body, scan.Bytes()...)
+		body = append(body, '\n')
+		if len(body) < questScanChunk+questRewardLookahead {
+			continue
+		}
+		// 切点必须落在换行上（整行边界）：切在半行里会把一条事件劈成两半，两边都解析不出来。
+		cut := len(body) - questRewardLookahead
+		i := bytes.LastIndexByte(body[:cut], '\n')
+		if i < 0 {
+			continue // 一整块里没有换行（超长行），等下一行再切
+		}
+		cut = i + 1
+		region := ctx + string(body[:cut])
+		text := region + string(body[cut:cut+questRewardLookahead])
+		out = parseQuestLinesRange(out, text, len(ctx), len(region))
+		ctx = tailContext(region, questScanOverlap)
+		body = append(body[:0], body[cut:]...)
+	}
+	if err := scan.Err(); err != nil {
+		// 不静默吞掉：超长行截断和读盘错误都走这里。事件会少几条，但水线照常抬 ——
+		// 少了这行日志，剩下的就只有「进度莫名其妙少一条」这种无从下手的排查。
+		logEvent("quest sync: 读日志 %s 出错（已解析的行照旧使用，剩 %d 字节未解析）: %v",
+			limitedPath(path), len(body), err)
+	}
+	if len(body) > 0 {
+		region := ctx + string(body)
+		out = parseQuestLinesRange(out, region, len(ctx), len(region))
+	}
+	return out
+}
+
+// tailContext 取 s 末尾至多 n 字节，并对齐到整行开头。
+// 为什么要对齐：questLogStampRe 是 (?m)^ 锚定的，从半行中间开始可能凑出假的时间戳；
+// 而且事件的时间戳永远在它自己那一行或紧邻的前一行里，只要 ctx 以整行结尾就够用。
+func tailContext(s string, n int) string {
+	if n >= len(s) {
+		return s
+	}
+	cut := len(s) - n
+	if i := strings.IndexByte(s[cut:], '\n'); i >= 0 {
+		cut += i + 1
+	}
+	return s[cut:]
 }
 
 // dedupeQuestEvents 同一任务的同一类事件只留最新一条（日志里会重复刷 description，
@@ -497,8 +606,11 @@ func questEventsSince(root string, since string) []questEvent {
 	// 而 questEventsSince 一进来就把 questCache.stamp 标成新指纹、读文件失败时又直接 continue，
 	// 于是这一轮缓存没写、尾巴也没动；下一轮指纹没变 → 走缓存 → 永远补不上。
 	// 放在这里就不会被跳过：不管指纹命中不命中，这份文件的尾巴每轮都对齐一次。
-	if all := questLogFiles(root); len(all) > 0 {
-
+	//
+	// 目录只列这一次：以前这里和下面各列一遍（带水线时还有第三遍，经 questLogFilesSince /
+	// questLogFilesBefore 各扫一次），3 秒一次的轮询在扫同一个目录 3 遍。
+	all := questLogFiles(root)
+	if len(all) > 0 {
 		added, err := tailQuestLog(all[len(all)-1])
 		if err != nil {
 			logEvent("quest sync: 读日志失败 %s: %v", limitedPath(all[len(all)-1]), err)
@@ -514,20 +626,20 @@ func questEventsSince(root string, since string) []questEvent {
 			questCache.Unlock()
 		}
 	}
-	files := questLogFiles(root)
+	files := all
 	if since != "" {
-		files = questLogFilesSince(root, since)
+		files = filterQuestLogFilesSince(all, since)
 		// 保留「水线之前最早那一个会话目录」：水线只能证明「之前的事件都处理过」，
 		// 不能证明「那一局已经结束」。如果不留它，下一局一落盘就把上一局挤出候选，
 		// 尾巴跟着跳走，上一局中途交的任务就再也读不到了。
-		if prev := questLogFilesBefore(root, since); len(prev) > 0 {
+		if prev := filterQuestLogFilesBefore(all, since); len(prev) > 0 {
 			files = append(prev, files...)
 		}
 		// 没文件可用（新会话还没落盘 / 缓存是空的）时不要停在缓存上：
 		// 缓存可能是好几代之前的旧文件，拿它「兜底」会把新会话的内容一直挡住。
 		// 这里退几步：先按水线要，要不到就退成「所有文件」，再不行才用缓存。
 		if len(files) == 0 {
-			if all := questLogFiles(root); len(all) > 0 {
+			if len(all) > 0 {
 				files = all
 			} else {
 				questCache.Lock()
@@ -626,41 +738,69 @@ func decorateQuestEvents(in []questEvent) []questEvent {
 // itemNamesCache 从 items.json 里读「24 位模板 id → 中文名」，只为把奖励物品翻成人话。
 // items.json 是 {updated,source,cats:[类别名],<id>:{n:中文名,…}} 的结构 —— 顶层既有
 // 字符串（updated/source）也有数组（cats），所以先解成 RawMessage 再逐个试。
+//
+// 以前它挂在 sync.Once 上：/update-data 或手工换掉 items.json 之后，奖励物品名要等重启 exe
+// 才跟上（和 itemNeedIndex / taskFIR 那批是同一类 bug —— 进程内数据索引必须能热替换）。
+// 现在按 sourceStamp 判重，并且**失败态不写缓存**：启动瞬间正好读到 items.json 的半截中间态，
+// 下一次请求会自己重试，而不是把「一个名字都没有」钉死一整局。
 var itemNamesCache struct {
-	sync.Once
+	sync.Mutex
+	stamp string
 	names map[string]string
 }
 
 func loadItemNames() map[string]string {
-	itemNamesCache.Do(func() {
-		itemNamesCache.names = map[string]string{}
-		raw := loadLayerFile(exeFolder, "items.json")
-		obj := decodeObjectLenient(raw)
-		if len(obj) == 0 {
-			logEvent("quest sync: items.json 解析失败（%d 字节）", len(raw))
-			return
+	raw := loadLayerFile(exeFolder, "items.json")
+	gem := sourceStamp(raw)
+	itemNamesCache.Lock()
+	defer itemNamesCache.Unlock()
+	if itemNamesCache.names != nil && itemNamesCache.stamp == gem {
+		return itemNamesCache.names
+	}
+	names := parseItemNames(raw)
+	if names == nil {
+		// 解析失败 / 一件物品都没解出来：不写 stamp（下次请求重试）。
+		// 上一次成功的结果还在就先接着用，免得一次抖动把所有奖励物品名清空。
+		if itemNamesCache.names != nil {
+			return itemNamesCache.names
 		}
-		// 物品表在 obj["items"] 里（{id:{n:中文名,e:英文,…}}）；早期版本是 id 直接挂顶层，两种都认。
-		table := obj
-		if inner, ok := obj["items"]; ok {
-			if nested := decodeObjectLenient(inner); len(nested) > 0 {
-				table = nested
-			}
+		return map[string]string{}
+	}
+	itemNamesCache.names, itemNamesCache.stamp = names, gem
+	return names
+}
+
+// parseItemNames 把 items.json 解成 id → 中文名；什么都解不出来时返回 nil（交给调用方判失败）。
+func parseItemNames(raw []byte) map[string]string {
+	obj := decodeObjectLenient(raw)
+	if len(obj) == 0 {
+		logEvent("quest sync: items.json 解析失败（%d 字节）", len(raw))
+		return nil
+	}
+	// 物品表在 obj["items"] 里（{id:{n:中文名,e:英文,…}}）；早期版本是 id 直接挂顶层，两种都认。
+	table := obj
+	if inner, ok := obj["items"]; ok {
+		if nested := decodeObjectLenient(inner); len(nested) > 0 {
+			table = nested
 		}
-		for id, body := range table {
-			if !taskIDs.MatchString(id) {
-				continue
-			}
-			var item struct {
-				N string `json:"n"`
-			}
-			if json.Unmarshal(body, &item) == nil && item.N != "" {
-				itemNamesCache.names[id] = item.N
-			}
+	}
+	names := map[string]string{}
+	for id, body := range table {
+		if !taskIDs.MatchString(id) {
+			continue
 		}
-		logEvent("quest sync: 物品名 %d 条", len(itemNamesCache.names))
-	})
-	return itemNamesCache.names
+		var item struct {
+			N string `json:"n"`
+		}
+		if json.Unmarshal(body, &item) == nil && item.N != "" {
+			names[id] = item.N
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	logEvent("quest sync: 物品名 %d 条", len(names))
+	return names
 }
 
 // questLibOnce 只管「先载一次」。
@@ -834,7 +974,10 @@ func questCutoff() string {
 func questGenCheck(root string) int {
 	st := loadQuestGenState()
 	// 只看最近两个会话目录的应用日志：档案 id 就在 PrepareSelectedProfileLocally 那行。
-	samples := scanProfileLogins(questLogFilesLimit(root, questStartupDirs))
+	// 走带缓存的入口：这里每次 /quest-events 轮询（3 秒一次）都会被踩一次，
+	// 而它一进来就要读两份可能几十 MB 的 output 日志（实测常驻 6.7 MB/s 读盘）。
+	// 缓存键是「文件路径 + 大小 + mtime」，没变就直接复用；带 60 秒兜底时间窗。
+	samples := scanProfileLoginsCached(questLogFilesLimit(root, questStartupDirs))
 	plan := planQuestGen(st, samples, time.Now())
 	if plan.Action == "" {
 		return 0

@@ -47,12 +47,53 @@ func invalidatePhoneBoardCache() {
 // 永远穿透缓存，每 3 秒重解析三份大 JSON —— 缓存形同虚设。
 // 现在只要求「有缓存过（at 非零）且 key 相同且未过期」。
 func phoneBoardCacheHit(key string, now time.Time) bool {
+	_, ok := phoneBoardCached(key, now)
+	return ok
+}
+
+// phoneBoardCached 取缓存里那份（命中才 ok）。命中的判据只有一处，别在 handler 里再写一遍。
+func phoneBoardCached(key string, now time.Time) (phoneBoard, bool) {
 	phoneBoardCache.Lock()
 	defer phoneBoardCache.Unlock()
-	return !phoneBoardCache.at.IsZero() &&
-		phoneBoardCache.key == key &&
-		now.Sub(phoneBoardCache.at) < phoneBoardCacheTTL
+	if phoneBoardCache.at.IsZero() ||
+		phoneBoardCache.key != key ||
+		now.Sub(phoneBoardCache.at) >= phoneBoardCacheTTL {
+		return phoneBoard{}, false
+	}
+	return phoneBoardCache.data, true
 }
+
+// phoneBoardCachedBuild 在构建锁里建一份并写进缓存。
+//
+// 锁内**二次检查缓存**（double-checked locking）：在门口排队的那几个请求，
+// 等别人建好之后直接吃现成结果，不会各自把整份 board 再建一遍。
+// defer 解锁是必须的 —— 构建里要解析三份大 JSON，中途 panic 也得把锁放下，
+// 否则一次 panic 就让手机面板永久卡死（Go 的 http 会 recover 单个请求，不会替你解锁）。
+func phoneBoardCachedBuild(env *appEnv, key, mapID string) phoneBoard {
+	phoneBoardBuildMu.Lock()
+	defer phoneBoardBuildMu.Unlock()
+	if data, ok := phoneBoardCached(key, time.Now()); ok {
+		return data
+	}
+	data := buildPhoneBoard(env, mapID)
+	phoneBoardCache.Lock()
+	phoneBoardCache.key = key
+	phoneBoardCache.at = time.Now()
+	phoneBoardCache.data = data
+	phoneBoardCache.Unlock()
+	return data
+}
+
+// phoneBoardBuildMu 把「缓存没命中 → 整份构建」这一段串起来。
+//
+// 只靠 3 秒缓存挡不住并发击穿：手机连点两下刷新、电脑和手机同时拉、或者开了多个标签页，
+// 都会在缓存写入前同时 miss，于是几份 buildPhoneBoard 并行跑（每份都要解析 tasks/items/guides
+// 三份大 JSON）。拿到锁之后**再查一次缓存**（double-checked locking）：等在门口的那些
+// 请求直接吃刚建好的结果。
+//
+// 锁顺序固定：先 phoneBoardBuildMu，再 phoneBoardCache，绝不反过来
+// （invalidatePhoneBoardCache 只碰后者，所以随时可调、不会死锁）。
+var phoneBoardBuildMu sync.Mutex
 
 func registerPhoneRoutes(mux *http.ServeMux, env *appEnv) {
 	mux.HandleFunc("/phone/", func(w http.ResponseWriter, r *http.Request) {
@@ -92,20 +133,11 @@ func registerPhoneRoutes(mux *http.ServeMux, env *appEnv) {
 		w.Header().Set("Cache-Control", "no-store")
 		mapID := strings.TrimSpace(r.URL.Query().Get("map"))
 		key := mapID
-		if phoneBoardCacheHit(key, time.Now()) {
-			phoneBoardCache.Lock()
-			data := phoneBoardCache.data
-			phoneBoardCache.Unlock()
+		if data, ok := phoneBoardCached(key, time.Now()); ok {
 			json.NewEncoder(w).Encode(data)
 			return
 		}
-		data := buildPhoneBoard(env, mapID)
-		phoneBoardCache.Lock()
-		phoneBoardCache.key = key
-		phoneBoardCache.at = time.Now()
-		phoneBoardCache.data = data
-		phoneBoardCache.Unlock()
-		json.NewEncoder(w).Encode(data)
+		json.NewEncoder(w).Encode(phoneBoardCachedBuild(env, key, mapID))
 	})
 
 	// 「抓一张」：按一次游戏截图键 → OCR → 判留不留。整条链路在电脑上跑，手机只拿结果。

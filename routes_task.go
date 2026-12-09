@@ -285,11 +285,11 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 		}
 		// 这里先同步建一次索引，再取 rows。
 		//
-		// 为什么要多这一行：main.go:533 是 `go loadItemNeeds(exeFolder)` —— 后台起协程建索引，
+		// 为什么要多这一行：main.go 里是 `go loadItemNeeds(exeFolder)` —— 后台起协程建索引，
 		// 启动后头几百毫秒里如果前端就来拉 /item-needs（刷新页面、手机端一开就拉），
 		// loadItemNeedRows() 拿到的是 nil，接口回 `{"items":[],"count":0}`，
 		// 页面表现成「所有物品都没有需求」—— 一个不报错、不自愈（要等下次刷新）的静默空列表。
-		// loadItemNeeds 内部是 sync.Once，已经建好就直接返回，重复调没有额外开销。
+		// loadItemNeeds 按 sourceStamp 判重，已经建好就直接返回，重复调没有额外开销。
 		loadItemNeeds(exeFolder)
 		rows := loadItemNeedRows()
 		rows = applyHideoutLevels(rows, loadHideoutLevels())
@@ -375,6 +375,9 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 				json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 				return
 			}
+			// 藏身处等级会改「藏身处还要什么」那一整块（手机面板的 bring/pick 都读它），
+			// 写完必须立刻作废手机面板的 3 秒缓存，否则手机上还是按旧等级算的数字。
+			invalidatePhoneBoardCache()
 		}
 		levels := loadHideoutLevels()
 		json.NewEncoder(w).Encode(hideoutLevelView{
@@ -396,17 +399,21 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 		}
 		loadTaskFIR()
 		if itemID := r.URL.Query().Get("item"); itemID != "" {
+			// 走 firForItem（内部加锁读快照），别直接摸 taskFIRStore.byItem ——
+			// 现在这张表会随源文件变化整体重建，裸读会和重建撞上。
+			fir, tasks := firForItem(itemID)
 			json.NewEncoder(w).Encode(map[string]any{
 				"item":  itemID,
-				"fir":   len(taskFIRStore.byItem[itemID]) > 0,
-				"tasks": firTaskNames(itemID, 0),
+				"fir":   fir,
+				"tasks": tasks,
 			})
 			return
 		}
+		tasks, pairs, items := firMeta()
 		json.NewEncoder(w).Encode(map[string]any{
-			"tasks": taskFIRStore.tasks,
-			"pairs": taskFIRStore.pairs,
-			"items": len(taskFIRStore.byItem),
+			"tasks": tasks,
+			"pairs": pairs,
+			"items": items,
 		})
 	})
 

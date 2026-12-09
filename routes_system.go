@@ -137,11 +137,12 @@ func registerSystemRoutes(mux *http.ServeMux, env *appEnv) {
 			http.Error(w, "Invalid origin", 403)
 			return
 		}
-		if updateStatusSnapshot().Running {
+		// 检查 + 置位必须是一次原子操作：分两步做时，双击「更新数据」的两个请求
+		// 会各自看到 Running=false，各起一个更新协程（详见 tryStartDataUpdate 的注释）。
+		if !tryStartDataUpdate() {
 			http.Error(w, "Already running", 409)
 			return
 		}
-		resetUpdateState()
 		folder := exeFolder
 		go func() {
 			err := runDataUpdate(folder)
@@ -157,6 +158,12 @@ func registerSystemRoutes(mux *http.ServeMux, env *appEnv) {
 				updateState.Updated = time.Now().Format("2006-01-02 15:04")
 			}
 			updateMu.Unlock()
+			if err == nil {
+				// 磁盘上的 items/tasks/guides 全换了一遍：所有进程内缓存都要立刻作废，
+				// 别等下次重启 exe 才认新数据（按 sourceStamp 判重的那些自己会重建，
+				// 这里清的是攻略图清单这类没有指纹的，外加手机面板的 3 秒缓存）。
+				invalidateDataCaches()
+			}
 		}()
 		w.WriteHeader(202)
 	})

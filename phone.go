@@ -58,19 +58,38 @@ type phoneItemIndex struct {
 	sorted []*phoneItemInfo // 只放名字（含英文/简称），长的在前
 }
 
-var phoneItemOnce sync.Once
-var phoneItems *phoneItemIndex
+// phoneItemStore 缓存物品索引，按 items.json 的 sourceStamp 判重。
+// 以前是 sync.Once：items.json 换了（/update-data）之后手机面板还在用启动时那份价格/图标/别名，
+// 新物品认不出来、价格全是旧的，只能重启 exe。范式照 taskpoints.go。
+var phoneItemStore struct {
+	sync.Mutex
+	idx   *phoneItemIndex
+	stamp string
+}
 
 func loadPhoneItems() *phoneItemIndex {
-	phoneItemOnce.Do(func() {
-		phoneItems = buildPhoneItems()
-	})
-	return phoneItems
+	raw := loadLayerFile(exeFolder, "items.json")
+	stamp := sourceStamp(raw)
+	phoneItemStore.Lock()
+	defer phoneItemStore.Unlock()
+	if phoneItemStore.idx != nil && phoneItemStore.stamp == stamp {
+		return phoneItemStore.idx
+	}
+	idx, ok := buildPhoneItems(raw)
+	if !ok {
+		// 解析失败不写缓存（否则一次坏文件就让整局判定退化成空），下次请求重试。
+		if phoneItemStore.idx != nil {
+			return phoneItemStore.idx
+		}
+		return idx
+	}
+	phoneItemStore.idx, phoneItemStore.stamp = idx, stamp
+	return idx
 }
 
 var phoneSlotRe = regexp.MustCompile(`(\d+)\s*[xX×*]\s*(\d+)`)
 
-func buildPhoneItems() *phoneItemIndex {
+func buildPhoneItems(raw []byte) (*phoneItemIndex, bool) {
 	idx := &phoneItemIndex{byID: map[string]*phoneItemInfo{}, exact: map[string]*phoneItemInfo{}, aliases: map[string][]string{}, byCat: map[string][]*phoneItemInfo{}}
 	var file struct {
 		Items map[string]struct {
@@ -93,10 +112,9 @@ func buildPhoneItems() *phoneItemIndex {
 			} `json:"pve"`
 		} `json:"items"`
 	}
-	raw := loadLayerFile(exeFolder, "items.json")
 	if len(raw) == 0 || json.Unmarshal(raw, &file) != nil {
 		logEvent("phone: items.json 解析失败，判定只剩任务/藏身处")
-		return idx
+		return idx, false
 	}
 	for id, v := range file.Items {
 		info := &phoneItemInfo{ID: id, Name: strings.TrimSpace(v.N), Short: strings.TrimSpace(v.S), Cat: v.C, Icon: v.IC, Slot: 1, Lootable: len(v.CT) > 0}
@@ -172,7 +190,7 @@ func buildPhoneItems() *phoneItemIndex {
 		})
 	}
 	logEvent("phone: 物品索引 %d 件 / %d 个名字 / %d 个无歧义别名", len(idx.byID), len(idx.sorted), len(idx.exact))
-	return idx
+	return idx, true
 }
 
 // normPhoneName 把 OCR 读出来的「车 载 急 救 包」压成「车载急救包」，丢掉标点与空格。
@@ -1149,16 +1167,29 @@ func phoneSnap(folder string) (string, []ocrRow, error) {
 // ocrRowsMulti 跑两档缩放并合并。1.0 是主力（2.0 反而会把长行切碎），
 // 但 1.0 会整个吞掉一些格子里的小字（「绳索」），那部分只有 2.0 读得到。
 // 两档都跑再按位置合并，比只跑一档稳。
+//
+// timeout 是**整次抓图的总预算**，两档共享剩余时间：以前两档各自拿满 timeout，
+// 抓一张最坏 2×25s = 50s，手机上就是一直转圈直到自己放弃（抓图失败还找不到原因）。
+// 第二档只有在剩余预算 ≥ ocrMultiMinBudget 时才跑；不够就直接用第一档的结果，
+// 而不是拿一个「反正会超时」的预算再硬跑一遍。
+const ocrMultiMinBudget = 3 * time.Second
+
 func ocrRowsMulti(path string, timeout time.Duration) ([]ocrRow, error) {
+	deadline := time.Now().Add(timeout)
 	rows, err := ocrRows(path, timeout, 1)
 	if err != nil {
-		return ocrRows(path, timeout, 2)
+		// 1.0 整个失败（脚本报错 / 图打不开）才值得换 2.0 再试一次。
+		if left := time.Until(deadline); left >= ocrMultiMinBudget {
+			return ocrRows(path, left, 2)
+		}
+		return nil, err
 	}
-	rows2, err2 := ocrRows(path, timeout, 2)
-	if err2 != nil || len(rows2) == 0 {
-		return rows, nil
+	if left := time.Until(deadline); left >= ocrMultiMinBudget {
+		if rows2, err2 := ocrRows(path, left, 2); err2 == nil && len(rows2) > 0 {
+			return mergeOCRRowScales(rows, rows2), nil
+		}
 	}
-	return mergeOCRRowScales(rows, rows2), nil
+	return rows, nil
 }
 
 type errPhoneSnap string
@@ -1351,46 +1382,73 @@ type phoneGuideTask struct {
 	Goals  []phoneGuideGoal `json:"goals"`
 }
 
-var phoneGuideOnce sync.Once
-var phoneGuides map[string]phoneGuideTask
+// phoneGuideStore 缓存 task-guides.json 的解析结果，按 sourceStamp 判重。
+// 以前是 sync.Once：换掉攻略（/update-data 或手工补）之后，手机上的任务详情还是旧文字。
+var phoneGuideStore struct {
+	sync.Mutex
+	guides map[string]phoneGuideTask
+	stamp  string
+}
 
 func loadPhoneGuides() map[string]phoneGuideTask {
-	phoneGuideOnce.Do(func() {
-		phoneGuides = map[string]phoneGuideTask{}
-		raw := loadLayerFile(exeFolder, "task-guides.json")
-		if len(raw) == 0 || json.Unmarshal(raw, &phoneGuides) != nil {
-			logEvent("phone: task-guides.json 解析失败，任务详情没有攻略文字")
-			phoneGuides = map[string]phoneGuideTask{}
+	raw := loadLayerFile(exeFolder, "task-guides.json")
+	stamp := sourceStamp(raw)
+	phoneGuideStore.Lock()
+	defer phoneGuideStore.Unlock()
+	if phoneGuideStore.guides != nil && phoneGuideStore.stamp == stamp {
+		return phoneGuideStore.guides
+	}
+	guides := map[string]phoneGuideTask{}
+	if len(raw) == 0 || json.Unmarshal(raw, &guides) != nil {
+		logEvent("phone: task-guides.json 解析失败，任务详情没有攻略文字")
+		// 不缓存失败态：文件修好后下一次请求就能用上（调用方对 nil map 是安全的，取值得零值）。
+		if phoneGuideStore.guides != nil {
+			return phoneGuideStore.guides
 		}
-	})
-	return phoneGuides
+		return guides
+	}
+	phoneGuideStore.guides, phoneGuideStore.stamp = guides, stamp
+	return guides
 }
 
 // phoneGuideImgs 把攻略里的图片 URL 换成本地 guide-images 路径。
 // 规则：只取 URL 最后一段当文件名，且文件必须真的在 guide-images 里 ——
 // 少一张就让详情页出一个 404 破图，比不显示更糟。
 // 相对前缀 `../` 的原因和点位图一样：手机走 /<token>/phone/，绝对路径会绕过令牌。
+//
+// 文件清单是懒建的缓存：以前用 sync.Once 建一次就钉死，往 guide-images/ 里补一张图
+// 必须重启 exe 才认。现在加锁缓存 + 提供 resetPhoneGuideImages()，
+// /update-data 收尾（invalidateDataCaches）会清一次，新增的攻略图立刻生效。
 var (
-	phoneGuideImgOnce sync.Once
-	phoneGuideImgSet  map[string]bool
+	phoneGuideImgMu  sync.Mutex
+	phoneGuideImgSet map[string]bool
 )
 
 func phoneGuideImgExists(name string) bool {
-	phoneGuideImgOnce.Do(func() {
+	phoneGuideImgMu.Lock()
+	defer phoneGuideImgMu.Unlock()
+	if phoneGuideImgSet == nil {
 		phoneGuideImgSet = map[string]bool{}
 		dir := filepath.Join(exeFolder, "guide-images")
 		ents, err := os.ReadDir(dir)
 		if err != nil {
 			logEvent("phone: guide-images 读不到：" + err.Error())
-			return
+			return false
 		}
 		for _, e := range ents {
 			if !e.IsDir() {
 				phoneGuideImgSet[e.Name()] = true
 			}
 		}
-	})
+	}
 	return phoneGuideImgSet[name]
+}
+
+// resetPhoneGuideImages 丢掉攻略图清单缓存，下次查询重新扫目录。
+func resetPhoneGuideImages() {
+	phoneGuideImgMu.Lock()
+	phoneGuideImgSet = nil
+	phoneGuideImgMu.Unlock()
 }
 
 func phoneGuideImgs(urls []string) []string {
@@ -1926,6 +1984,13 @@ func buildPhoneBoard(env *appEnv, mapID string) phoneBoard {
 	if env != nil {
 		if found, err := detectRaid(env.logs); err == nil {
 			active = found
+		}
+	}
+	if mapID == "" {
+		// 桌面端手动选的图优先：玩家在电脑上点了「海关」，手机面板也该立刻看海关。
+		// 日志识别要等开局几十秒后才有结果，而且换图/换局时这里会自动交还（规则在 pickedMap 里）。
+		if id := pickedMap(active.Raid); id != "" {
+			mapID = id
 		}
 	}
 	if mapID == "" {

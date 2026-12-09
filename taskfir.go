@@ -31,24 +31,36 @@ type taskFIRFile struct {
 	Pairs   map[string][]string `json:"pairs"` // 任务 id → 需要「战局中找到」的物品 id
 }
 
+// taskFIRStore 是 FIR 判定表的缓存。以前是 sync.Once（一张表用一整局），
+// 现在按 task-fir.json + tasks.json 的组合 sourceStamp 判重：/update-data 换掉数据后
+// 立刻跟上，不用重启 exe（不然新任务永远拿不到 FIR 标）。
 var taskFIRStore struct {
-	sync.Once
+	sync.Mutex
 	// byTask 是原始形状（任务 → 物品集合），查「这个任务里这件要不要 FIR」用它。
 	byTask map[string]map[string]bool
 	// byItem 是反过来的（物品 → 任务名列表），物价页/物品详情用它直接显示。
 	byItem map[string][]string
 	tasks  int
 	pairs  int
+	stamp  string
 }
 
-// loadTaskFIR 建索引，只建一次。
+// loadTaskFIR 建索引；源文件变了就重建。
 func loadTaskFIR() {
-	taskFIRStore.Do(func() {
-		buildTaskFIR()
-	})
+	firRaw := loadLayerFile(exeFolder, "task-fir.json")
+	// 任务名要从 tasks.json 翻（表里只存 id），所以那份也算进指纹。
+	taskRaw := loadTasks(exeFolder)
+	stamp := sourceStamp(firRaw) + "|" + sourceStamp(taskRaw)
+	taskFIRStore.Lock()
+	defer taskFIRStore.Unlock()
+	if taskFIRStore.byTask != nil && taskFIRStore.stamp == stamp {
+		return
+	}
+	buildTaskFIR(stamp)
 }
 
-func buildTaskFIR() {
+// buildTaskFIR 真正干活。**调用方必须持有 taskFIRStore 的锁**。
+func buildTaskFIR(stamp string) {
 	byTask := map[string]map[string]bool{}
 	byItem := map[string][]string{}
 	tasks, pairs := 0, 0
@@ -112,6 +124,7 @@ func buildTaskFIR() {
 	taskFIRStore.byItem = byItem
 	taskFIRStore.tasks = tasks
 	taskFIRStore.pairs = pairs
+	taskFIRStore.stamp = stamp
 	if tasks > 0 {
 		logEvent("task fir: %d 个任务 / %d 条 (任务,物品) 要求战局中找到", tasks, pairs)
 	}
@@ -123,12 +136,39 @@ func needFIR(taskID, itemID string) bool {
 	if taskID == "" || itemID == "" {
 		return false
 	}
+	taskFIRStore.Lock()
+	defer taskFIRStore.Unlock()
 	return taskFIRStore.byTask[taskID][itemID]
+}
+
+// firForItem 是 /task-fir?item= 用的只读查询：这件东西要不要 FIR、哪些任务要。
+//
+// 没有任务要的时候返回 nil（不是空切片）：接口原来的 JSON 是 `"tasks":null`，
+// 换成 `[]` 会改掉 /task-fir 的返回形状（前端对 null 与 [] 的处理不一定一样）。
+func firForItem(itemID string) (bool, []string) {
+	loadTaskFIR()
+	taskFIRStore.Lock()
+	defer taskFIRStore.Unlock()
+	list := taskFIRStore.byItem[itemID]
+	if len(list) == 0 {
+		return false, nil
+	}
+	return true, append([]string(nil), list...)
+}
+
+// firMeta 是 /task-fir 不带 item 时的元信息（几个任务 / 几对 / 几件东西）。
+func firMeta() (tasks, pairs, items int) {
+	loadTaskFIR()
+	taskFIRStore.Lock()
+	defer taskFIRStore.Unlock()
+	return taskFIRStore.tasks, taskFIRStore.pairs, len(taskFIRStore.byItem)
 }
 
 // firTaskNames 返回「要求战局中找到这件东西」的任务名（最多 n 条），物价页/物品详情用。
 func firTaskNames(itemID string, n int) []string {
 	loadTaskFIR()
+	taskFIRStore.Lock()
+	defer taskFIRStore.Unlock()
 	list := taskFIRStore.byItem[itemID]
 	if len(list) == 0 {
 		return nil

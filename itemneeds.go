@@ -21,7 +21,6 @@ import (
 //
 // 只读：一个缓存 + 一个包头，不改任何数据。
 type itemNeeds struct {
-	Once     sync.Once
 	Names    map[string]string   // 名字（n/e/s）→ 物品 id
 	TaskRefs map[string][]string // 物品 id → 「任务名·目标」去重后的引用
 	Hideout  map[string][]string // 物品 id → 「建筑 Lv ×N」去重后的需求（给排序评分 / 物价页用）
@@ -36,10 +35,20 @@ type itemNeeds struct {
 	UsedIn   map[string][]string // 材料物品 id → 被哪些 barter / craft 用掉（反向）
 }
 
+// itemNeedIndex 是物价页那份画像的缓存。
+//
+// 以前它挂在 sync.Once 上，于是有两个问题：
+//  1. items.json / tasks.json 换了（/update-data、手工改）永远不重建，只能重启 exe；
+//  2. **P1-11 失败永久空**：启动瞬间如果 items.json 正被别的进程重写，这一次构建出 0 条，
+//     sync.Once 就把这个失败态钉死一整局 —— 物价页整页没有需求，app.log 里也只有一行
+//     "0 rows"，用户看到的是「所有物品都没用」，不报错、不自愈。
+//
+// 现在按组合 sourceStamp 判重（文件真变了才重建），并且**失败态不写缓存**（见 loadItemNeeds）。
 var itemNeedIndex struct {
-	sync.Once
-	idx  *itemNeeds
-	rows []itemNeedRow
+	sync.Mutex
+	idx   *itemNeeds
+	rows  []itemNeedRow
+	stamp string
 }
 
 // itemNeedRow 是 /item-needs 的返回体：一个物品的完整需求画像。
@@ -56,33 +65,54 @@ type itemNeedRow struct {
 	Score   int      `json:"score"` // 需求条数，前端直接按它排序/上色
 }
 
-// loadItemNeeds 建索引。读不到数据就返回空索引（不报错），前端拿不到需求就是没有。
+// loadItemNeeds 建索引（按 items.json + tasks.json 的组合 sourceStamp 判重）。
+// 读不到数据时返回一个空索引（不报错），但**不把这个失败态缓存下来**：
+// 下一次调用会重新读一遍文件，文件恢复正常就自动补上（P1-11）。
 func loadItemNeeds(dir string) *itemNeeds {
-	itemNeedIndex.Do(func() {
-		buildItemNeeds(dir)
-	})
-	return itemNeedIndex.idx
-}
-
-// buildItemNeeds 真正干活，sync.Once 只是外层壳。
-// **别把逻辑写进 Do(func(){...}) 里**：匿名函数里 `itemNeedIndex` 这个名字会被编译器
-// 当成「在初始化自己」，于是给出一个**副本**，写进去的 rows 全落在副本上 —— 接口永远返回 0 条，
-// 也不报错。实测踩过（app.log 里只有 "item needs request: 0 rows"，没有任何报错）。
-func buildItemNeeds(dir string) {
-	if itemNeedIndex.idx != nil {
-		return
+	itemsRaw := loadLayerFile(dir, "items.json")
+	tasksRaw := loadTasks(dir)
+	stamp := sourceStamp(itemsRaw) + "|" + sourceStamp(tasksRaw)
+	itemNeedIndex.Lock()
+	defer itemNeedIndex.Unlock()
+	if itemNeedIndex.idx != nil && itemNeedIndex.stamp == stamp {
+		return itemNeedIndex.idx
 	}
 	n := &itemNeeds{}
-	itemNeedIndex.idx = n
-	itemNeedIndex.rows = n.build(dir)
+	rows, ok := n.buildOrFail(dir)
+	if !ok {
+		// 只留一行日志，不写 stamp/idx：下次请求重试。上一次成功的结果还在就先接着用，
+		// 免得一次抖动把整页清空。
+		logEvent("item needs: 本次构建失败（items.json %d 字节 / tasks.json %d 字节），不写缓存，下次请求重试",
+			len(itemsRaw), len(tasksRaw))
+		if itemNeedIndex.idx != nil {
+			return itemNeedIndex.idx
+		}
+		return n
+	}
+	itemNeedIndex.idx, itemNeedIndex.rows, itemNeedIndex.stamp = n, rows, stamp
+	return n
 }
 
-// rows 返回建好的画像列表（和索引一起只建一次）。
+// rows 返回建好的画像列表（跟着索引一起换）。
 func loadItemNeedRows() []itemNeedRow {
+	itemNeedIndex.Lock()
+	defer itemNeedIndex.Unlock()
 	return itemNeedIndex.rows
 }
 
+// build 保留「只要 rows」的老签名（测试和单点调用用它）。失败时返回 nil，语义和以前一致。
 func (n *itemNeeds) build(dir string) []itemNeedRow {
+	rows, _ := n.buildOrFail(dir)
+	return rows
+}
+
+// buildOrFail 真正干活，第二个返回值表示这次数据能不能用。
+//
+// 判「失败」只有两条：items.json 读不到/解析不动，或者解出来的物品数是 0。
+// 这两种情况返回 ok=false，调用方不许把它写进缓存 —— 启动瞬间撞上文件重写时，
+// 这正是「整局物价页空需求」的来源。注意别把赋值写进闭包再整体拷贝出去：
+// 早期用 sync.Once 时，闭包里写 itemNeedIndex 拿到的是副本，rows 全落空还不报错。
+func (n *itemNeeds) buildOrFail(dir string) ([]itemNeedRow, bool) {
 	n.ensure()
 	var items struct {
 		Items map[string]struct {
@@ -131,7 +161,12 @@ func (n *itemNeeds) build(dir string) []itemNeedRow {
 	}
 	if err := json.Unmarshal(loadLayerFile(dir, "items.json"), &items); err != nil {
 		logEvent("item needs: items.json 解析失败: %v", err)
-		return nil
+		return nil, false
+	}
+	if len(items.Items) == 0 {
+		// 文件在、但不是这份数据（或者是被截断的中间态）。同样算失败，不缓存。
+		logEvent("item needs: items.json 里一件物品都没解出来（%d 字节）", len(loadLayerFile(dir, "items.json")))
+		return nil, false
 	}
 	if err := json.Unmarshal(loadLayerFile(dir, "items.json"), &hideout); err != nil {
 		logEvent("item needs: hideout 表解析失败: %v", err)
@@ -354,7 +389,7 @@ func (n *itemNeeds) build(dir string) []itemNeedRow {
 	})
 	logEvent("item needs: %d 个物品有需求（任务 %d / 可换 %d / 可造 %d）",
 		len(rows), countKeys(n.TaskRefs), countKeys(n.Barter), countKeys(n.Craft))
-	return rows
+	return rows, true
 }
 
 // hideoutOf 查某个物品的藏身处需求（结构化）。没建索引时返回 nil。

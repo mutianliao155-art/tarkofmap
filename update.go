@@ -88,10 +88,39 @@ func addUpdateMsg(msg string) {
 	updateMu.Unlock()
 }
 
-func resetUpdateState() {
+// tryStartDataUpdate 原子地占用「数据更新」这个闸门：检查没在跑 + 置 Running + 重置进度，
+// 全在 updateState 的锁里一次做完，返回 true 表示这一轮归你起协程。
+//
+// 为什么必须是一个原子操作：以前路由先 updateStatusSnapshot() 看 Running、再 resetUpdateState()
+// 置位，两步之间没有任何互斥 —— 双击「更新数据」时两个请求都读到 Running=false，
+// 各起一个 runDataUpdate 协程，两份数据对着同一批文件互相覆盖（TOCTOU）。
+// 那种情况下最终落盘的内容取决于时序，和「数据坏了」长得一模一样，却查不出原因。
+func tryStartDataUpdate() bool {
 	updateMu.Lock()
+	defer updateMu.Unlock()
+	if updateState.Running {
+		return false
+	}
 	updateState = updateStatus{Running: true, Step: "准备中…"}
-	updateMu.Unlock()
+	return true
+}
+
+// invalidateDataCaches 是「数据变了，进程内的缓存全部作废」的唯一入口。
+//
+// 什么时候调：/update-data 成功收尾（磁盘上的 items/tasks/guides/task-fir 全换了一遍）。
+// 为什么需要它：大部分索引（taskneeds / itemneeds / taskfir / 物品名表 / 手机物品表 / 攻略）
+// 已经改成按 sourceStamp 判重，文件一变下次读就自动重建，不需要在这里点名清；
+// 但还有两处没有可信的指纹 ——
+//   - 攻略图清单（phoneGuideImgSet）是按 guide-images/ 目录扫的，目录 mtime 不好当指纹；
+//   - 手机面板的 3 秒整份缓存（phoneBoardCache）按时间失效，与数据无关。
+//
+// 这两处必须在这里显式清，否则「点了更新数据、页面还是旧的」。
+//
+// 以后新加缓存，先问一句「它有 sourceStamp 吗」：没有就加到这个函数里。
+func invalidateDataCaches() {
+	resetPhoneGuideImages()
+	invalidatePhoneBoardCache()
+	logEvent("data caches: 已作废（攻略图清单 / 手机面板）")
 }
 
 // fetchTaskData 从 PVE 源取任务相关数据（见 dataTaskEndpoint 的说明）。
@@ -477,12 +506,98 @@ func marshalByKey[T any](m map[string][]T) ([]byte, error) {
 	return []byte(b.String()), nil
 }
 
-func writeDataFile(dir, name string, data []byte) error {
-	tmp := filepath.Join(dir, name+".tmp")
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
+// updateMinMaps / updateMinTasks / updateMinItems 是「数据健全性门槛」。
+// 实测基线：地图约 20 张、任务约 700 条、中文物品名约 3000 条，门槛取的是它们的零头。
+//
+// 为什么要这道门槛：/update-data 是**批量覆盖**磁盘上的数据文件。源站返回半份 JSON、
+// 换了 schema、或者 CDN 把错误页当 200 返回时，旧版照样重算并落盘，结果是把好好的
+// doors.json / tasks.json / items.json 覆盖成空表 —— 页面不报错，只显示「更新完成」，
+// 用户要等下一个小版本才发现图上一个点都没有。
+const (
+	updateMinMaps  = 5
+	updateMinTasks = 100
+	updateMinItems = 1000
+)
+
+// validateUpdatePayloads 是纯函数，便于直接单测：任一数据集不达标就返回明确错误。
+// 调用点必须在**任何落盘动作之前**，这样「数据不健全」= 一个文件都不动。
+func validateUpdatePayloads(mapsCount, tasksCount, itemsCount int) error {
+	if mapsCount < updateMinMaps {
+		return fmt.Errorf("数据不健全：地图只有 %d 张（至少 %d 张），这次一个文件都不写", mapsCount, updateMinMaps)
 	}
-	return os.Rename(tmp, filepath.Join(dir, name))
+	if tasksCount < updateMinTasks {
+		return fmt.Errorf("数据不健全：任务只有 %d 条（至少 %d 条），这次一个文件都不写", tasksCount, updateMinTasks)
+	}
+	if itemsCount < updateMinItems {
+		return fmt.Errorf("数据不健全：物品名只有 %d 条（至少 %d 条），这次一个文件都不写", itemsCount, updateMinItems)
+	}
+	return nil
+}
+
+// pendingDataFile 是一个待落盘的数据文件（名字 + 已经算好的完整内容）。
+type pendingDataFile struct {
+	name string
+	data []byte
+}
+
+// commitDataFiles 批量原子落盘：先把每个文件都写成 <name>.new.<pid>（写完 fsync），
+// 全部写成功之后再逐个 os.Rename 顶掉目标文件。
+//
+// 为什么不能像以前那样「算一份、写一份」：doors.json 写完了、loot 算到一半出错时，
+// 磁盘上是**半旧半新**的两套数据 —— 页面按同一份地图 id 混着读旧门新资源点，
+// 点位和楼层都会错，而且这种状态要等下次更新才自愈，中间没有任何报错。
+// 现在写阶段（最可能失败的一段：磁盘满、火绒拦写、路径不可写）任何一步失败，
+// 所有 .new.* 临时文件一起清掉，一个目标文件都不动。
+//
+// 残留清理为什么必须做：这些临时文件落在程序目录里，而程序目录里的 *.json 会被
+// 当成覆盖层读（loadLayerFile 是磁盘优先），名字再像一点就会有人去手改。
+func commitDataFiles(dir string, files []pendingDataFile) error {
+	if len(files) == 0 {
+		return nil
+	}
+	suffix := ".new." + strconv.Itoa(os.Getpid())
+	temps := make([]string, len(files))
+	targets := make([]string, len(files))
+	cleanup := func() {
+		for _, tmp := range temps {
+			if tmp != "" {
+				os.Remove(tmp)
+			}
+		}
+	}
+	for i, f := range files {
+		targets[i] = filepath.Join(dir, f.name)
+		temps[i] = targets[i] + suffix
+		handle, err := os.OpenFile(temps[i], os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+		if err != nil {
+			temps[i] = ""
+			cleanup()
+			return fmt.Errorf("%s：%v", f.name, err)
+		}
+		_, err = handle.Write(f.data)
+		if err == nil {
+			// fsync：不带它的话「rename 成功但内容还在系统缓存里」，
+			// 断电 / 被杀进程时目标文件会变成 0 字节 —— 这正是这次要防的半更新。
+			err = handle.Sync()
+		}
+		if closeErr := handle.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			cleanup()
+			return fmt.Errorf("%s：%v", f.name, err)
+		}
+	}
+	for i := range files {
+		if err := os.Rename(temps[i], targets[i]); err != nil {
+			// 这一个的临时文件还在（rename 失败不会删它），和后面还没轮到的临时文件一起清掉。
+			// 已经 rename 成功的那几个没法回滚，但它们是**完整**文件，不是半截。
+			cleanup()
+			return fmt.Errorf("%s：%v", files[i].name, err)
+		}
+		temps[i] = ""
+	}
+	return nil
 }
 
 func readOurMaps(dir string) (map[string]Map, error) {
@@ -595,6 +710,11 @@ func runDataUpdate(dir string) error {
 	}
 	var tradersPayload srcTradersPayload
 	if err := fetchFromP(dataEndpoint, "traders", &tradersPayload, byteProgress(updateStageDownloadTasks)); err != nil {
+		return err
+	}
+	// 门槛放在「所有下载都回来了、任何文件还没动」这个点上：
+	// 数据不健全就直接返回，磁盘上什么都不改（一个文件都不写）。
+	if err := validateUpdatePayloads(len(mapsPayload.Data.Maps), len(tasksPayload.Data.Tasks), len(itemsZh.Data)); err != nil {
 		return err
 	}
 	setUpdateStep("读取本程序的标定…")
@@ -881,6 +1001,8 @@ func runDataUpdate(dir string) error {
 	})
 
 	// ---- 落盘 ----
+	// 先把所有文件都算出来（内存里），交给 commitDataFiles 一次批量原子落盘：
+	// 写阶段任何一步失败都将「一个目标文件都不动」，不会留下半旧半新的一套数据。
 	writers := []struct {
 		name  string
 		build func() ([]byte, error)
@@ -893,35 +1015,33 @@ func runDataUpdate(dir string) error {
 		{"transits.json", func() ([]byte, error) { return marshalByKey(transits) }},
 		{"weapons.json", func() ([]byte, error) { return marshalByKey(weapons) }},
 	}
+	pending := make([]pendingDataFile, 0, len(writers)+3)
 	for _, w := range writers {
 		rebuildTick()
 		data, err := w.build()
 		if err != nil {
 			return fmt.Errorf("%s：%v", w.name, err)
 		}
-		if err := writeDataFile(dir, w.name, data); err != nil {
-			return fmt.Errorf("%s：%v", w.name, err)
-		}
+		pending = append(pending, pendingDataFile{name: w.name, data: data})
 	}
 	infoData, err := json.Marshal(infos)
 	if err != nil {
-		return err
-	}
-	if err := writeDataFile(dir, "mapinfo.json", infoData); err != nil {
 		return err
 	}
 	keysData, err := json.MarshalIndent(keyNames, "", "  ")
 	if err != nil {
 		return err
 	}
-	if err := writeDataFile(dir, "keys.json", keysData); err != nil {
-		return err
-	}
 	tasksData, err := json.Marshal(tasksFile{Updated: time.Now().Format("2006-01-02"), Tasks: tasks})
 	if err != nil {
 		return err
 	}
-	if err := writeDataFile(dir, "tasks.json", tasksData); err != nil {
+	pending = append(pending,
+		pendingDataFile{name: "mapinfo.json", data: infoData},
+		pendingDataFile{name: "keys.json", data: keysData},
+		pendingDataFile{name: "tasks.json", data: tasksData},
+	)
+	if err := commitDataFiles(dir, pending); err != nil {
 		return err
 	}
 

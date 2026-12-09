@@ -15,11 +15,17 @@ package main
 // 玩家手动勾的永远比日志权威，清理时不能碰。
 
 import (
+	"bufio"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -115,20 +121,140 @@ func scanProfileLogins(paths []string) []profileSample {
 	var out []profileSample
 	seen := map[string]bool{}
 	for _, path := range paths {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		for _, m := range profileLoginRe.FindAllStringSubmatch(string(raw), -1) {
-			key := m[1] + "|" + m[2]
+		for _, s := range scanProfileLoginsFile(path) {
+			key := s.At + "|" + s.Profile
 			if seen[key] {
 				continue
 			}
 			seen[key] = true
-			out = append(out, profileSample{At: m[1], Profile: m[2]})
+			out = append(out, s)
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return out[i].At < out[j].At })
+	return out
+}
+
+const (
+	// profileLoginFullReadMax 以内的文件整份读：一次 ReadFile 比逐行扫快得多。
+	profileLoginFullReadMax = 2 << 20
+	// profileLoginHeadProbe 是大文件先看的那一段：PrepareSelectedProfileLocally
+	// 写在会话启动阶段，正常情况下就落在文件头部。
+	profileLoginHeadProbe = 512 << 10
+)
+
+// profileLoginFileReads 累计「真正打开过多少份日志」，只给单测判断缓存有没有生效用。
+var profileLoginFileReads atomic.Int64
+
+// scanProfileLoginsFile 读一份日志里的登录记录。
+func scanProfileLoginsFile(path string) []profileSample {
+	profileLoginFileReads.Add(1)
+	if info, err := os.Stat(path); err == nil && info.Size() > profileLoginFullReadMax {
+		return scanProfileLoginsLarge(path)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	return profileLoginsInText(string(raw))
+}
+
+// profileLoginsInText 从一段文本里抽登录记录（保持「整份读」时期的语义）。
+func profileLoginsInText(text string) []profileSample {
+	var out []profileSample
+	for _, m := range profileLoginRe.FindAllStringSubmatch(text, -1) {
+		out = append(out, profileSample{At: m[1], Profile: m[2]})
+	}
+	return out
+}
+
+// scanProfileLoginsLarge 处理 > 2 MB 的日志：先看头部 512 KB（登录行在会话启动阶段），
+// 再按行流式扫全文补全 —— 不把整份 20 MB+ 读成一个 string（那会让内存峰值翻倍，
+// 而这里每 3 秒就可能被 /quest-events 的轮询踩一次）。
+//
+// 为什么头部命中之后仍要扫全文：回档案选择界面会再记一行 PrepareSelectedProfileLocally，
+// 只认头部就会把「最近一次登录」取成更早的那次，planQuestGen 的 cutoff 跟着偏
+// （换档判定就是比 cutoff）。头部探针省的是「常见的短日志/登录在最前面」那条路的
+// 大内存分配，不是提前结束的条件。
+func scanProfileLoginsLarge(path string) []profileSample {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer file.Close()
+	head := make([]byte, profileLoginHeadProbe)
+	n, _ := io.ReadFull(file, head)
+	out := profileLoginsInText(string(head[:n]))
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return out
+	}
+	scan := bufio.NewScanner(file)
+	scan.Buffer(make([]byte, 64*1024), 8<<20)
+	for scan.Scan() {
+		line := scan.Text()
+		// 先做一次廉价子串判断，再用正则：日志里 99.9% 的行跟登录无关。
+		if !strings.Contains(line, "PrepareSelectedProfileLocally") {
+			continue
+		}
+		out = append(out, profileLoginsInText(line)...)
+	}
+	return out
+}
+
+// profileLoginCache 缓存 scanProfileLogins 的结果。
+//
+// 为什么必须缓存：questGenCheck 启动时调一次、之后每次 /quest-events 轮询（3 秒一次）都调，
+// 而它一进来就读最近两个会话目录的 output 日志。实测常驻 6.7 MB/s 的读盘，
+// 一局游戏下来几百 MB 白读。登录行只在会话启动那一刻写一次，
+// 所以「文件路径 + 大小 + mtime」没变 = 结论没变，直接复用。
+var profileLoginCache struct {
+	sync.Mutex
+	stamp   string
+	at      time.Time
+	samples []profileSample
+}
+
+// profileLoginCacheTTL 是缓存的兜底时间窗（指纹已经覆盖「文件真的变了」，这里只防
+// 「改了又改回去」这种指纹相同但内容变了的极端情况）。换成变量是为了单测能缩短它。
+var profileLoginCacheTTL = 60 * time.Second
+
+// profileLoginStamp 给这批日志算指纹：路径 + 大小 + mtime。
+func profileLoginStamp(paths []string) string {
+	var b strings.Builder
+	for _, p := range paths {
+		b.WriteString(p)
+		if info, err := os.Stat(p); err == nil {
+			b.WriteByte('|')
+			b.WriteString(strconv.FormatInt(info.Size(), 10))
+			b.WriteByte('|')
+			b.WriteString(info.ModTime().String())
+		} else {
+			b.WriteString("|missing")
+		}
+		b.WriteByte(';')
+	}
+	return b.String()
+}
+
+// scanProfileLoginsCached 是 questGenCheck 用的入口：指纹没变、时间窗内就不碰磁盘。
+func scanProfileLoginsCached(paths []string) []profileSample {
+	stamp := profileLoginStamp(paths)
+	profileLoginCache.Lock()
+	if stamp == profileLoginCache.stamp && time.Since(profileLoginCache.at) < profileLoginCacheTTL {
+		out := make([]profileSample, len(profileLoginCache.samples))
+		copy(out, profileLoginCache.samples)
+		profileLoginCache.Unlock()
+		return out
+	}
+	profileLoginCache.Unlock()
+
+	samples := scanProfileLogins(paths)
+
+	profileLoginCache.Lock()
+	profileLoginCache.stamp, profileLoginCache.at = stamp, time.Now()
+	profileLoginCache.samples = samples
+	profileLoginCache.Unlock()
+	out := make([]profileSample, len(samples))
+	copy(out, samples)
 	return out
 }
 
