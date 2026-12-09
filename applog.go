@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 var appLogMu sync.Mutex
@@ -53,6 +54,13 @@ func truncateTail(data []byte, keep int) []byte {
 	cut := len(data) - keep
 	if i := bytes.IndexByte(data[cut:], '\n'); i >= 0 {
 		return data[cut+i+1:]
+	}
+	// 一个换行都没有时只能按字节切，但必须先退到最近的 rune 边界：
+	// 否则 cut 落在汉字中间就会切出半个字符，而这段正是「崩溃前最后几行」。
+	// RuneStart 认的是 UTF-8 首字节（ASCII、0xC2~0xF4）；连续截断的图省事写法
+	// （data[cut]&0xC0 == 0x80 才算续字节）在多字节前会被误伤，别换。
+	for cut < len(data) && !utf8.RuneStart(data[cut]) {
+		cut++
 	}
 	return data[cut:]
 }

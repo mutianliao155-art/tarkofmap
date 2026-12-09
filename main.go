@@ -550,6 +550,56 @@ func handler(folder, logs string, logConfigErr error, mobile bool) http.Handler 
 	return mux
 }
 
+// registerMiniStateRoute 把 /mini/state 挂到 mux 上。
+//
+// 单独抽出来是给 routes_contract_test.go 用的：这段本来匿名写在 main() 的 desktop mux 里，
+// 测试拿不到那份装配，于是「/mini/state 必须 200、/mini-window/state 必须 404」这条契约
+// 只能靠重启 exe 手工敲 curl 验。抽成函数后 main() 与测试跑的是同一份代码，
+// 运行期行为一字未改（desktop 里只多了一个调用点）。
+//
+// 注意：**只有这一个状态端点**。/mini-window/state 是错的路径，它必须继续 404 ——
+// AGENTS.md 与 build 排障都写死了「/mini/state 不是 /mini-window/state」。
+func registerMiniStateRoute(mux *http.ServeMux) {
+	// 小地图的透明度 / 鼠标穿透：页面和 Ctrl+Alt+M 热键都写到这儿，
+	// 小地图进程每 300ms 读一次再应用到窗口上（主进程是唯一写者）。
+	mux.HandleFunc("/mini/state", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		switch r.Method {
+		case http.MethodGet:
+			json.NewEncoder(w).Encode(loadMiniWindowState())
+		case http.MethodPost:
+			if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host {
+				http.Error(w, "Invalid origin", 403)
+				return
+			}
+			// 用指针区分"没给这个字段"和"给了 0"：否则只改穿透会把透明度拉到底。
+			// x/y 是小地图窗口拖完自己报上来的位置，缺省表示这次不涉及位置。
+			var body struct {
+				Opacity      *float64 `json:"opacity"`
+				ClickThrough *bool    `json:"clickThrough"`
+				X            *int     `json:"x"`
+				Y            *int     `json:"y"`
+				Capture      *bool    `json:"capture"`
+			}
+			decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12))
+			if err := decoder.Decode(&body); err != nil {
+				http.Error(w, "Invalid body", 400)
+				return
+			}
+			current := mergeMiniWindowState(loadMiniWindowState(), body.Opacity, body.ClickThrough, body.X, body.Y, body.Capture)
+			saved, err := saveMiniWindowState(current)
+			if err != nil {
+				http.Error(w, "Cannot save", 500)
+				return
+			}
+			json.NewEncoder(w).Encode(saved)
+		default:
+			http.Error(w, "Method not allowed", 405)
+		}
+	})
+}
+
 // voiceFSFolder：导航语音片段（tools/gen_voice_pack.py 用本机大肥鱼音色离线合成）。
 // 和图层 JSON 一个思路——程序目录下的 voice/ 优先，改完重生成不用重编译；没有就用内置的。
 //
@@ -764,42 +814,7 @@ func main() {
 	})
 	// 小地图的透明度 / 鼠标穿透：页面和 Ctrl+Alt+M 热键都写到这儿，
 	// 小地图进程每 300ms 读一次再应用到窗口上（主进程是唯一写者）。
-	desktop.HandleFunc("/mini/state", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		switch r.Method {
-		case http.MethodGet:
-			json.NewEncoder(w).Encode(loadMiniWindowState())
-		case http.MethodPost:
-			if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host {
-				http.Error(w, "Invalid origin", 403)
-				return
-			}
-			// 用指针区分"没给这个字段"和"给了 0"：否则只改穿透会把透明度拉到底。
-			// x/y 是小地图窗口拖完自己报上来的位置，缺省表示这次不涉及位置。
-			var body struct {
-				Opacity      *float64 `json:"opacity"`
-				ClickThrough *bool    `json:"clickThrough"`
-				X            *int     `json:"x"`
-				Y            *int     `json:"y"`
-				Capture      *bool    `json:"capture"`
-			}
-			decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12))
-			if err := decoder.Decode(&body); err != nil {
-				http.Error(w, "Invalid body", 400)
-				return
-			}
-			current := mergeMiniWindowState(loadMiniWindowState(), body.Opacity, body.ClickThrough, body.X, body.Y, body.Capture)
-			saved, err := saveMiniWindowState(current)
-			if err != nil {
-				http.Error(w, "Cannot save", 500)
-				return
-			}
-			json.NewEncoder(w).Encode(saved)
-		default:
-			http.Error(w, "Method not allowed", 405)
-		}
-	})
+	registerMiniStateRoute(desktop)
 	// 远程串流/远控在跑时，"对捕获隐身"会让小地图在对方屏幕上彻底消失（本机屏可能看得见）。
 	// 这种情况默认退回实心面板：能看见 > 真透明。手工改 mini-window.json 的 capture 可覆盖。
 	go func() {

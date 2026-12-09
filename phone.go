@@ -236,6 +236,18 @@ func normPhoneName(s string) string {
 	b.Grow(len(s))
 	rs := []rune(s)
 	for i, r := range rs {
+		// OCR 把连字符认成汉字「一」：「CR-MK2突击型」→「CR一MK2突击型」。
+		// 只在它两边都是 ASCII 字母数字时才丢（「一」当汉字用的场合没有这种邻居）。
+		//
+		// 这段必须放在写汉字的分支**之前**：`一` 落在 0x4e00~0x9fff 里，先写进 builder
+		// 再 continue 是撤不回来的 —— 那正是「CR一MK2」归一不成「crmk2」的原因。
+		if r == '一' || r == '—' || r == '–' || r == '－' {
+			prevOK := i > 0 && isASCIIAlnum(rs[i-1])
+			nextOK := i+1 < len(rs) && isASCIIAlnum(rs[i+1])
+			if prevOK && nextOK {
+				continue
+			}
+		}
 		// 全角数字（０-９）先折成半角，否则「车载急救包 ２」里那个２会被整段滤掉，
 		// 归一化结果少一位，跟库里的名字永远对不上。
 		if d := digitValue(r); d >= 0 {
@@ -249,15 +261,6 @@ func normPhoneName(s string) string {
 			b.WriteRune(r)
 		case r == '·' || r == '・':
 			continue
-		}
-		// OCR 把连字符认成汉字「一」：「CR-MK2突击型」→「pr一mk2突击型」。
-		// 只在它两边都是 ASCII 字母数字时才丢（「一」当汉字用的场合没有这种邻居）。
-		if r == '一' || r == '—' || r == '–' || r == '－' {
-			prevOK := i > 0 && isASCIIAlnum(rs[i-1])
-			nextOK := i+1 < len(rs) && isASCIIAlnum(rs[i+1])
-			if prevOK && nextOK {
-				continue
-			}
 		}
 	}
 	return b.String()

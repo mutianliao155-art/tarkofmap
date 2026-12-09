@@ -119,8 +119,14 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 			for _, id := range state.IDs {
 				prevActive[id] = true
 			}
-			if body.IDs != nil || body.Done != nil {
+			// 只覆盖这次带过来的字段：IDs 与 Done 必须**各自**判 nil。
+			// 写成 `if body.IDs != nil || body.Done != nil` 然后双双赋值，等于
+			// 「发哪个都顺手清掉另一个」：只发 {ids:[...]} 时 body.Done 是 nil，
+			// filterTaskIDs(nil) 变成空数组，done 被清成 0（AGENTS.md 里那条契约就是这么破的）。
+			if body.IDs != nil {
 				state.IDs = filterTaskIDs(body.IDs)
+			}
+			if body.Done != nil {
 				state.Done = filterTaskIDs(body.Done)
 			}
 			if body.Story != nil {
