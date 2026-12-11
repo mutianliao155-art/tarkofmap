@@ -76,12 +76,7 @@ func saveShotMarksLocked() {
 	if err != nil {
 		return
 	}
-	path := shotMarksPath()
-	tmp := path + ".tmp"
-	if os.WriteFile(tmp, data, 0o644) != nil {
-		return
-	}
-	if os.Rename(tmp, path) == nil {
+	if writeFileAtomic(shotMarksPath(), data) == nil {
 		shotMarks.lastSave = time.Now()
 		shotMarks.dirty = false
 	}
@@ -187,12 +182,7 @@ func saveShotCleanConfig(cfg shotCleanConfig) error {
 	if err != nil {
 		return err
 	}
-	path := shotCleanPath()
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return writeFileAtomic(shotCleanPath(), data)
 }
 
 // shotFile 是截图目录里的一个 PNG。

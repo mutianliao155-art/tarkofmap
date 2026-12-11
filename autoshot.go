@@ -139,16 +139,11 @@ func loadAutoShotConfig() autoShotConfig {
 }
 
 func saveAutoShotConfig(cfg autoShotConfig) error {
-	path := autoShotPath()
 	data, err := json.Marshal(cfg)
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return writeFileAtomic(autoShotPath(), data)
 }
 
 // foregroundTTL 是「游戏在前台吗」的缓存寿命。

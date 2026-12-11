@@ -1,0 +1,37 @@
+# 塔科夫地图 · Gemini CLI 忽略规则
+# 语法同 .gitignore；分四组：大 JSON 词典 / 底图目录 / 历史归档 / 运行态目录
+
+# ── 1. 大 JSON 词典（体积大、只供生成器与运行时读取）──────────────
+items.json
+yx-tasks.json
+task-guides.json
+tasks.json
+loot.json
+yx-markers.json
+task-points.json
+task-steps.json
+yx-taskpoints.json
+spawns.json
+quest-locale.json
+yx-tree.json
+
+# ── 2. 底图目录 ────────────────────────────────────────────────
+maps/
+maps-official/
+
+# ── 3. 历史归档 ────────────────────────────────────────────────
+docs/releases/
+docs/archive/
+docs/history-*.md
+docs/v1.*.md
+
+# ── 4. 运行态目录（程序自己读写 / 构建缓存 / 临时工具）────────────
+voice/
+.build/
+.tools/
+webview2-*/
+*data/
+backup/
+item-icons/
+guide-images/
+_probe/

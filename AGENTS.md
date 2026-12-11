@@ -75,7 +75,7 @@ v1.0.4 修掉的三条**静默丢行**：
   数字变小说明丢件、变大要逐条核（`phoneLootRow.Text` 会带出认的那行原文）。
   未设 `TARKOV_PHONE_SHOT` 就 `t.Skip`（不再自动回落截图目录）；跑起来时先断「连续两遍行数/件数/名字序列一致」，
   再断命中件数 > 0，基线图另断 98/23。
-- **前端契约静态检查**：`python _probe/contract_check.py`（全 PASS 退出 0，不用起 exe）。
+- **前端契约静态检查**：`python tools/contract_check.py`（全 PASS 退出 0，不用起 exe）。
   它按 `app.js → app-route.js → app-mini.js → app-panels.js` 的加载顺序拼成一份再断言：
   `mergeNearSteps` 三处调用、`layoutPlaceLabel`/`centerViewOn` 各自唯一、`revealTaskCard` 不挂
   `pointerdown`、`/tasks-selected` 同时发 ids+done、`EXIT_SHORT_NAMES`、`.qpin/.exit/.kdoor` 的
