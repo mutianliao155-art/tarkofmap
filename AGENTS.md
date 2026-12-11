@@ -57,7 +57,7 @@ v1.0.4 修掉的三条**静默丢行**：
 3. `bestNameIn` 同距时先到先得，无编号短名字抢走带编号的行 → 改成同距挑**更长**的名字。
 
 `tasksync.go`：`pickTaskIDs` 只返回 **1 个** id（active 优先 → 未完成里等级最低 → 否则最低），杜绝「新起点」25/30/35/40 四段同时挂进行中。
-`app.js`：`pickTaskByName` 同规则；`pruneMissingTasks` 在本轮 `page>=3 && matches>=8` 时才把没再出现的取消勾选（防掉页误删）。
+`web/app.js`：`pickTaskByName` 同规则；`pruneMissingTasks` 在本轮 `page>=3 && matches>=8` 时才把没再出现的取消勾选（防掉页误删）。
 `taskscan_all.go`：每页滚 5 格；连续两页名字集合不变 → `finish("翻页没反应：把鼠标停到游戏里任务列表那一列上再点「全扫」")`。
 
 ## 验证手段
@@ -76,10 +76,10 @@ v1.0.4 修掉的三条**静默丢行**：
   未设 `TARKOV_PHONE_SHOT` 就 `t.Skip`（不再自动回落截图目录）；跑起来时先断「连续两遍行数/件数/名字序列一致」，
   再断命中件数 > 0，基线图另断 98/23。
 - **前端契约静态检查**：`python tools/contract_check.py`（全 PASS 退出 0，不用起 exe）。
-  它按 `app.js → app-route.js → app-mini.js → app-panels.js` 的加载顺序拼成一份再断言：
+  它按 `web/app.js → web/app-route.js → web/app-mini.js → web/app-panels.js` 的加载顺序拼成一份再断言：
   `mergeNearSteps` 三处调用、`layoutPlaceLabel`/`centerViewOn` 各自唯一、`revealTaskCard` 不挂
   `pointerdown`、`/tasks-selected` 同时发 ids+done、`EXIT_SHORT_NAMES`、`.qpin/.exit/.kdoor` 的
-  `scale(var(--inv,1))`、面板不自己滚、`phone.html` 只走 `__back()`。**改前端后先跑它再出包。**
+  `scale(var(--inv,1))`、面板不自己滚、`web/phone.html` 只走 `__back()`。**改前端后先跑它再出包。**
 
 ## 任务点位渲染契约（v1.2.43 起）
 
@@ -118,9 +118,9 @@ v1.0.4 修掉的三条**静默丢行**：
   `<path>`、官方 481 个；海关 146 对 506），坐标系相同但画法不同，IoU 会给出反向结论。
   实验室三层（`Lab-First/Second/Underground`）的 A..F 完全相同、共用一个 uv 坐标系，任何按图拉伸都会破层间对齐。
   要重做先跑 `_probe/official-svg/zonefit.html`（区块覆盖率）与 `zent.html`（区块质心到地形距离），不许下降。
-- **带 `--inv` 的标记要同构**：`app.css` 里 `.qpin` / `.exit` / `.kdoor` 三者都必须写
+- **带 `--inv` 的标记要同构**：`web/app.css` 里 `.qpin` / `.exit` / `.kdoor` 三者都必须写
   `translate(-50%,-50%) scale(var(--inv,1))`。少写 `scale` 就会随地图放大变成巨圆。
-- **静态资源改完必须重新出包**：`app.js` / `app.css` / `index.html` 都是 `//go:embed`
+- **静态资源改完必须重新出包**：`web/app.js` / `web/app.css` / `web/index.html` 都是 `//go:embed web/*`
   （`main.go` 顶部那组 `//go:embed` 清单），服务端只读 embed、不读磁盘，浏览器强刷也没用。判断新脚本有没有真的加载，
   看页面里某个新函数存不存在，别只看「刷新后好像变了」（本机没有 `node`，不能 `node --check`）。
 
@@ -197,7 +197,7 @@ v1.0.4 修掉的三条**静默丢行**：
 旧的 `GET /phone/scan` 已删，它只回上次抓图缓存、没人调）、
 `/phone/loot`（GET/POST，`add|del|clear|pack|unpack`）、`/phone/find?q=`、`/phone/open`（POST，adb 推到手机）
 
-**返回栈契约**：页面只暴露 `window.__back()`（true=已处理 / false=到底了），层级顺序写在 `phone.html` 的 `backLayer()`（放大图 → 任务详情 → 非本局 tab）。APK 的 `onBackPressed` 只负责转发，`'nojs'` 表示页面没这个函数（旧 exe）→ 退 WebView 历史。加新层只改 `backLayer()`。
+**返回栈契约**：页面只暴露 `window.__back()`（true=已处理 / false=到底了），层级顺序写在 `web/phone.html` 的 `backLayer()`（放大图 → 任务详情 → 非本局 tab）。APK 的 `onBackPressed` 只负责转发，`'nojs'` 表示页面没这个函数（旧 exe）→ 退 WebView 历史。加新层只改 `backLayer()`。
 
 核对命令（**旧的 `grep -o 'HandleFunc("/[^"]*"'` 只数得到 2 条 —— 大量路由是 `mux.Handle("/x", …)` 或 `mux.HandleFunc("POST /x", …)`，正则漏了 `Handle(` 与方法前缀**）：
 
@@ -289,7 +289,7 @@ Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
 - **撤离点是点位、不是长文字（v1.2.67 起）**：`#extracts` 的每个标签是 `.exit.pin`
   （17px 高、圆角胶囊），全名只在 `title` 里。
   `.pin` 不参与 `placeExitLabel` 的贴边夹取、也不进 `deconflictExitLabels`（叠在一起是真实地形重叠）。
-- **撤离点短名是人工表，不是算法（v1.2.69 起）**：`app.js` 的 `EXIT_SHORT_NAMES` 把
+- **撤离点短名是人工表，不是算法（v1.2.69 起）**：`web/app.js` 的 `EXIT_SHORT_NAMES` 把
   `extracts.json` 全部 **132 个唯一出口名**逐条映射到 1~4 字（少数英文名 6~8 字）短名，
   表里没有的新名字才走 `exitShortFallback()`（去括号 → 去「通往/前往」→ ≤4 字原样 →
   否则取类型词 → 否则前 3 字）。
@@ -301,8 +301,8 @@ Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
   唯一一组合法同图同名是灯塔的「通往海岸线的路（PMC）」与「通往海岸线的路」—— 同一出口的
   PMC/Scav 双记录，坐标差 0.02‰，两条都叫「海岸线」是对的。
   **改短名不要靠重启 exe 试**（会反复弹窗打断用户）：改 `_probe/exit_short.json` 后跑
-  `python _probe/exit_verify.py`（直接从 `app.js` 抠表、按图查撞名），
-  `_probe/fix_short*.py` 再把表写回 `app.js`，最后一次性出包。
+  `python _probe/exit_verify.py`（直接从 `web/app.js` 抠表、按图查撞名），
+  `_probe/fix_short*.py` 再把表写回 `web/app.js`，最后一次性出包。
 - `POST /tasks-selected` 要 **`ids` 和 `done` 一起发**：只发 `{ids:[...]}` 会把 done 清成 0（缺的字段被 `filterTaskIDs(nil)` 变成空数组）。
 - 改 `tasks-selected.json` 前先 `Stop-Process`，常驻进程内存里拿着旧状态，下一拍会覆盖回去。
 

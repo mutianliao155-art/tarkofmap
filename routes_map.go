@@ -210,7 +210,7 @@ func registerMapRoutes(mux *http.ServeMux, env *appEnv) {
 	})
 
 	mux.HandleFunc("/mini", func(w http.ResponseWriter, r *http.Request) {
-		page, err := assets.ReadFile("mini.html")
+		page, err := readWebAsset("mini.html")
 		if err != nil {
 			http.Error(w, "mini map unavailable", 404)
 			return

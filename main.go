@@ -22,8 +22,46 @@ import (
 // extracts.json 只在这里嵌一次：它走 /extracts.json 的白名单路由（loadLayerFile），
 // 根路径的 FileServer 永远轮不到它。以前两处都写，二进制里白躺 23 KB。
 //
-//go:embed maps/*.svg maps/*.png maps.json index.html app.css app.js app-route.js app-mini.js app-panels.js items-ui.js task-tree.js ui-shell.js mini.html phone.html manifest.webmanifest qr.js keys.json tasks.json taskgear.json story.json TarkovLocalMap.ico
+// 页面（HTML / CSS / JS / manifest）单独一份 embed，根是 web/；URL 仍然是 /app.js 这种，
+// 靠 handler() 里的 fs.Sub(webAssets, "web") + multiFS 把它们摊回根路径。
+//
+//go:embed web/*
+var webAssets embed.FS
+
+// 数据与底图：maps/ 下的 svg/png 加根目录几个 JSON 和图标，根路径 FileServer 也要服务它们。
+//
+//go:embed maps/*.svg maps/*.png maps.json keys.json tasks.json taskgear.json story.json TarkovLocalMap.ico
 var assets embed.FS
+
+// multiFS 把多个只读 fs 按顺序串成一份：Open 依次尝试，第一个成功的就是结果。
+//
+// 为什么需要它：根路径要同时命中 web/ 里的页面和 maps/、*.json 里的数据，而
+// http.FileServer 只吃一个 fs.FS。没有它就得把 13 个页面文件继续摊在根目录的 embed 清单里。
+type multiFS []fs.FS
+
+func (m multiFS) Open(name string) (fs.File, error) {
+	var lastErr error
+	for _, sub := range m {
+		if sub == nil {
+			continue
+		}
+		file, err := sub.Open(name)
+		if err == nil {
+			return file, nil
+		}
+		lastErr = err
+	}
+	if lastErr == nil {
+		return nil, fs.ErrNotExist
+	}
+	return nil, lastErr
+}
+
+// readWebAsset 读 web/ 下的单个页面文件：给不走根路径 FileServer 的那几条路由用
+// （/phone/ 的 manifest、/phone/ 的页面、/mini 的小地图页）。
+func readWebAsset(name string) ([]byte, error) {
+	return webAssets.ReadFile("web/" + name)
+}
 
 // task-steps.json / yx-taskpoints.json 不再嵌二进制：运行期没有任何代码读它们，
 // 只有 tools/gen_point_merge.py 在生成 task-points.json 时读磁盘原件。
@@ -559,7 +597,13 @@ func handler(folder, logs string, logConfigErr error, mobile bool) http.Handler 
 	registerPhoneRoutes(mux, env)
 	mux.Handle("/voice/", noCache(http.StripPrefix("/voice/",
 		http.FileServer(http.FS(voiceFSFolder())))))
-	mux.Handle("/", noCache(http.FileServer(http.FS(assets))))
+	// 根路径同时服务两套内容：web/（页面，摊到 /app.js 这种）与 assets（maps/、*.json、图标）。
+	// 顺序是先页面后数据；multiFS 逐个 Open，命中即返回。
+	subWeb, err := fs.Sub(webAssets, "web")
+	if err != nil {
+		log.Fatalf("web 资源目录缺失: %v", err)
+	}
+	mux.Handle("/", noCache(http.FileServer(http.FS(multiFS{subWeb, assets}))))
 	return mux
 }
 

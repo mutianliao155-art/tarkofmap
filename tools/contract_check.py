@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """塔科夫本地地图 · 前端核心契约静态检查（Batch 4.2c）。
 
-    python _probe/contract_check.py      # 全 PASS 退出 0；任一不满足打印 FAIL 并退出 1
+    python tools/contract_check.py      # 全 PASS 退出 0；任一不满足打印 FAIL 并退出 1
 
 为什么不用裸子串当判据：
   * `revealTaskCard` 的注释里本来就要写 pointerdown（解释为什么不许挂），
@@ -19,6 +19,8 @@ except Exception:
     pass
 
 ROOT = Path(__file__).resolve().parent.parent
+# 前端静态资源已迁到 web/（main.go 的 embed 目录），所有页面脚本/CSS/HTML 都在这里。
+WEB = ROOT / "web"
 fails = []
 
 
@@ -74,9 +76,9 @@ def main():
     # Batch 4.4b: front-end split into 4 in-order scripts; checks read the
     # concatenated load-order view so every assertion stays byte-exact.
     JS_PARTS = ["app.js", "app-route.js", "app-mini.js", "app-panels.js"]
-    js = "".join((ROOT / f).read_text(encoding="utf-8") for f in JS_PARTS)
-    css = (ROOT / "app.css").read_text(encoding="utf-8")
-    phone = (ROOT / "phone.html").read_text(encoding="utf-8")
+    js = "".join((WEB / f).read_text(encoding="utf-8") for f in JS_PARTS)
+    css = (WEB / "app.css").read_text(encoding="utf-8")
+    phone = (WEB / "phone.html").read_text(encoding="utf-8")
 
     # 1) 一个位置一个圈：三个调用点缺一就会「左边 16 个、图上 7 个」。
     for fn in ("renderDots", "countLayer", "taskShotsOnMap"):

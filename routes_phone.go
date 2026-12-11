@@ -332,7 +332,7 @@ func registerPhoneRoutes(mux *http.ServeMux, env *appEnv) {
 		// 清单文件必须和页面同源同目录：手机「添加到主屏幕」后按 standalone 打开，
 		// 就没有地址栏那一条了。
 		if r.URL.Path == "/phone/manifest.webmanifest" {
-			page, err := assets.ReadFile("manifest.webmanifest")
+			page, err := readWebAsset("manifest.webmanifest")
 			if err != nil {
 				http.Error(w, "manifest 缺失", 500)
 				return
@@ -358,7 +358,7 @@ func registerPhoneRoutes(mux *http.ServeMux, env *appEnv) {
 			http.NotFound(w, r)
 			return
 		}
-		page, err := assets.ReadFile("phone.html")
+		page, err := readWebAsset("phone.html")
 		if err != nil {
 			http.Error(w, "phone.html 缺失", 500)
 			return
