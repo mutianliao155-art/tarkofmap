@@ -1,0 +1,98 @@
+# 构建工具与产物（2.6GB，不进仓库）
+.build/
+.tools/
+
+# WebView2 运行时数据（每个实例几百 MB）
+webview2-data/
+webview2-mini-data/
+webview2-*/
+# 可选的运行期本地覆盖：一行固定版运行时目录（或 msedgewebview2.exe 全路径），
+# 用来把运行时指到 D:\TarkovWebView2Runtime 这类干净 ACL 分区，不进仓库。
+webview2-runtime.txt
+/*data/
+# 任何层级下的 EBWebView 都是 WebView2 的用户数据目录。
+# 这条兜住一种实际情况：路径编码出错时会在根目录下建出一个乱码名目录（内容只有一个 EBWebView/），
+# 它是纯运行态缓存、每次启动都可能重建，不该入库、也不该让 git status 一直挂着一个 `??`。
+*/EBWebView/
+
+# Python 残留（tools/*.py 跑完留下的字节码）
+__pycache__/
+*.pyc
+
+# 编译产物与历史备份
+*.exe
+*.exe~
+*.exe.prev
+*.exe.bak-*
+TarkovLocalMap
+
+# 进度与数据的滚动备份（每次自动写回都会产生一份）
+*.bak
+*.bak-*
+*.manual-*
+
+# 运行日志与临时文件
+app.log
+app.log.*
+app.prev*.log
+*.log
+*.tmp
+nohup.out
+.diagrun.log
+
+# 纯运行态与本机敏感配置：程序自行读写，不进版本
+mini-window.json
+gamma-state.json
+phone-token.txt
+url.txt
+screenshots-folder.txt
+last-map.json
+layers.json
+tasks-selected.json
+autoshot.json
+shotclean.json
+shotmarks.json
+hideout-levels.json
+quest-gen.json
+quest-sync.json
+phone-loot.json
+hotkeys.json
+
+# 火绒 HIPS 拦截兜底生成的临时清理脚本
+清理截图.bat
+purge.ps1
+purge.txt
+purge.result
+
+# 截图与素材（本机资料，不进仓库）
+dev/shots/
+dev/sources/
+dev/archive/
+dev/tmp/
+dev/reports/
+
+# 体积大的素材目录：可由 tools/ 下的脚本从原始数据重建，不跟着版本走
+#   item-icons/     ← tools/convert-yx-items.py 从 yx-helper 的 webp 转出来（4992 张 42MB）
+#   guide-images/   ← tools/fetch-eftarkov-guides.py 抓的攻略图（2084 张 24MB）
+item-icons/
+guide-images/
+
+# 历史 exe 备份（1GB 以上，每个 22MB）
+backup/
+# 手工起的调试产物副本（不是部署用的那个）
+tarkovmap.exe~
+tarkovmap_dbg.exe
+
+# 现场排查用的临时探针（进程快照、闪窗日志、稳定性轮询），不是源码
+_probe/
+
+# 编辑器/系统
+Thumbs.db
+desktop.ini
+.vscode/
+
+# 精简仓库：历史开发草稿与冗余快照（保留在本地磁盘，不入 Git）
+dev/
+docs/shots/
+docs/archive/
+maps-official/

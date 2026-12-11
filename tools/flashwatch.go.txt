@@ -1,0 +1,214 @@
+//go:build windows
+
+// FlashWatch：常驻抓「一闪而过的黑框/弹窗」。
+//
+// 设计要点（踩过的坑）：
+//  1. 不能在事件回调里起 powershell 查进程 —— 那本身又是一个新进程，
+//     会污染被观测对象，而且慢到进程已经退出了才查到（拿到 ppid=0）。
+//     改用 CreateToolhelp32Snapshot 读全表，纯内存查。
+//  2. 只在 EVENT_OBJECT_SHOW（0x8002）触发，过滤顶层 + 可见 + 有实际大小。
+//  3. 控制台类窗口打 ***CONSOLE*** 标记 —— 那就是用户说的"cmd 一闪"。
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+	"unsafe"
+)
+
+var (
+	user32                 = syscall.NewLazyDLL("user32.dll")
+	kernel32               = syscall.NewLazyDLL("kernel32.dll")
+	procSetWinEventHook    = user32.NewProc("SetWinEventHook")
+	procGetClassNameW      = user32.NewProc("GetClassNameW")
+	procGetWindowTextW     = user32.NewProc("GetWindowTextW")
+	procGetWndPid          = user32.NewProc("GetWindowThreadProcessId")
+	procGetWindowRect      = user32.NewProc("GetWindowRect")
+	procPeekMessageW       = user32.NewProc("PeekMessageW")
+	procTranslateMsg       = user32.NewProc("TranslateMessage")
+	procDispatchMsg        = user32.NewProc("DispatchMessageW")
+	procIsWindowVisible    = user32.NewProc("IsWindowVisible")
+	procGetAncestor        = user32.NewProc("GetAncestor")
+	procCreateToolhelp32   = kernel32.NewProc("CreateToolhelp32Snapshot")
+	procProcess32First     = kernel32.NewProc("Process32FirstW")
+	procProcess32Next      = kernel32.NewProc("Process32NextW")
+	procCloseHandleK32     = kernel32.NewProc("CloseHandle")
+)
+
+type winRect struct{ Left, Top, Right, Bottom int32 }
+
+type processEntry32 struct {
+	Size              uint32
+	CntUsage          uint32
+	ProcessID         uint32
+	DefaultHeapID     uintptr
+	ModuleID          uint32
+	CntThreads        uint32
+	ParentProcessID   uint32
+	PriClassBase      int32
+	Flags             uint32
+	ExeFile           [260]uint16
+}
+
+const th32csSnapProcess = 0x00000002
+
+// procTable 一次快照 → map[pid]{name, ppid}
+type procRow struct {
+	name string
+	ppid uint32
+}
+
+var (
+	tableMu  sync.Mutex
+	table    = map[uint32]procRow{}
+	known    = map[string]bool{
+		"explorer.exe": true, "chrome.exe": true, "msedge.exe": true,
+		"firefox.exe": true, "TarkovLocalMap.exe": true,
+		"DeepSeek Harness.exe": true, "niu.exe": true,
+		"Code.exe": true, "devenv.exe": true, "WindowsTerminal.exe": true,
+		"FlashWatch.exe": true,
+	}
+	logMu sync.Mutex
+	logF  *os.File
+)
+
+func logf(format string, a ...any) {
+	logMu.Lock()
+	defer logMu.Unlock()
+	fmt.Fprintf(logF, format+"\n", a...)
+	logF.Sync()
+}
+
+// refreshTable 重建进程全表（Toolhelp 快照，无子进程开销）。
+func refreshTable() {
+	snap, _, _ := procCreateToolhelp32.Call(th32csSnapProcess, 0)
+	if snap == 0 || snap == uintptr(syscall.InvalidHandle) {
+		return
+	}
+	defer procCloseHandleK32.Call(snap)
+	var e processEntry32
+	e.Size = uint32(unsafe.Sizeof(e))
+	next := map[uint32]procRow{}
+	ok, _, _ := procProcess32First.Call(snap, uintptr(unsafe.Pointer(&e)))
+	for ok != 0 {
+		next[e.ProcessID] = procRow{syscall.UTF16ToString(e.ExeFile[:]), e.ParentProcessID}
+		ok, _, _ = procProcess32Next.Call(snap, uintptr(unsafe.Pointer(&e)))
+	}
+	tableMu.Lock()
+	table = next
+	tableMu.Unlock()
+}
+
+func lookup(pid uint32) procRow {
+	tableMu.Lock()
+	r, ok := table[pid]
+	tableMu.Unlock()
+	if ok {
+		return r
+	}
+	refreshTable()
+	tableMu.Lock()
+	r = table[pid]
+	tableMu.Unlock()
+	return r
+}
+
+func main() {
+	b,_:=os.Create(os.Getenv("TEMP")+`\fw-boot.txt`); if b!=nil{fmt.Fprintf(b,"boot cwd=%v\n", mustWd()); b.Sync(); b.Close()}
+	dir := os.Getenv("FLASHWATCH_DIR")
+	if dir == "" {
+		if la := os.Getenv("LOCALAPPDATA"); la != "" {
+			dir = filepath.Join(la, "FlashWatch")
+		} else if exe, err := os.Executable(); err == nil {
+			dir = filepath.Dir(exe)
+		} else {
+			dir = "."
+		}
+	}
+	os.MkdirAll(dir, 0o755)
+	name := filepath.Join(dir, "flash-"+time.Now().Format("20060102")+".log")
+	f, err := os.OpenFile(name, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		// 打不开日志别装死：写一个错误文件，否则"立刻退出"看起来像程序坏了
+		errPath := filepath.Join(os.TempDir(), "flashwatch-error.txt")
+		ef, _ := os.Create(errPath)
+		if ef != nil {
+			fmt.Fprintf(ef, "open log %q failed: %v\n", name, err)
+			ef.Close()
+		}
+		return
+	}
+	logF = f
+	defer f.Close()
+	refreshTable()
+	logf("=== FlashWatch start %s (pids=%d) ===", time.Now().Format("15:04:05"), len(table))
+	logf("# 顶层 + 可见 + ≥120x80 的窗口显示事件；***CONSOLE*** = 控制台黑框")
+
+	cb := syscall.NewCallback(func(h, event, hwnd, idObject, idChild, thread, ms uintptr) uintptr {
+		root, _, _ := procGetAncestor.Call(hwnd, 2) // GA_ROOT
+		if root != hwnd {
+			return 0
+		}
+		if v, _, _ := procIsWindowVisible.Call(hwnd); v == 0 {
+			return 0
+		}
+		var r winRect
+		procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&r)))
+		w, hh := int(r.Right-r.Left), int(r.Bottom-r.Top)
+		if w < 120 || hh < 80 {
+			return 0
+		}
+		var pid uint32
+		procGetWndPid.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+		var cls [128]uint16
+		n, _, _ := procGetClassNameW.Call(hwnd, uintptr(unsafe.Pointer(&cls[0])), 128)
+		var title [160]uint16
+		m, _, _ := procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&title[0])), 160)
+		cname := syscall.UTF16ToString(cls[:n])
+		ttl := syscall.UTF16ToString(title[:m])
+
+		row := lookup(pid)
+		parent := lookup(row.ppid)
+		tag := ""
+		lc := strings.ToLower(row.name)
+		if strings.Contains(cname, "Console") || lc == "cmd.exe" || lc == "powershell.exe" ||
+			lc == "conhost.exe" || lc == "wscript.exe" || lc == "cscript.exe" {
+			tag = " ***CONSOLE***"
+		}
+		k := "0"
+		if known[row.name] {
+			k = "1"
+		}
+		logf("%s pid=%d %s <- %d %s | cls=%s title=[%s] %dx%d @%d,%d known=%s%s",
+			time.Now().Format("15:04:05.000"), pid, row.name, row.ppid, parent.name,
+			cname, ttl, w, hh, r.Left, r.Top, k, tag)
+		return 0
+	})
+	procSetWinEventHook.Call(0x8002, 0x8002, 0, cb, 0, 0, 2) // WINEVENT_OUTOFCONTEXT
+
+	// 后台每 5 秒刷新进程表，保证 proc 名字查得到
+	go func() {
+		for {
+			time.Sleep(5 * time.Second)
+			refreshTable()
+		}
+	}()
+
+	var msg [64]byte
+	for {
+		ok, _, _ := procPeekMessageW.Call(uintptr(unsafe.Pointer(&msg[0])), 0, 0, 0, 1)
+		if ok == 0 {
+			time.Sleep(15 * time.Millisecond)
+			continue
+		}
+		procTranslateMsg.Call(uintptr(unsafe.Pointer(&msg[0])))
+		procDispatchMsg.Call(uintptr(unsafe.Pointer(&msg[0])))
+	}
+}
+
+func mustWd() string { d, err := os.Getwd(); if err != nil { return "ERR:" + err.Error() }; return d }

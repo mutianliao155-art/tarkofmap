@@ -1,0 +1,312 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>塔科夫小地图</title>
+<link rel="icon" href="/TarkovLocalMap.ico">
+<link rel="apple-touch-icon" href="/TarkovLocalMap.ico">
+<style>
+:root{color-scheme:dark}
+/* 逐像素真透明：WebView2 走视觉托管（DirectComposition，见 ui_windows.go 的 Composition:true），
+   页面里 alpha=0 的像素由合成层直接透出背后的游戏画面 —— 0 延迟、0 截屏、录屏里也正常可见。
+   所以 html/body/#wrap/#inner/#frame 一律 background:transparent：
+   底板浓淡交给 iframe 里那份 app.css 的 --panel-alpha / --fill-alpha，
+   只有 #title（22px）与 #bar（27px）保持实色 #0B1418，永远 100% 不透明。 */
+html,body{margin:0;height:100%;background:transparent;overflow:hidden;font:12px/1.4 system-ui,sans-serif;color:#dff2f6;-webkit-user-select:none;user-select:none}
+/* 地图区 = 一个 iframe，里面就是主界面那份 index.html（?mini=1）。
+   22px 标题条与 27px 底栏的高度是 Go 侧写死的（miniTitleCSS / miniToolbarClient），不要改。 */
+#wrap{position:absolute;left:0;right:0;top:22px;bottom:27px;overflow:hidden;cursor:inherit;touch-action:none;background:transparent}
+#wrap.dragging{cursor:grabbing}
+/* 这里**不**给 #inner 乘 opacity、也不铺底色：透明是逐像素的，
+   整块乘 opacity 等于把楼体、墙体、房间号一起糊成一团灰。 */
+#inner{position:absolute;left:0;top:0;right:0;bottom:0;border-radius:8px;overflow:hidden;background:transparent}
+#frame{display:block;width:100%;height:100%;border:0;border-radius:8px;background:transparent;color-scheme:dark;pointer-events:auto}
+#hint{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);font-size:12.5px;color:#a9c3ca;text-align:center;pointer-events:none;max-width:86%;line-height:1.6;background:rgba(10,20,24,.72);border-radius:6px;padding:2px 8px}
+/* 工具栏自己做底板：整页是透明的，这里不画底色按钮会飘在游戏画面上。
+   底色必须是实色：底栏是操作区，跟着地图一起变淡就点不清按钮了，
+   所以这一条不参与浓淡调整，永远 100% 不透明。 */
+#bar{position:absolute;left:0;right:0;bottom:0;height:27px;box-sizing:border-box;display:flex;align-items:center;justify-content:space-between;gap:4px;padding:0 5px;overflow:hidden;background:#0B1418;border-top:1px solid #2C4A54;border-radius:0 0 8px 8px}
+/* 顶部标题条：拖动抓手 + 当前地图名，同样实色不透明。
+   它是窗口唯一可靠的拖动点，一淡下去用户就找不到该往哪儿按了。 */
+#title{position:absolute;left:0;right:0;top:0;height:22px;box-sizing:border-box;display:flex;align-items:center;gap:4px;padding:0 6px;overflow:hidden;background:#0B1418;border-bottom:1px solid #2C4A54;border-radius:8px 8px 0 0;cursor:grab;touch-action:none}
+#title.dragging{cursor:grabbing}
+#title .name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;color:#cfe2e6;font-weight:600}
+#title .pos{flex:0 0 auto;font-size:10.5px;color:#f0a63c;padding:0 4px;border-radius:4px;background:#2a1f12;display:none}
+#title .pos.on{display:inline-block}
+#title .floor{flex:0 0 auto;font-size:10.5px;color:#8fadb5;padding:0 4px;border-radius:4px;background:#16262E}
+/* 底栏不再放文字（会被挤成「· 没…」），状态改到标题条右侧的 #titlePos */
+#bar button{font:11px system-ui,sans-serif;line-height:1;padding:2px 5px;flex:0 0 auto;border-radius:5px;border:1px solid #33505a;background:#122229;color:#cfe2e6;cursor:pointer}
+#bar button:hover{background:#1b323b}
+#bar button.on{background:#2b5f34;border-color:#46a05a;color:#e8ffec}
+#bar input[type=range]{width:46px;height:14px;flex:0 0 auto;accent-color:#46a05a;cursor:pointer}
+</style>
+</head>
+<body>
+<div id="title"><span class="name" id="titleName">小地图</span><span class="floor" id="titleFloor"></span><span class="pos" id="titlePos"></span></div>
+<div id="wrap"><div id="inner"><iframe id="frame" src="index.html?mini=1" scrolling="no" title="地图"></iframe></div></div>
+<p id="hint">等待战局…</p>
+<div id="bar"><button type="button" id="layertasks" class="on" title="任务点（只显示「进行中」的任务）">任务</button><button type="button" id="layerloot" class="on" title="物资点（资源箱、藏匿桶与草盖）">物资</button><button type="button" id="pierce" class="on" title="鼠标穿透：开着时这扇小窗把鼠标漏给游戏。要操作它：鼠标移到窗口底部这一排按钮上就能点，移到顶部标题栏就能拖走，回到地图区继续穿透。快捷键 Ctrl+Alt+M 切换">穿透</button><input type="range" id="opacity" min="0" max="100" step="1" value="92" title="小地图填充不透明度：0% = 只剩墙线/道路/文字/任务圈的线框，100% = 实心底板。标题栏与底栏永远不透明"><button type="button" id="zin" title="放大">＋</button><button type="button" id="zout" title="缩小">－</button><button type="button" id="zreset" title="复位（双击地图同样可以）">复位</button><button type="button" id="resetpos" title="把小地图窗口摆回主屏右上角（拖丢了或跑到副屏时用）">位置</button><button type="button" id="follow" class="on" title="放大时把红色箭头留在画面中央">跟随</button><button type="button" id="routebtn" title="让主页面算一条到任务点/最近撤离点的路线，小地图上画出这条线">连线</button></div>
+<script>
+(function () {
+  'use strict';
+  // 这一版小地图不再自己画图：地图区是一个 iframe，装的就是主界面那份 index.html?mini=1，
+  // 底图、图层、任务多边形、路线、红色箭头全部复用同一套渲染 —— 两边显示必然完全一致。
+  // 这里只留窗口这层壳：拖动、缩放、跟随、图层、不透明度、穿透，全部转成 postMessage 发给 iframe。
+  var wrap = document.querySelector('#wrap');
+  var inner = document.querySelector('#inner');
+  var frame = document.querySelector('#frame');
+  // iframe 地址每次开窗都带一个时间戳：WebView2 的磁盘缓存是跨进程持久的，
+  // 换了 exe 之后小窗很可能还在跑上一版的 app.js（症状：底栏文字、图层开关跟主界面不一致）。
+  // 这里强制重新拉一次，代价只是开窗多几毫秒。注意必须先取到 frame 再改 src。
+  if (frame && frame.getAttribute('src')) frame.src = frame.getAttribute('src') + '&t=' + Date.now();
+  var titleBar = document.querySelector('#title');
+  var titleName = document.querySelector('#titleName');
+  var titleFloor = document.querySelector('#titleFloor');
+  var hint = document.querySelector('#hint');
+  var titlePos = document.querySelector('#titlePos');
+  var followBtn = document.querySelector('#follow');
+  var routeBtn = document.querySelector('#routebtn');
+  var pierceBtn = document.querySelector('#pierce');
+  var opacityInput = document.querySelector('#opacity');
+  var layerTasksBtn = document.querySelector('#layertasks');
+  var layerLootBtn = document.querySelector('#layerloot');
+
+  var follow = true;
+  // 重载后"再喊一次居中"的定时器。收到 iframe 的第一帧状态就立刻停（见 message 处理），
+  // 否则 250ms 连发会把用户自己拖动的视口一遍遍拽回去 —— 表现就是"载入后 10 秒拖不动"。
+  var refreshIv = 0;
+  var last = { title: '', name: '', floor: '', map: '', hasMap: false, hasPos: false, stale: false, status: '',
+               layers: { tasks: true, loot: true }, route: false };
+
+  function send(cmd, extra) {
+    var m = { type: 'tarkov-mini-cmd', cmd: cmd };
+    if (extra) { for (var k in extra) { if (Object.prototype.hasOwnProperty.call(extra, k)) m[k] = extra[k]; } }
+    try { if (frame.contentWindow) frame.contentWindow.postMessage(m, '*'); } catch (e) {}
+  }
+
+  // 标题条拖动：页面自己算位移，交给主进程 SetWindowPos。
+  //
+  // 以前这里只切光标样式，指望 mini_window.go 的 miniHitTest 对标题条回 HTCAPTION
+  // 让系统接管 —— 实测根本收不到：无边框窗口 (WS_POPUP) 的客户区被 WebView2 子窗
+  // 盖满，WM_NCHITTEST 轮不到父窗口回答，按住标题条怎么拖窗口都不动。
+  // 所以改成页面按屏幕坐标算 delta，POST /mini-window/nudge，主进程 PostMessage
+  // wmMiniDrag 到窗口里执行 SetWindowPos。屏幕坐标是 CSS 像素，要乘 DPR 才是窗口像素。
+  function nudgeWindow(dx, dy) {
+    try {
+      fetch('/mini-window/nudge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dx: Math.round(dx), dy: Math.round(dy) })
+      });
+    } catch (e) {}
+  }
+  var titleDrag = null;
+  titleBar.addEventListener('pointerdown', function (e) {
+    if (e.button !== 0) return;
+    titleDrag = { x: e.screenX, y: e.screenY };
+    titleBar.classList.add('dragging');
+    try { titleBar.setPointerCapture(e.pointerId); } catch (err) {}
+    e.preventDefault();
+  });
+  titleBar.addEventListener('pointermove', function (e) {
+    if (!titleDrag) return;
+    var rawX = e.screenX - titleDrag.x, rawY = e.screenY - titleDrag.y;
+    if (!rawX && !rawY) return;
+    titleDrag.x = e.screenX;
+    titleDrag.y = e.screenY;
+    var k = window.devicePixelRatio || 1;
+    // 只发一次请求让窗口跟上：背景抓帧那条路已停用，不再需要"先平移缓存帧"的补偿，
+    // 画面由 DWM 直接合成，窗口一动屏幕上的内容就是对的（没有拖影可补）。
+    nudgeWindow(rawX * k, rawY * k);
+  });
+  function endTitleDrag() {
+    titleDrag = null;
+    titleBar.classList.remove('dragging');
+  }
+  titleBar.addEventListener('pointerup', endTitleDrag);
+  titleBar.addEventListener('pointercancel', endTitleDrag);
+
+  // 缩放四键：真正的缩放发生在 iframe 里（同一份 view/zoomAt），这里只发指令。
+  document.querySelector('#zin').addEventListener('click', function () { send('zoomIn'); });
+  document.querySelector('#zout').addEventListener('click', function () { send('zoomOut'); });
+  document.querySelector('#zreset').addEventListener('click', function () {
+    follow = true;
+    followBtn.classList.add('on');
+    send('reset');
+  });
+  var resetPosBtn = document.querySelector('#resetpos');
+  if (resetPosBtn) resetPosBtn.addEventListener('click', function () {
+    // 拖丢了 / 跑到副屏去了：请主进程把小窗摆回主屏右上角，顺带写进状态文件。
+    fetch('mini-window/reset-position', {method: 'POST', cache: 'no-store'}).catch(function () {});
+  });
+  followBtn.addEventListener('click', function () {
+    follow = !follow;
+    followBtn.classList.toggle('on', follow);
+    send('follow', { on: follow });
+  });
+  layerTasksBtn.addEventListener('click', function () {
+    last.layers.tasks = !last.layers.tasks;
+    paintLayers();
+    send('layer', { name: 'tasks', on: last.layers.tasks });
+  });
+  layerLootBtn.addEventListener('click', function () {
+    last.layers.loot = !last.layers.loot;
+    paintLayers();
+    send('layer', { name: 'loot', on: last.layers.loot });
+  });
+  routeBtn.addEventListener('click', function () {
+    var on = !last.route;
+    last.route = on;
+    paintRouteBtn();
+    send('route', { on: on });
+  });
+
+  function paintLayers() {
+    layerTasksBtn.classList.toggle('on', !!last.layers.tasks);
+    layerLootBtn.classList.toggle('on', !!last.layers.loot);
+  }
+  function paintRouteBtn() {
+    routeBtn.classList.toggle('on', !!last.route);
+  }
+
+  // 不透明度与鼠标穿透：真正的浓淡发生在 iframe 里，窗口本身是逐像素透明的。
+  //   - 透明度：--panel-alpha（底板 rgba）+ --fill-alpha（底图 SVG 的 fill-opacity），
+  //     都跟着滑块走；墙线/道路（stroke）、房间号/地名（<text>）、任务圈、撤离点、
+  //     红箭头、路线、标题栏、底栏恒定 100% 不透明 —— 0% 时就是一张线框透视地图。
+  //   - 穿透：WS_EX_TRANSPARENT，主进程是唯一写者，这里只把用户的选择 POST 过去。
+  // 穿透开着时这扇窗收不到鼠标，所以留了 Ctrl+Alt+M 这条键盘出口（Go 侧轮询，见 mini_window.go）。
+  var winState = { opacity: 0.92, clickThrough: true };
+
+  // 滑块值 → iframe 里的两个系数。底板与楼体填充吃同一个值，
+  // 所以拖到 0% 时两者一起全透、拖到 100% 时一起变实心，线框始终压在上面。
+  function alphaParts(a) {
+    var v = Math.max(0, Math.min(1, Number(a)));
+    if (!isFinite(v)) v = 1;
+    return { panel: v, fill: v };
+  }
+
+  function paintWinState() {
+    if (pierceBtn) {
+      pierceBtn.classList.toggle('on', winState.clickThrough);
+      pierceBtn.textContent = winState.clickThrough ? '穿透' : '可点';
+    }
+    // 下限 0：允许拖到 0%（纯线框透视）。
+    var a = Math.max(0, Math.min(1, winState.opacity));
+    var parts = alphaParts(a);
+    // 面板浓淡走 CSS 变量，不写内联 style —— 主题/圆角这些还在样式表里。
+    document.documentElement.style.setProperty('--panel-alpha', parts.panel.toFixed(3));
+    // iframe 是独立文档，上面的变量它读不到；把两个值发过去，由 app.js 的 'alpha' 分支落到那边的
+    // documentElement 上（那边的 app.css 才写 fill-opacity 规则）。
+    send('alpha', { panel: parts.panel, fill: parts.fill });
+    if (opacityInput && document.activeElement !== opacityInput) {
+      opacityInput.value = String(Math.round(a * 100));
+    }
+  }
+
+  function takeWinState(st) {
+    if (st && typeof st.opacity === 'number') {
+      winState = { opacity: st.opacity, clickThrough: !!st.clickThrough };
+      paintWinState();
+    }
+  }
+
+  function postWinState(patch) {
+    fetch('mini/state', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch)
+    }).then(function (res) { return res.ok ? res.json() : null; })
+      .then(takeWinState)
+      .catch(function () {});
+  }
+
+  function loadWinState() {
+    fetch('mini/state', { cache: 'no-store' })
+      .then(function (res) { return res.ok ? res.json() : null; })
+      .then(takeWinState)
+      .catch(function () {});
+  }
+
+  if (pierceBtn) pierceBtn.addEventListener('click', function () {
+    postWinState({ clickThrough: !winState.clickThrough });
+  });
+  if (opacityInput) {
+    opacityInput.addEventListener('input', function () {
+      winState.opacity = Number(opacityInput.value) / 100;
+      paintWinState();
+    });
+    opacityInput.addEventListener('change', function () {
+      postWinState({ opacity: Number(opacityInput.value) / 100 });
+    });
+  }
+
+  // iframe 里的主页面每 700ms 报一次自己的状态（地图名、楼层、有没有位置、图层、路线开关），
+  // 这里照着更新标题条和按钮，保证外壳显示的和地图里发生的永远是同一件事。
+  window.addEventListener('message', function (ev) {
+    if (ev.source !== frame.contentWindow) return;
+    var d = ev.data;
+    if (!d || d.type !== 'tarkov-mini-state') return;
+    // 第一帧状态到了 = iframe 里的地图已经画好，重试定时器到此为止。
+    // 但**先补发一次** refresh 再停：间隔的第一发要 250ms 后才到，而这一帧状态通常
+    // 几毫秒就来了 —— 直接清表就会一次居中都没做（那正是当初加这串 refresh 的原因）。
+    if (refreshIv) {
+      send('refresh');
+      clearInterval(refreshIv);
+      refreshIv = 0;
+    }
+    last.title = d.title || '';
+    last.name = d.name || '';
+    last.floor = d.floor || '';
+    last.map = d.map || '';
+    last.hasMap = !!d.hasMap;
+    last.status = d.status || '';
+    last.hasPos = !!d.hasPos;
+    last.stale = !!d.stale;
+    last.route = !!d.routeOn;
+    if (d.layers) last.layers = { tasks: !!d.layers.tasks, loot: !!d.layers.loot };
+    titleName.textContent = last.title + (last.name ? ' · ' + last.name : '');
+    titleFloor.textContent = last.floor || '';
+    titleFloor.style.display = last.floor ? '' : 'none';
+    // 底栏那行字跟主页面 #status 一致：等战局 / 上一局 / 当前战局，都在这一句里。
+    // 「没有定位 / 定位过期」放到标题条右侧的小徽章里：底栏那 11 个按钮更值钱，
+    // 挤一个会被截断成「· 没…」的字符串没有意义。
+    if (last.status) {
+      titlePos.textContent = last.status.replace(/^[·\s]+/, '');
+      titlePos.classList.add('on');
+    } else {
+      titlePos.textContent = '';
+      titlePos.classList.remove('on');
+    }
+    hint.hidden = !!last.hasMap;
+    paintLayers();
+    paintRouteBtn();
+  });
+
+  // iframe 每次（重新）加载完都要重新握一次手：它不知道外面还有个壳。
+  frame.addEventListener('load', function () {
+    send('follow', { on: follow });
+    // 浓淡也要重发：新文档的 --panel-alpha/--fill-alpha 是空的（默认 1），
+    // 不补这一下，重载后地图会先实心一瞬再被下一次 paintWinState 压回去。
+    var partsA = alphaParts(Math.max(0, Math.min(1, winState.opacity)));
+    send('alpha', { panel: partsA.panel, fill: partsA.fill });
+    // 重载后要重新居中一次。旧写法是 250ms × 40 次（10 秒）无脑连发：
+    // 每一下 refresh 都会把视口拽回箭头中心，于是这 10 秒里用户根本拖不动小地图。
+    // 现在收到第一帧状态就停（上面 message 处理里 clearInterval），
+    // 上限也从 40 次（10 秒）收紧到 12 次（3 秒）兜底 —— 万一 iframe 一直没报状态，
+    // 3 秒后也一定放手。
+    if (refreshIv) clearInterval(refreshIv);
+    var t = 0;
+    refreshIv = setInterval(function () {
+      send('refresh');
+      if (++t >= 12) { clearInterval(refreshIv); refreshIv = 0; }
+    }, 250);
+  });
+
+  paintWinState();
+  loadWinState();
+  setInterval(loadWinState, 4000);
+})();
+</script>
+</body>
+</html>

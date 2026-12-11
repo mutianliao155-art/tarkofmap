@@ -1,0 +1,1150 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0d1114">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="mobile-web-app-capable" content="yes">
+<title>行动面板</title>
+<style>
+  :root {
+    --bg: #0d1114;
+    --panel: #151b20;
+    --panel2: #1b2229;
+    --line: #263038;
+    --text: #e6edf3;
+    --dim: #8d9aa5;
+    --hand: #ff5a5f;
+    --keep: #4ade80;
+    --drop: #8d9aa5;
+    --accent: #f0b429;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+    font-size: 16px; line-height: 1.45;
+    -webkit-text-size-adjust: 100%;
+    overscroll-behavior-y: contain;
+  }
+  body { padding-bottom: calc(64px + env(safe-area-inset-bottom)); }
+  header {
+    position: sticky; top: 0; z-index: 20;
+    background: rgba(13,17,20,.94); backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--line);
+    padding: calc(8px + env(safe-area-inset-top)) 12px 8px;
+  }
+  .hrow { display: flex; align-items: center; gap: 8px; }
+  .mapname { font-size: 17px; font-weight: 700; letter-spacing: .5px; }
+  .raid { font-size: 12px; color: var(--dim); margin-top: 2px; }
+  .spacer { flex: 1; }
+  .pill {
+    font-size: 12px; padding: 3px 9px; border-radius: 999px;
+    background: var(--panel2); color: var(--dim); border: 1px solid var(--line);
+  }
+  .pill.live { color: #ffd9a0; border-color: #4a3a1a; background: #241c0d; }
+  button { font-family: inherit; font-size: 15px; color: var(--text); border: 0; background: none; }
+  .btn {
+    background: var(--panel2); border: 1px solid var(--line); border-radius: 10px;
+    padding: 10px 14px; min-height: 44px; font-weight: 600;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    touch-action: manipulation;
+  }
+  .btn:active { transform: scale(.97); }
+  .btn.primary { background: #2b2415; border-color: #5a4a20; color: #ffd9a0; }
+  .btn.go { background: #16321f; border-color: #2f6b41; color: #b6f0c6; }
+  .btn.sm { min-height: 34px; padding: 6px 10px; font-size: 13px; border-radius: 8px; }
+  /* 游戏没在前台：只弱化提示，不禁用（猜错时用户仍然可以点） */
+  .btn.fg-off { opacity: .6; }
+  main { padding: 12px 12px 20px; }
+  section { margin-bottom: 18px; }
+  .sec-title {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 13px; color: var(--dim); letter-spacing: 1px; margin: 0 0 8px 2px;
+  }
+  .sec-title b { color: var(--text); font-size: 14px; letter-spacing: 0; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+  .row { display: flex; align-items: center; gap: 10px; padding: 12px; border-bottom: 1px solid var(--line); }
+  img.ico { width: 34px; height: 34px; border-radius: 6px; object-fit: contain; background: rgba(255,255,255,.04); flex: none; }
+  .row:last-child { border-bottom: 0; }
+  .row.tap:active { background: var(--panel2); }
+  /* 短条目用流式小块，不占整行 */
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; padding: 10px; }
+  .chip {
+    display: flex; align-items: center; gap: 6px; padding: 5px 8px 5px 6px;
+    background: var(--panel2); border: 1px solid var(--line); border-radius: 10px;
+    max-width: 100%; min-height: 40px;
+  }
+  .chip:active { border-color: #3a4650; }
+  .chip img { width: 24px; height: 24px; border-radius: 5px; object-fit: contain; background: rgba(255,255,255,.04); flex: none; }
+  .chip .nm2 { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 42vw; }
+  .chip .cnt { font-size: 13px; color: var(--text); opacity: .85; flex: none; }
+  .chip.done { opacity: .45; }
+  .chip.done .nm2 { text-decoration: line-through; }
+  .chip .btn.plus { min-height: 28px; padding: 2px 8px; font-size: 15px; border-radius: 8px; margin-left: 2px; }
+  .grow { flex: 1; min-width: 0; }
+  .nm { font-size: 16px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .nm.done { color: var(--dim); text-decoration: line-through; }
+  .sub { font-size: 12px; color: var(--dim); margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tag {
+    font-size: 11px; padding: 2px 7px; border-radius: 6px; white-space: nowrap;
+    background: var(--panel2); border: 1px solid var(--line); color: var(--dim);
+  }
+  .tag.fir { color: #ffd9a0; border-color: #5a4a20; background: #241c0d; }
+  .tag.hand { color: var(--hand); border-color: #5a2124; background: #2a1416; }
+  .tag.keep { color: var(--keep); border-color: #22543a; background: #12251a; }
+  .tag.drop { color: var(--drop); }
+  .check {
+    width: 26px; height: 26px; border-radius: 8px; border: 1.5px solid var(--line);
+    display: flex; align-items: center; justify-content: center; font-size: 15px; color: transparent;
+    flex: 0 0 auto;
+  }
+  .check.on { background: #16321f; border-color: #2f6b41; color: #b6f0c6; }
+  .trow {
+    display: flex; align-items: center; gap: 8px; padding: 11px 12px;
+    border-bottom: 1px solid var(--line);
+  }
+  .trow:last-child { border-bottom: 0; }
+  .trow:active { background: var(--panel2); }
+  .trow .tnm { font-size: 15px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; }
+  .trow .tmeta { font-size: 12px; color: var(--dim); margin-left: auto; white-space: nowrap; flex: none; }
+  .empty { padding: 22px 12px; text-align: center; color: var(--dim); font-size: 14px; }
+  .card.isempty { background: transparent; border-color: transparent; }
+  .card.isempty .empty { padding: 4px 2px 8px; text-align: left; font-size: 13px; opacity: .7; }
+  /* 该捡：分类筛选 */
+  .picktabs { display: flex; gap: 6px; padding: 0 2px 8px; overflow-x: auto; }
+  .ptab {
+    flex: none; font-size: 13px; padding: 5px 11px; border-radius: 999px;
+    background: var(--panel2); border: 1px solid var(--line); color: var(--dim);
+  }
+  .ptab.on { background: #2b2415; border-color: #5a4a20; color: #ffd9a0; }
+  .pgroup { flex: 0 0 100%; font-size: 12px; color: var(--dim); padding: 10px 4px 2px; letter-spacing: .5px; }
+  /* 该捡折叠：>12 件默认只铺前 12 件，展开按钮贴卡片底部，细边框不抢视觉 */
+  .pickmore {
+    width: calc(100% - 20px); margin: 0 10px 10px; min-height: 34px; padding: 6px 10px;
+    font-size: 13px; color: var(--dim); background: transparent;
+    border: 1px dashed var(--line); border-radius: 8px;
+  }
+  /* 任务 */
+  .task-head { display: flex; align-items: baseline; gap: 8px; }
+  .task-head .nm { font-size: 16px; }
+  .detail {
+    position: fixed; inset: 0; z-index: 40; background: var(--bg);
+    overflow-y: auto; -webkit-overflow-scrolling: touch;
+    padding-bottom: calc(20px + env(safe-area-inset-bottom));
+    display: none;
+  }
+  .detail.show { display: block; }
+  .detail header { position: sticky; }
+  .goal { padding: 10px 12px; border-bottom: 1px solid var(--line); }
+  .goal .t { font-size: 15px; }
+  .goal .tip { font-size: 13px; color: var(--dim); margin-top: 4px; }
+  .shots { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; padding: 10px 12px; }
+  /* 目标下的图跟着目标走：一列铺满，缩略图这么小的字手机上根本看不清 */
+  .goal .shots { grid-template-columns: 1fr; padding: 8px 0 0; }
+  .shots img { width: 100%; border-radius: 10px; border: 1px solid var(--line); background: #000; cursor: zoom-in; }
+  /* 点图全屏看：手机上攻略图字很小，必须能局部放大。
+     双击 1x↔2.5x、双指捏合 1x~4x、放大后单指拖动；手势自己实现，
+     所以 touch-action:none 挡掉浏览器自带的页面级双击放大与滚动。 */
+  #zoom {
+    position: fixed; inset: 0; z-index: 90; background: #000; display: none;
+    overflow: hidden; touch-action: none;
+    -webkit-user-select: none; user-select: none;
+  }
+  #zoom.on { display: block; }
+  #zoom img {
+    position: absolute; left: 50%; top: 50%; max-width: 100%; max-height: 100%;
+    object-fit: contain; transform: translate(-50%, -50%); transform-origin: 50% 50%;
+    will-change: transform; -webkit-user-drag: none; cursor: zoom-in;
+  }
+  /* 过渡只在双击切换时挂上：拖拽/捏合期间有 transition 会跟手滞后 */
+  #zoom img.anim { transition: transform .18s ease-out; }
+  #zoom.zoomed img { cursor: grab; }
+  /* 手势提示：贴底，不拦点击（放大后照样能拖图），纯提示 */
+  #zoom .zhint {
+    position: fixed; left: 50%; transform: translateX(-50%);
+    bottom: calc(16px + env(safe-area-inset-bottom)); z-index: 91;
+    max-width: 86vw; padding: 6px 12px; border-radius: 999px;
+    background: rgba(30,36,40,.72); border: 1px solid var(--line); color: var(--text);
+    font-size: 12px; line-height: 1.3; text-align: center;
+    pointer-events: none; opacity: .78;
+  }
+  #zoom .zclose { position: fixed; right: 14px; top: max(env(safe-area-inset-top), 14px); z-index: 91;
+    width: 40px; height: 40px; border-radius: 50%; background: rgba(30,36,40,.9); border: 1px solid var(--line);
+    color: #fff; font-size: 20px; line-height: 1; }
+  .point { padding: 10px 12px; border-bottom: 1px solid var(--line); }
+  .point .floor { font-size: 12px; color: var(--accent); }
+  /* 拿到什么 */
+  .searchwrap { position: relative; margin-bottom: 12px; }
+  input[type=search] {
+    width: 100%; padding: 13px 14px; font-size: 16px; color: var(--text);
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+    outline: none; -webkit-appearance: none;
+  }
+  input[type=search]::placeholder { color: #5f6b75; }
+  /* 清空按钮：压在输入框右端，只在有内容时显示（select 高亮不影响判空） */
+  .qclear {
+    position: absolute; right: 4px; top: 50%; transform: translateY(-50%);
+    width: 34px; height: 34px; border-radius: 50%; display: none;
+    align-items: center; justify-content: center;
+    font-size: 15px; color: var(--dim); background: var(--panel2);
+    border: 1px solid var(--line);
+  }
+  .qclear.on { display: flex; }
+  input[type=search] { padding-right: 44px; }
+  .vcard { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px; margin-bottom: 10px; }
+  .vhead { display: flex; align-items: center; gap: 10px; }
+  .vhead img { width: 42px; height: 42px; border-radius: 8px; background: #0a0e11; object-fit: contain; flex: 0 0 auto; }
+  .vname { font-size: 17px; font-weight: 700; }
+  /* OCR 原文：认错的时候能分清是读歪了还是匹配错了 */
+  .otext { font-size: 12px; color: var(--dim); opacity: .75; margin-top: 3px; word-break: break-all; }
+  .verdict { font-size: 15px; font-weight: 700; margin-top: 6px; }
+  .verdict.hand { color: var(--hand); }
+  .verdict.keep { color: var(--keep); }
+  .verdict.drop { color: var(--drop); }
+  /* 「数据里查不到」单独一色：白字标题旁边要能一眼分清是「缺数据」而不是「可丢」 */
+  .verdict.none { color: var(--accent); }
+  .reason { font-size: 13px; color: var(--dim); margin-top: 4px; }
+  .vacts { display: flex; gap: 8px; margin-top: 10px; }
+  /* 底部 tab */
+  nav {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 30;
+    display: flex; background: rgba(13,17,20,.96); backdrop-filter: blur(10px);
+    border-top: 1px solid var(--line);
+    padding-bottom: max(env(safe-area-inset-bottom), 8px);
+  }
+  nav button {
+    flex: 1; padding: 10px 0 9px; font-size: 12px; color: var(--dim);
+    display: flex; flex-direction: column; align-items: center; gap: 3px;
+  }
+  nav button.on { color: var(--accent); }
+  nav .ico { font-size: 18px; line-height: 1; }
+  .banner {
+    margin: 10px 12px 0; padding: 10px 12px; border-radius: 10px; font-size: 13px;
+    background: #241c0d; border: 1px solid #5a4a20; color: #ffd9a0;
+  }
+  /* 连不上电脑时的轻提示：贴在顶部栏下方，不占正文、恢复后自己消失 */
+  .linkbar {
+    margin-top: 8px; padding: 6px 10px; border-radius: 8px; font-size: 12px;
+    background: #1a1408; border: 1px solid #4a3a1a; color: #ffd9a0;
+    display: flex; align-items: center; gap: 7px;
+  }
+  .linkbar .dot {
+    width: 7px; height: 7px; border-radius: 50%; background: var(--accent); flex: none;
+    animation: blink 1.2s ease-in-out infinite;
+  }
+  @keyframes blink { 0%, 100% { opacity: .25; } 50% { opacity: 1; } }
+  .snap-out { margin: 0 12px; }
+  /* 底部轻提示：固定在底栏上方，2 秒淡出；纯反馈层，不占正文、不拦点击 */
+  #toast {
+    position: fixed; left: 50%; z-index: 35;
+    bottom: calc(76px + env(safe-area-inset-bottom));
+    transform: translate(-50%, 6px);
+    max-width: 86vw; padding: 8px 14px; border-radius: 999px;
+    background: rgba(27,34,41,.96); border: 1px solid var(--line); color: var(--text);
+    font-size: 14px; line-height: 1.3; text-align: center;
+    box-shadow: 0 6px 18px rgba(0,0,0,.45);
+    opacity: 0; pointer-events: none;
+    transition: opacity .18s ease-out, transform .18s ease-out;
+  }
+  #toast.on { opacity: 1; transform: translate(-50%, 0); }
+  .spin { animation: spin 1s linear infinite; display: inline-block; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  /* 记账在途：按钮短暂变淡 + 不响应点击，防手抖连点记成两件 */
+  body.loot-busy [data-add], body.loot-busy [data-del], body.loot-busy [data-pack] {
+    opacity: .55; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="hrow">
+    <button class="btn sm" id="backBtn" style="display:none;flex:none">‹</button>
+    <div class="grow">
+      <div class="mapname" id="mapname">…</div>
+      <div class="raid" id="raidline">正在读这一局</div>
+    </div>
+    <span class="pill" id="raidPill">—</span>
+  </div>
+  <!-- 抓图行：只在「本局」tab 显示（任务/拿到 下收起，把高度还给内容） -->
+  <div class="hrow" id="snapRow" style="margin-top:8px">
+    <button class="btn primary grow" id="snapBtn">📷 抓一张 · 看拿到什么</button>
+    <button class="btn sm" id="fsBtn" title="全屏">⤢</button>
+  </div>
+  <div id="linkbar" class="linkbar" style="display:none"><span class="dot"></span>与电脑连接中断，正在重连…</div>
+</header>
+
+<main>
+  <!-- 本局 -->
+  <div id="tab-board">
+    <!-- 两条提示互不覆盖：#baseBanner 只讲基线（由 renderBoard 写），#banner 只讲抓图/操作结果 -->
+    <div id="baseBanner" class="banner" style="display:none"></div>
+    <div id="banner" class="banner" style="display:none"></div>
+    <div id="snapOut" class="snap-out"></div>
+    <section>
+      <div class="sec-title"><b>必带</b><span id="bringCount"></span></div>
+      <div class="card" id="bringList"></div>
+    </section>
+    <section>
+      <div class="sec-title"><b>要找</b><span id="needCount"></span></div>
+      <div class="card" id="needList"></div>
+    </section>
+    <section>
+      <div class="sec-title"><b>回城交</b><span id="turnCount"></span></div>
+      <div class="card" id="turnList"></div>
+    </section>
+    <!-- 「要做」提到「该捡」前面：进局先看点什么任务，不用先划过大半屏物品 -->
+    <section>
+      <div class="sec-title"><b>要做</b><span id="taskCount"></span></div>
+      <div class="card" id="taskList"></div>
+    </section>
+    <section>
+      <div class="sec-title"><b>该捡</b><span id="pickCount"></span></div>
+      <div class="picktabs" id="pickTabs">
+        <button class="ptab on" data-pick="all">全部</button>
+        <button class="ptab" data-pick="task">任务</button>
+        <button class="ptab" data-pick="house">藏身处</button>
+        <button class="ptab" data-pick="key">钥匙</button>
+        <button class="ptab" data-pick="value">值钱</button>
+      </div>
+      <div class="card" id="pickList"></div>
+    </section>
+  </div>
+
+  <!-- 任务详情 -->
+  <div id="tab-task" style="display:none">
+    <div class="empty" id="taskEmpty">从「本局」里点一个任务</div>
+    <div id="taskDetail"></div>
+  </div>
+
+  <!-- 拿到什么 -->
+  <div id="tab-got" style="display:none">
+    <div class="searchwrap">
+      <input type="search" id="q" placeholder="搜物品名，比如 显卡 / 吗啡 / Salewa" autocomplete="off">
+      <button class="qclear" id="qClear" aria-label="清空搜索">✕</button>
+    </div>
+    <div class="sub" style="margin:-6px 2px 12px;white-space:normal;font-size:12px">搜名字 → 看留不留、为什么 → 点「已拿 +1」记账。捡到的东西也可以直接在「本局 → 要找」里点 ＋1。</div>
+    <div id="searchOut"></div>
+    <section>
+      <div class="sec-title"><b>刚拿到的</b><span id="lootCount"></span></div>
+      <div id="lootList"></div>
+    </section>
+  </div>
+</main>
+
+<nav>
+  <button data-tab="board" class="on"><span class="ico">🎒</span>本局</button>
+  <button data-tab="task"><span class="ico">📋</span>任务</button>
+  <button data-tab="got"><span class="ico">🔍</span>拿到</button>
+</nav>
+
+<div id="zoom">
+  <button class="zclose" id="zoomClose">✕</button>
+  <img id="zoomImg" alt="">
+  <div class="zhint">双击或双指放大 · 放大后可拖动</div>
+</div>
+
+<div id="toast" role="status" aria-live="polite"></div>
+
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const state = { board: null, tab: 'board', taskID: '', snapped: null, fullscreen: false, pickExpanded: false };
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmtMoney = v => v >= 10000 ? (v / 10000).toFixed(1) + ' 万' : String(v || 0);
+
+function setCard(id, has) {
+  const el = $(id);
+  if (el) el.classList.toggle('isempty', !has);
+}
+
+// 区块级 DOM 指纹：内容没变就不碰 innerHTML。
+// 3 秒轮询原来无条件重建，正在按的 chip 会被换掉、任务详情页的滚动位置会被拉回顶部。
+const htmlSigs = {};
+
+function patchHTML(id, html) {
+  const el = $(id);
+  if (!el) return false;
+  if (htmlSigs[id] === html) return false;
+  htmlSigs[id] = html;
+  el.innerHTML = html;
+  return true;
+}
+
+function clock(sec) {
+  if (!sec || sec < 0) return '';
+  const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60);
+  return h ? h + ' 小时 ' + m + ' 分' : m + ' 分';
+}
+
+function verdictTag(v) {
+  const map = {hand: ['hand', '必交'], keep: ['keep', '留'], drop: ['drop', '可丢'], none: ['drop', '查不到']};
+  const [cls, text] = map[v] || ['drop', '查不到'];
+  return `<span class="tag ${cls}">${text}</span>`;
+}
+
+// ---------------- 本局 ----------------
+// 顶部那行的「已打 X 分」是秒表：拿到 board 时记本地时刻，之后每秒只改 #elapsedText
+// 这一个文本节点，不再因为轮询把整行重写一遍。
+function raidLineSig(b) {
+  return [b.raid || '', b.inRaid ? '1' : '0', b.phase || '', b.snapKey || '', b.map || ''].join('|');
+}
+
+function renderRaidLine(b) {
+  const el = $('raidline');
+  if (!el) return;
+  const sig = raidLineSig(b);
+  if (el.dataset.sig === sig) return;
+  el.dataset.sig = sig;
+  const bits = [];
+  if (b.raid) bits.push('局 ' + esc(b.raid.slice(0, 8)));
+  if (b.inRaid) bits.push('<span id="elapsedText">已打 ' + esc(clock(b.elapsed) || '—') + '</span>');
+  else if (b.phase === 'menu') bits.push('在菜单');
+  else bits.push('不在局内');
+  if (b.snapKey) bits.push('截图键 ' + esc(b.snapKey));
+  el.innerHTML = bits.join(' · ');
+}
+
+function renderBoard() {
+  const b = state.board;
+  if (!b) return;
+  $('mapname').textContent = b.mapName || (b.map ? b.map : '未知地图');
+  renderRaidLine(b);
+  $('raidPill').className = 'pill' + (b.inRaid ? ' live' : '');
+  $('raidPill').textContent = b.inRaid ? '在局' : '待命';
+  syncSnapBtn();
+
+  // 必带
+  const bring = b.bring || [];
+  $('bringCount').textContent = bring.length ? bring.length + ' 项' : '';
+  setCard('bringList', bring.length);
+  patchHTML('bringList', bring.length ? `<div class="chips">${bring.map(it => `
+    <div class="chip ${it.done ? 'done' : ''}" data-pack="${esc(it.name)}" data-task="${esc((it.from || [])[0] || 'all')}">
+      <div class="check ${it.done ? 'on' : ''}">✓</div>
+      ${it.icon ? `<img loading="lazy" src="../item-icons/${esc(it.icon)}" alt="" onerror="this.style.display='none'">` : ''}
+      <span class="nm2">${it.kind === 'key' ? '🔑 ' : ''}${esc(it.name)}</span>
+      ${it.count > 1 ? `<span class="cnt">×${it.count}</span>` : ''}
+    </div>`).join('')}</div>` : '<div class="empty">这张图上没有要带的东西</div>');
+
+  // 要找
+  const needs = b.needs || [];
+  $('needCount').textContent = needs.length ? needs.length + ' 件' : '';
+  setCard('needList', needs.length);
+  patchHTML('needList', needs.length ? `<div class="chips">${needs.map(it => `
+    <div class="chip">
+      ${it.icon ? `<img loading="lazy" src="../item-icons/${esc(it.icon)}" alt="" onerror="this.style.display='none'">` : ''}
+      <span class="nm2">${esc(it.name)}</span>
+      ${it.need > 1 ? `<span class="cnt">×${it.need}</span>` : ''}
+      ${it.got ? `<span class="cnt">已${it.got}</span>` : ''}
+      ${it.fir ? '<span class="tag fir">战中</span>' : ''}
+      <button class="btn plus" data-add="${esc(it.id || '')}" data-name="${esc(it.name)}">＋</button>
+    </div>`).join('')}</div>` : '<div class="empty">这局没有要在战局里捡的任务物品</div>');
+
+  // 回城交（已拿到、出图就能交的东西）
+  const turns = b.turnIn || [];
+  $('turnCount').textContent = turns.length ? turns.length + ' 件' : '';
+  setCard('turnList', turns.length);
+  patchHTML('turnList', turns.length ? `<div class="chips">${turns.map(it => `
+    <div class="chip">
+      ${it.icon ? `<img loading="lazy" src="../item-icons/${esc(it.icon)}" alt="" onerror="this.style.display='none'">` : ''}
+      <span class="nm2">${esc(it.name)}</span>
+      ${it.need > 1 ? `<span class="cnt">×${it.need}</span>` : ''}
+    </div>`).join('')}</div>` : '<div class="empty">没有要交的东西</div>');
+
+  // 要做
+  const tasks = b.tasks || [];
+  $('taskCount').textContent = tasks.length ? tasks.length + ' 个进行中' : '';
+  patchHTML('taskList', tasks.length ? tasks.map(t => `
+    <div class="trow" data-task-open="${esc(t.id)}">
+      <span class="tnm">${esc(t.name)}</span>
+      ${(t.needs || []).some(n => n.fir) ? '<span class="tag fir">战中</span>' : ''}
+      <span class="tmeta">${esc(t.trader || '')}${t.points && t.points.length ? ' · 点位' + t.points.length : ''}${t.needs && t.needs.length ? ' · 物品' + t.needs.length : ''}</span>
+    </div>`).join('') : '<div class="empty">这张图上没有勾选的任务</div>');
+
+  // 该捡：任务 / 藏身处 / 钥匙 / 值钱 四组
+  const picks = b.pick || [];
+  $('pickCount').textContent = picks.length ? picks.length + ' 件' : '';
+  const tab = state.pickTab || 'all';
+  const shown = tab === 'all' ? picks : picks.filter(p => p.group === tab);
+  // 超过 12 件默认只铺前 12 件：手机上 30 多件排下来，后面的「该捡」等于不存在。
+  // 展开状态记在 state.pickExpanded，轮询重画也不会自己折回去。
+  const PICK_FOLD = 12;
+  const foldable = shown.length > PICK_FOLD;
+  const visible = foldable && !state.pickExpanded ? shown.slice(0, PICK_FOLD) : shown;
+  const gname = {task: '任务要的', house: '藏身处缺的', key: '能开门的钥匙', value: '值钱的'};
+  let html = '';
+  let lastGroup = '';
+  visible.forEach(p => {
+    if (p.group !== lastGroup) {
+      lastGroup = p.group;
+      html += `<div class="pgroup">${gname[p.group] || p.group}</div>`;
+    }
+    // 不再写内联 margin/display：交给 .chips 的 gap: 8px 统一对齐
+    html += `
+      <div class="chip" data-add="${esc(p.id || '')}" data-name="${esc(p.name)}">
+        ${p.icon ? `<img loading="lazy" src="../item-icons/${esc(p.icon)}" alt="" onerror="this.style.display='none'">` : ''}
+        <span class="nm2">${esc(p.name)}</span>
+        ${p.count > 1 ? `<span class="cnt">${p.group === 'house' ? '缺 ' + p.count : '×' + p.count}</span>` : ''}
+      </div>`;
+  });
+  const moreBtn = foldable
+    ? `<button class="pickmore" data-pick-more="1">${state.pickExpanded ? '收起' : '展开全部 ' + shown.length + ' 件'}</button>`
+    : '';
+  patchHTML('pickList', shown.length
+    ? `<div class="chips" style="padding:2px 4px 10px">${html}</div>${moreBtn}`
+    : '<div class="empty">这张图上没有要特别留意的</div>');
+  setCard('pickList', shown.length);
+  renderLoot();
+  // 基线提示只写 #baseBanner：报错由 #banner 负责，两边互不清除，
+  // 否则 3 秒轮询会把刚弹出的报错顺手抹掉。
+  baseBanner(b.baseline ? '' : '第一次抓图只建基线（认一遍你身上和背包里的东西），之后只报新增。');
+}
+
+function banner(text) {
+  const el = $('banner');
+  if (!el) return;
+  if (!text) { el.style.display = 'none'; el.textContent = ''; return; }
+  el.style.display = 'block';
+  el.textContent = text;
+}
+
+// 基线专用条：与 #banner 同一套样式，但只由 renderBoard() 写，报错不会碰它。
+function baseBanner(text) {
+  const el = $('baseBanner');
+  if (!el) return;
+  if (!text) { el.style.display = 'none'; el.textContent = ''; return; }
+  el.style.display = 'block';
+  el.textContent = text;
+}
+
+// 底部轻提示：2 秒自动淡出。同一次操作连点时只保留最后一条。
+let toastTimer = 0;
+function toast(text) {
+  const el = $('toast');
+  if (!el || !text) return;
+  el.textContent = text;
+  el.classList.add('on');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.classList.remove('on'); }, 2000);
+}
+
+// ---------------- 任务详情 ----------------
+function openTask(id) {
+  // 同 renderTask 的守卫（同一处源码模式，首屏 board 未到时别抛 TypeError）。
+  const t = (state.board && state.board.tasks || []).find(x => x.id === id);
+  if (!t) return;
+  state.taskID = id;
+  pushLayer();
+  renderTask();
+  switchTab('task', true);   // 历史已经补过了，别让 switchTab 再补一条
+}
+
+// renderTaskList 是「任务」tab 的落地页：没选具体任务时列这张图上的任务。
+function renderTaskList() {
+  const b = state.board || {};
+  const tasks = b.tasks || [];
+  $('taskEmpty').style.display = 'none';
+  patchHTML('taskDetail', `
+    <section>
+      <div class="sec-title" style="padding:0 12px"><b>${esc(b.mapName || '这张图')}的任务</b><span>${tasks.length} 个进行中</span></div>
+      <div class="card" style="margin:0 12px">${tasks.length ? tasks.map(t => `
+        <div class="trow" data-task-open="${esc(t.id)}">
+          <span class="tnm">${esc(t.name)}</span>
+          <span class="tmeta">${esc(t.trader || '')}${(t.points || []).length ? ' · 点位' + t.points.length : ''}${(t.needs || []).length ? ' · 物品' + t.needs.length : ''}${(t.goals || []).length ? ' · 目标' + t.goals.length : ''}</span>
+        </div>`).join('') : '<div class="empty">这张图上没有勾选的任务</div>'}</div>
+    </section>`);
+}
+
+// renderTask 只画详情、不切 tab：switchTab 里再调它，两边互调会栈溢出。
+function renderTask() {
+  // 首屏 /phone/board 还没回来时 state.board 是 null：这里旧写法 `state.board.tasks`
+  // 直接抛 TypeError，表现是"点了任务 tab 整页不动"。守卫一下，当空表处理。
+  const t = (state.board && state.board.tasks || []).find(x => x.id === state.taskID);
+  if (!t) { renderTaskList(); return; }
+  const goalImgs = new Set();
+  (t.goals || []).forEach(g => (g.imgs || []).forEach(s => goalImgs.add(s)));
+  // 点位图和目标图是同一张的情况很多（task-steps 的攻略图本来就取自同一批 wiki 截图），
+  // 不过滤的话同一张图会在详情页出现两遍。
+  const shots = (t.points || []).filter(p => p.img && !goalImgs.has(p.img));
+  const points = (t.points || []).filter(p => p.desc);
+  patchHTML('taskDetail', `
+    <section style="padding:0 12px">
+      <button class="btn sm" data-task-back="1" style="margin:0 0 10px">‹ 返回任务列表</button>
+      <div class="nm" style="font-size:19px;white-space:normal">${esc(t.name)}</div>
+      <div class="sub" style="white-space:normal">${esc(t.trader || '')}${t.level ? ' · Lv ' + esc(t.level) : ''}</div>
+    </section>
+    ${(t.needs || []).length ? `<section>
+      <div class="sec-title" style="padding:0 12px"><b>要的物品</b></div>
+      <div class="card" style="margin:0 12px">${t.needs.map(n => `
+        <div class="row">
+          <div class="grow"><div class="nm">${esc(n.name)}${n.need > 1 ? ' ×' + n.need : ''}</div>
+          <div class="sub">${esc(n.where || '')}</div></div>
+          ${n.fir ? '<span class="tag fir">战中</span>' : ''}
+        </div>`).join('')}</div>
+    </section>` : ''}
+    ${(t.goals || []).length ? `<section>
+      <div class="sec-title" style="padding:0 12px"><b>目标</b><span>点图放大</span></div>
+      <div class="card" style="margin:0 12px">${t.goals.map((g, gi) => `
+        <div class="goal"><div class="t">${esc(g.text)}</div>${g.tip ? `<div class="tip">${esc(g.tip)}</div>` : ''}
+        ${(g.imgs || []).length ? `<div class="shots" style="padding:8px 0 0">${g.imgs.map((src, ii) => `<img loading="lazy" src="${esc(src)}" alt="" onerror="this.style.display='none'" data-zoom="${esc(src)}">`).join('')}</div>` : ''}
+        </div>`).join('')}</div>
+    </section>` : ''}
+    ${points.length ? `<section>
+      <div class="sec-title" style="padding:0 12px"><b>在哪做</b></div>
+      <div class="card" style="margin:0 12px">${points.map(p => `
+        <div class="point"><div class="t">${esc(p.desc)}</div>${p.floor ? `<div class="floor">第 ${esc(p.floor)} 层</div>` : ''}</div>`).join('')}</div>
+    </section>` : ''}
+    ${shots.length ? `<section>
+      <div class="sec-title" style="padding:0 12px"><b>攻略图</b><span>点图放大</span></div>
+      <div class="shots">${shots.map(p => `<img loading="lazy" src="${esc(p.img)}" alt="" onerror="this.style.display='none'" data-zoom="${esc(p.img)}">`).join('')}</div>
+    </section>` : (goalImgs.size ? '' : '<section><div class="empty">这个任务没有本地攻略图</div></section>')}
+    ${t.intro ? `<section style="padding:0 12px"><div class="tip" style="font-size:13px;color:var(--dim)">${esc(t.intro)}</div></section>` : ''}
+  `);
+  $('taskEmpty').style.display = 'none';
+}
+
+// ---------------- 拿到什么 ----------------
+function lootCard(row, opts) {
+  opts = opts || {};
+  const reasons = (row.reasons || []).map(r => `<div class="reason">· ${esc(r)}</div>`).join('');
+  return `<div class="vcard">
+    <div class="vhead">
+      ${row.icon ? `<img loading="lazy" src="../item-icons/${esc(row.icon)}" alt="" onerror="this.style.display='none'">` : ''}
+      <div class="grow">
+        <div class="vname">${esc(row.name)}${row.count > 1 ? ' ×' + row.count : ''}</div>
+        ${row.text ? `<div class="otext">认的是「${esc(row.text)}」</div>` : ''}
+        <div class="verdict ${row.verdict}">${esc(row.head || '')}</div>
+      </div>
+      ${row.fir ? '<span class="tag fir">战中</span>' : ''}
+    </div>
+    ${reasons}
+    ${opts.acts === false ? '' : `<div class="vacts">
+      <button class="btn go sm" data-add="${esc(row.id || '')}" data-name="${esc(row.name)}">已拿 +1</button>
+      ${opts.del ? `<button class="btn sm" data-del="${esc(row.id || '')}" data-name="${esc(row.name)}">从清单删掉</button>` : ''}
+    </div>`}
+  </div>`;
+}
+
+function renderLoot() {
+  const list = (state.board && state.board.loot) || [];
+  $('lootCount').textContent = list.length ? list.length + ' 条' : '';
+  patchHTML('lootList', list.length ? list.map(r => lootCard(r, {del: true})).join('')
+    : '<div class="empty">还没抓过图。开背包后点上面的「抓一张」。</div>');
+}
+
+let searchTimer = 0;
+async function doSearch() {
+  const q = $('q').value.trim();
+  if (!q) { patchHTML('searchOut', ''); return; }
+  // 5 秒超时：弱网/电脑休眠时原来会一直转，输入新关键词也排不上队。
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 5000);
+  try {
+    const r = await fetch('find?q=' + encodeURIComponent(q), {signal: ctl.signal});
+    const data = await r.json();
+    const rows = data.rows || [];
+    patchHTML('searchOut', rows.length ? rows.map(row => lootCard(row)).join('')
+      : '<div class="empty">没找到这个物品</div>');
+  } catch (e) {
+    const msg = e && e.name === 'AbortError' ? '超时（5 秒没响应）' : (e && e.message ? e.message : String(e));
+    patchHTML('searchOut', '<div class="empty">搜索失败：' + esc(msg) + '</div>');
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// ---------------- 抓一张 ----------------
+const SNAP_LABEL = '📷 抓一张 · 看拿到什么';
+
+// 游戏不在前台时抓到的多半是桌面/菜单，先温和提示一句；不禁用点击，防 board 误判。
+function syncSnapBtn() {
+  const btn = $('snapBtn');
+  if (!btn || btn.dataset.busy) return;
+  const off = !!(state.board && state.board.foreground === false);
+  btn.textContent = off ? '📷 抓一张 · 游戏未在前台' : SNAP_LABEL;
+  btn.classList.toggle('fg-off', off);
+}
+
+async function snap() {
+  const btn = $('snapBtn');
+  if (btn.dataset.busy) return;
+  btn.dataset.busy = '1';
+  btn.classList.remove('fg-off');
+  btn.innerHTML = '<span class="spin">◌</span> 抓图中…';
+  banner('');
+  patchHTML('snapOut', '');
+  // 抓图要等 OCR，给足 35 秒；弱网/电脑休眠时不加超时会永远卡在「抓图中…」。
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 35000);
+  try {
+    const r = await fetch('snap', {method: 'POST', signal: ctl.signal});
+    const data = await r.json();
+    if (!data.ok) {
+      banner(data.error || '抓图失败');
+    } else {
+      state.snapped = data;
+      const fresh = Array.isArray(data.new) ? data.new : [];
+      // 基线提示：新服务回 baselineCreated / baselineBefore，旧服务只有 baseline（抓图后是否已有基线）。
+      let created = false;
+      if (typeof data.baselineCreated === 'boolean') created = data.baselineCreated;
+      else if (typeof data.baselineBefore === 'boolean') created = !data.baselineBefore;
+      else if (typeof data.baseline === 'boolean') created = !data.baseline;
+      let msg = data.error || '';
+      if (!fresh.length) {
+        msg = created
+          ? '已建好基线：这张当作起点，之后只报新增。'
+          : '认到 ' + (data.total || 0) + ' 件，没有新增（基线已建好，之后只报新增）。';
+      }
+      if (state.board && state.board.foreground === false) {
+        msg = '游戏未在前台（切回游戏再抓）' + (msg ? ' · ' + msg : '');
+      }
+      banner(msg);
+      if (fresh.length) {
+        patchHTML('snapOut', `<div class="sec-title" style="margin-top:12px"><b>这次新拿到的</b><span>${fresh.length} 件</span></div>`
+          + fresh.map(row => lootCard(row)).join(''));
+      }
+    }
+  } catch (e) {
+    banner(e && e.name === 'AbortError'
+      ? '抓图超时（35 秒没响应）：确认游戏在前台、电脑没休眠，再试一次'
+      : '抓图失败：' + (e && e.message ? e.message : String(e)));
+  } finally {
+    clearTimeout(timer);
+  }
+  btn.dataset.busy = '';
+  syncSnapBtn();
+  loadBoard(true);
+}
+
+// ---------------- 记账 ----------------
+let lootBusy = false;
+
+async function postLoot(body) {
+  if (lootBusy) return;   // 在途防重入：连点/多个 chip 同时提交只认第一下
+  lootBusy = true;
+  document.body.classList.add('loot-busy');
+  try {
+    const r = await fetch('loot', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+    if (!r.ok) banner('保存失败：HTTP ' + r.status);
+  } catch (e) {
+    banner('保存失败：' + (e && e.message ? e.message : String(e)));
+  }
+  // 反馈保留 250ms 再解锁：手抖连点同一件物品会被这层挡住
+  setTimeout(() => {
+    lootBusy = false;
+    document.body.classList.remove('loot-busy');
+  }, 250);
+  loadBoard(true);
+}
+
+document.addEventListener('click', ev => {
+  const z = ev.target.closest('[data-zoom]');
+  if (z) { openZoom(z.dataset.zoom); return; }
+  if (ev.target.closest('#zoomClose')) { closeZoom(); syncBackBtn(); return; }
+  if (ev.target.id === 'zoom') {
+    // 触屏的单击/双击由 #zoom 自己的 touch 监听处理，这里只兜鼠标。
+    // 放大状态下点背景不关闭：拖动时手一滑就退出太容易误触。
+    if (zoomView.scale > 1.02 || Date.now() < zoomTapGuard) return;
+    closeZoom();
+    syncBackBtn();
+    return;
+  }
+  if (ev.target.closest('[data-task-back]')) {
+    state.taskID = '';
+    renderTaskList();
+    window.scrollTo(0, 0);
+    syncBackBtn();
+    return;
+  }
+  const t = ev.target.closest('[data-pack],[data-add],[data-del],[data-task-open]');
+  if (!t) return;
+  if (t.dataset.taskOpen) { openTask(t.dataset.taskOpen); return; }
+  if (t.dataset.pack) {
+    const on = t.querySelector('.check') && t.querySelector('.check').classList.contains('on');
+    toast(on ? '已取消：' + t.dataset.pack : '已标记：' + t.dataset.pack);
+    postLoot({action: on ? 'unpack' : 'pack', taskId: t.dataset.task || 'all', name: t.dataset.pack});
+    return;
+  }
+  if (t.dataset.add !== undefined && t.dataset.name) {
+    toast('已记账：' + t.dataset.name + ' +1');
+    postLoot({action: 'add', id: t.dataset.add, name: t.dataset.name, count: 1});
+    return;
+  }
+  if (t.dataset.del !== undefined && t.dataset.name) {
+    toast('已删掉：' + t.dataset.name);
+    postLoot({action: 'del', id: t.dataset.del, name: t.dataset.name});
+  }
+});
+
+// ---------------- 返回栈 ----------------
+// 壳（APK）里没有浏览器工具栏，系统返回键原来直接把 App 退掉。这里把「往回一层」做成
+// 一个可被壳调用的函数：window.__back() 返回 true=这一层我处理了，false=已经到底了。
+// 顺序就是用户的心理顺序：放大图 → 任务详情 → 非本局 tab → 都到底了。
+//
+// 普通手机浏览器 / PWA 的返回键走的是浏览器历史：每进一层补一条，popstate 时退一层。
+// 只用 pushState + 监听 popstate，**绝不调用 history 的 back/go 方法** ——
+// 那两个会和 APK 壳自己的返回处理抢方向盘。
+function pushLayer() {
+  try {
+    window.history.pushState({ phoneLayer: 1 }, '');
+  } catch (e) { /* file:// 或旧 WebView 不支持 pushState 时退回纯 __back() 行为 */ }
+}
+
+window.addEventListener('popstate', () => {
+  // 历史已被浏览器退掉一条，这里把页面状态跟着退一层；
+  // false = 已经到底，页面不动，再按一次由浏览器自己退出。
+  window.__back();
+});
+function zoomOpen() {
+  return $('zoom').classList.contains('on');
+}
+
+function closeZoom() {
+  $('zoom').classList.remove('on');
+  $('zoom').classList.remove('zoomed');
+  $('zoomImg').classList.remove('anim');
+  $('zoomImg').src = '';
+  zoomView.scale = 1; zoomView.tx = 0; zoomView.ty = 0;
+  zoomView.start = null; zoomView.pinch = null; zoomView.moved = false;
+  zoomView.lastTap = 0;
+  clearTimeout(zoomTapTimer);
+  applyZoom(false);
+}
+
+// ---------------- 攻略图手势缩放（双击 1x↔2.5x / 捏合 1x~4x / 放大后单指拖动） ----------------
+// 只挂 touch 事件（手机端）；鼠标走上面的 click 兜底。所有位移都是相对屏幕中心的像素，
+// 变换写成 translate(-50% + tx, -50% + ty) scale(s)，transform-origin 在图片中心。
+const zoomView = {
+  scale: 1, tx: 0, ty: 0,
+  start: null,    // 单指拖拽起点
+  pinch: null,    // 双指捏合起点（离屏中心坐标的焦点 + 初始 scale/tx/ty）
+  moved: false,
+  lastTap: 0,
+};
+let zoomTapGuard = 0;   // 触屏 tap 后短时间内挡住合成 click，防止双击第一下就把图关掉
+let zoomTapTimer = 0;   // 未放大时单击背景的延时关闭（等第二下 tap 判定双击）
+
+function applyZoom(anim) {
+  const img = $('zoomImg');
+  if (!img) return;
+  img.style.transform = 'translate(calc(-50% + ' + zoomView.tx + 'px), calc(-50% + ' + zoomView.ty + 'px)) scale(' + zoomView.scale + ')';
+  img.classList.toggle('anim', !!anim);
+  $('zoom').classList.toggle('zoomed', zoomView.scale > 1.02);
+}
+
+// 平移夹取：图片缩放后比视口大才允许拖，避免把图拖出屏幕外找不回来。
+function clampZoom() {
+  const wrap = $('zoom'), img = $('zoomImg');
+  if (!wrap || !img) return;
+  const vw = wrap.clientWidth || window.innerWidth;
+  const vh = wrap.clientHeight || window.innerHeight;
+  const maxX = Math.max(0, (img.offsetWidth * zoomView.scale - vw) / 2);
+  const maxY = Math.max(0, (img.offsetHeight * zoomView.scale - vh) / 2);
+  zoomView.tx = Math.max(-maxX, Math.min(maxX, zoomView.tx));
+  zoomView.ty = Math.max(-maxY, Math.min(maxY, zoomView.ty));
+}
+
+// 双击：未放大 → 以点击点为中心放大到 2.5x（焦点保持不动）；已放大 → 回到 1x 居中。
+function toggleZoom(cx, cy) {
+  const wrap = $('zoom');
+  if (!wrap) return;
+  if (zoomView.scale > 1.02) {
+    zoomView.scale = 1; zoomView.tx = 0; zoomView.ty = 0;
+    applyZoom(true);
+    return;
+  }
+  const r = wrap.getBoundingClientRect();
+  const fx = cx - (r.left + r.width / 2);
+  const fy = cy - (r.top + r.height / 2);
+  const target = 2.5;
+  zoomView.scale = target;
+  zoomView.tx = -fx * (target - 1);
+  zoomView.ty = -fy * (target - 1);
+  clampZoom();
+  applyZoom(true);
+}
+
+function openZoom(src) {
+  const img = $('zoomImg');
+  zoomView.scale = 1; zoomView.tx = 0; zoomView.ty = 0;
+  zoomView.start = null; zoomView.pinch = null; zoomView.moved = false; zoomView.lastTap = 0;
+  clearTimeout(zoomTapTimer);
+  img.classList.remove('anim');
+  img.src = src;
+  $('zoom').classList.add('on');
+  applyZoom(false);
+  pushLayer();       // 浏览器返回键退这一层
+  syncBackBtn();
+}
+
+function zoomTouchCenter(t1, t2) {
+  const dx = t2.clientX - t1.clientX, dy = t2.clientY - t1.clientY;
+  return { dist: Math.sqrt(dx * dx + dy * dy) || 1, cx: (t1.clientX + t2.clientX) / 2, cy: (t1.clientY + t2.clientY) / 2 };
+}
+
+// 单击/双击判定。单击在未放大时延时关闭（等 340ms 看有没有第二下），
+// 放大状态下单击不动，交给 ✕ 或再双击回正。
+function handleZoomTap(cx, cy) {
+  const now = Date.now();
+  zoomTapGuard = now + 500;
+  if (now - zoomView.lastTap < 320) {
+    clearTimeout(zoomTapTimer);
+    zoomView.lastTap = 0;
+    toggleZoom(cx, cy);
+    return;
+  }
+  zoomView.lastTap = now;
+  if (zoomView.scale > 1.02) return;
+  clearTimeout(zoomTapTimer);
+  zoomTapTimer = setTimeout(() => {
+    if (!zoomOpen() || zoomView.scale > 1.02) return;
+    closeZoom();
+    syncBackBtn();
+  }, 340);
+}
+
+$('zoom').addEventListener('touchstart', ev => {
+  if (!zoomOpen()) return;
+  if (ev.touches.length >= 2) {
+    const g = zoomTouchCenter(ev.touches[0], ev.touches[1]);
+    const r = $('zoom').getBoundingClientRect();
+    zoomView.pinch = {
+      dist: g.dist, scale: zoomView.scale, tx: zoomView.tx, ty: zoomView.ty,
+      fx: g.cx - (r.left + r.width / 2), fy: g.cy - (r.top + r.height / 2),
+    };
+    zoomView.start = null;
+    zoomView.moved = true;
+  } else if (ev.touches.length === 1) {
+    const t = ev.touches[0];
+    zoomView.start = { x: t.clientX, y: t.clientY, tx: zoomView.tx, ty: zoomView.ty };
+    zoomView.pinch = null;
+    zoomView.moved = false;
+  }
+}, {passive: true});
+
+$('zoom').addEventListener('touchmove', ev => {
+  if (!zoomOpen()) return;
+  if (ev.touches.length >= 2 && zoomView.pinch) {
+    ev.preventDefault();
+    const p = zoomView.pinch;
+    const g = zoomTouchCenter(ev.touches[0], ev.touches[1]);
+    let s = p.scale * (g.dist / p.dist);
+    s = Math.max(1, Math.min(4, s));
+    if (s <= 1.001) {
+      zoomView.scale = 1; zoomView.tx = 0; zoomView.ty = 0;
+    } else {
+      zoomView.scale = s;
+      // 焦点（捏合中点）下的图内容保持不动：tx' = fx - (fx - tx0) * s'/s0
+      zoomView.tx = p.fx - (p.fx - p.tx) * (s / p.scale);
+      zoomView.ty = p.fy - (p.fy - p.ty) * (s / p.scale);
+      clampZoom();
+    }
+    applyZoom(false);
+    return;
+  }
+  if (ev.touches.length === 1 && zoomView.start) {
+    const t = ev.touches[0];
+    const dx = t.clientX - zoomView.start.x;
+    const dy = t.clientY - zoomView.start.y;
+    if (Math.abs(dx) > 8 || Math.abs(dy) > 8) zoomView.moved = true;
+    if (zoomView.scale > 1.02) {
+      ev.preventDefault();
+      zoomView.tx = zoomView.start.tx + dx;
+      zoomView.ty = zoomView.start.ty + dy;
+      clampZoom();
+      applyZoom(false);
+    } else if (zoomView.moved) {
+      ev.preventDefault();
+    }
+  }
+}, {passive: false});
+
+$('zoom').addEventListener('touchend', ev => {
+  if (!zoomOpen()) return;
+  if (ev.touches.length === 1 && zoomView.pinch) {
+    // 两指松掉一指：剩下那指重新当作拖拽起点，避免画面跳一下
+    const t = ev.touches[0];
+    zoomView.start = { x: t.clientX, y: t.clientY, tx: zoomView.tx, ty: zoomView.ty };
+    zoomView.pinch = null;
+    return;
+  }
+  if (ev.touches.length > 0) return;
+  const wasPinch = !!zoomView.pinch;
+  const moved = zoomView.moved;
+  zoomView.pinch = null;
+  zoomView.start = null;
+  zoomView.moved = false;
+  if (wasPinch || moved) { ev.preventDefault(); return; }
+  const t = ev.changedTouches && ev.changedTouches[0];
+  ev.preventDefault();
+  handleZoomTap(t ? t.clientX : window.innerWidth / 2, t ? t.clientY : window.innerHeight / 2);
+});
+
+function backLayer() {
+  if (zoomOpen()) return 'zoom';
+  if (state.tab === 'task' && state.taskID) return 'task';
+  if (state.tab !== 'board') return 'tab';
+  return '';
+}
+
+window.__back = function () {
+  const layer = backLayer();
+  let handled = false;
+  if (layer === 'zoom') { closeZoom(); handled = true; }
+  else if (layer === 'task') { state.taskID = ''; renderTaskList(); window.scrollTo(0, 0); handled = true; }
+  else if (layer === 'tab') { switchTab('board', true); window.scrollTo(0, 0); handled = true; }
+  syncBackBtn();
+  return handled;
+};
+
+// 顶部返回键：只在「有上一层」时出现，和系统返回键走同一条路径。
+function syncBackBtn() {
+  const btn = $('backBtn');
+  if (!btn) return;
+  btn.style.display = backLayer() ? '' : 'none';
+}
+
+// ---------------- tab 与轮询 ----------------
+function switchTab(tab, fromBack) {
+  // 从「本局」切到别的 tab 时补一条历史，浏览器/PWA 的系统返回键才有东西可退。
+  // fromBack=true 是 __back()/popstate 自己调回来的，再 push 会让按一次返回永远退不出去。
+  if (!fromBack && tab !== 'board' && state.tab !== tab) pushLayer();
+  state.tab = tab;
+  document.querySelectorAll('nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
+  $('tab-board').style.display = tab === 'board' ? '' : 'none';
+  $('tab-got').style.display = tab === 'got' ? '' : 'none';
+  // 抓图行只在「本局」用得上：切到任务/拿到就收起，把这 52px 还给内容
+  const snapRow = $('snapRow');
+  if (snapRow) snapRow.style.display = tab === 'board' ? '' : 'none';
+  if (tab === 'task') {
+    $('tab-task').style.display = '';
+    renderTask();
+  } else {
+    $('tab-task').style.display = 'none';
+  }
+  syncBackBtn();
+}
+$('backBtn').onclick = () => window.__back();
+document.querySelectorAll('nav button').forEach(b => b.onclick = () => switchTab(b.dataset.tab));
+document.querySelectorAll('#pickTabs .ptab').forEach(b => b.onclick = () => {
+  state.pickTab = b.dataset.pick;
+  document.querySelectorAll('#pickTabs .ptab').forEach(x => x.classList.toggle('on', x === b));
+  renderBoard();
+});
+// 该捡折叠按钮：只切状态再重画，展开状态由 state.pickExpanded 记住
+$('pickList').addEventListener('click', ev => {
+  const more = ev.target.closest('[data-pick-more]');
+  if (!more) return;
+  state.pickExpanded = !state.pickExpanded;
+  renderBoard();
+});
+$('snapBtn').onclick = snap;
+$('q').oninput = () => {
+  syncQClear();
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(doSearch, 250);
+};
+// 清空按钮：清输入 + 清结果 + 把焦点交回输入框（键盘不收起，方便接着搜）
+$('qClear').onclick = () => {
+  $('q').value = '';
+  clearTimeout(searchTimer);
+  htmlSigs['searchOut'] = '';
+  patchHTML('searchOut', '');
+  syncQClear();
+  $('q').focus();
+};
+function syncQClear() {
+  const q = $('q'), btn = $('qClear');
+  if (q && btn) btn.classList.toggle('on', !!q.value.trim());
+}
+$('fsBtn').onclick = async () => {
+  try {
+    if (!document.fullscreenElement) await document.documentElement.requestFullscreen({navigationUI: 'hide'});
+    else await document.exitFullscreen();
+  } catch (e) { banner('这个浏览器不支持全屏，可以手动「添加到主屏幕」'); }
+};
+
+// PWA 独立模式（添加到主屏幕后全屏打开）本来就没有地址栏，全屏按钮没意义。
+try {
+  const standalone = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches)
+    || navigator.standalone === true;
+  if (standalone) {
+    const fsBtn = $('fsBtn');
+    if (fsBtn) fsBtn.style.display = 'none';
+  }
+} catch (e) { /* matchMedia 不存在时按普通浏览器处理 */ }
+
+// boardSeq 是「请求代次」：每次发请求自增，回包时代次已经不是最新就直接丢掉。
+// 手选图（force 带 ?map=）和 3 秒轮询会同时在飞，没有这个令牌时晚到的旧回包会把新图覆盖回去。
+let boardSeq = 0;
+let boardFail = 0;          // 连续失败次数：一次失败多半是撞上换档，连着两次才算真断
+const LINK_FAIL_SHOW = 2;
+const BOARD_TIMEOUT = 8000;
+let boardETag = '';         // 上次 200 的 ETag：轮询带 If-None-Match，服务端回 304 就整块跳过重建
+let boardClock = { elapsed: 0, at: 0 };   // 拿到 board 的本地时刻：局内秒表靠它每秒自增
+
+function showLinkBar(on) {
+  const bar = $('linkbar');
+  if (bar) bar.style.display = on ? '' : 'none';
+}
+
+// 局内计时：只改 #elapsedText 这一个文本节点，不重写整行、不碰其它 DOM。
+function tickElapsed() {
+  const el = $('elapsedText');
+  if (!el) return;
+  if (!state.board || !state.board.inRaid) return;
+  const sec = boardClock.elapsed + Math.max(0, (Date.now() - boardClock.at) / 1000);
+  el.textContent = '已打 ' + (clock(Math.floor(sec)) || '—');
+}
+
+async function loadBoard(force) {
+  if (document.hidden && !force) return;
+  const seq = ++boardSeq;
+  const url = 'board' + (force && state.board && state.board.map
+    ? '?map=' + encodeURIComponent(state.board.map) : '');
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), BOARD_TIMEOUT);   // 防休眠/弱网下永久挂着
+  try {
+    const headers = {};
+    if (boardETag) headers['If-None-Match'] = boardETag;
+    const r = await fetch(url, {signal: ctl.signal, headers});
+    if (seq !== boardSeq) return;          // 更新的一次已经在路上，这份过期
+    if (r.status === 304) {
+      // 数据没变：跳过 DOM 重建，这才是「3 秒一刷打断点击/详情页滚回顶上」的根治
+      boardFail = 0;
+      showLinkBar(false);
+      return;
+    }
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const et = r.headers.get('ETag');
+    if (et) boardETag = et;
+    const data = await r.json();
+    if (seq !== boardSeq) return;
+    state.board = data;
+    boardClock = { elapsed: Number(data.elapsed) || 0, at: Date.now() };
+    boardFail = 0;
+    showLinkBar(false);
+    renderBoard();
+    if (state.tab === 'task' && state.taskID) renderTask();
+  } catch (e) {
+    if (seq !== boardSeq) return;
+    boardFail++;
+    if (boardFail >= LINK_FAIL_SHOW) showLinkBar(true);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+loadBoard();
+syncBackBtn();
+syncSnapBtn();
+syncQClear();
+setInterval(() => loadBoard(false), 3000);
+setInterval(tickElapsed, 1000);   // 局内秒表：本地递增，不重新拉 board
+document.addEventListener('visibilitychange', () => { if (!document.hidden) loadBoard(); });
+</script>
+</body>
+</html>
