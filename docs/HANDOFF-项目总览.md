@@ -46,20 +46,20 @@
 2. 报「警告：进程没起来，看 app.log」通常是**手工起的 `tarkovmap.exe` 占着 127.0.0.1:8787** —— 先 `Stop-Process` 掉它。部署后用 `TarkovLocalMap.exe`，不要再用 `tarkovmap.exe`。
 3. 本机**没有** `pwsh` 这个可执行名，脚本一律用 `powershell`；**没有** `node`，所以 `web/app.js` 不能 `node --check`。
 
-`build.ps1` **自带工具链绝对路径**（`.build\go\bin\go.exe`、`.build\gopath\bin\goversioninfo.exe`），所以它不需要你先设 `PATH`。上面 §二 第一段代码块里那条 `PATH=D:\dsh-tmp\goroot\go\bin` 是**手工敲 `go build` 时**用的，两套 go 都是 go1.23.4，任选其一即可。
+`build.ps1` **自带工具链绝对路径**（`.build\go\bin\go.exe`、`.build\gopath\bin\goversioninfo.exe`），所以它不需要你先设 `PATH`。**手工敲命令也一样走项目内自带的 `.\.build\go\bin\go.exe`**（go1.23.4 windows/amd64），全仓只有这一套 Go；本机 `PATH` 里默认没有 `go`，裸敲 `go build` / `go test` 会直接失败。
 
 手工编译（改前端后快速验证）用这条，注意 `-H windowsgui` 不能省（省了会挂黑框）：
 
 ```powershell
-$env:PATH="D:\dsh-tmp\goroot\go\bin;$env:PATH"; $env:GOPROXY="https://goproxy.cn,direct"
-go build -o tarkovmap.exe . ; go vet ./... ; go test ./...
+$env:GOPROXY="https://goproxy.cn,direct"
+.\.build\go\bin\go.exe build -o tarkovmap.exe . ; .\.build\go\bin\go.exe vet ./... ; .\.build\go\bin\go.exe test ./...
 ```
 
 ### 本机环境事实（踩过就记住）
 
 | 东西 | 实际情况 |
 | --- | --- |
-| Go | `.build\go\bin\go.exe`（项目内自带，build.ps1 用这个）与 `D:\dsh-tmp\goroot\go\bin\go.exe`，都是 go1.23.4 windows/amd64。**PATH 里没有 go** |
+| Go | `.build\go\bin\go.exe`（项目内自带，build.ps1 与手工命令都用这个），go1.23.4 windows/amd64。**PATH 里没有 go** |
 | git | `.tools\git\cmd\git.exe`（`.tools/` 已被 ignore）。**PATH 里没有 git**，直接敲 `git` 会失败 |
 | Python | `D:\Python\Python314\python.exe`（`tools/` 下生成器要用） |
 | 没有的 | `pwsh`、`node`、`npm`、`adb`（`/phone/open` 需要用户自己装 platform-tools） |
@@ -188,10 +188,10 @@ Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
 | 场景 | 命令 |
 | --- | --- |
 | 编译 + 全部单测 | `& powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -SkipDeploy` |
-| 只跑单测 | `go test -count=1 ./...`（37 个 `*_test.go` / 186 个 `Test*` 函数，覆盖 cleaner/cleaner_purge/questlog/questgen/taskscan/raid/unlock/prereq/taskfir/hideoutlevels/itemneeds/follow/phone/phone_scan/phone_marker/mini_remote/main/p2security/atomicfile/taskpoints） |
+| 只跑单测 | `.\.build\go\bin\go.exe test -count=1 ./...`（37 个 `*_test.go` / 186 个 `Test*` 函数，覆盖 cleaner/cleaner_purge/questlog/questgen/taskscan/raid/unlock/prereq/taskfir/hideoutlevels/itemneeds/follow/phone/phone_scan/phone_marker/mini_remote/main/p2security/atomicfile/taskpoints） |
 | 前端契约（不用起 exe） | `python tools/contract_check.py` —— 按 `web/app.js → web/app-route.js → web/app-mini.js → web/app-panels.js` 拼接后断言 10 组契约（`mergeNearSteps` 三处、唯一公式、不挂 `pointerdown`、ids+done、`--inv` 反缩放、面板不自己滚、返回栈），全 PASS 退出 0 |
-| 截图回放识别 | `$env:TARKOV_SHOT_DIR='D:\TarkovScreenshots'; $env:TARKOV_SHOT_GLOB='2026-11-30*00-2[78]*.png'; go test -run TestScanRealShots -v ./...`（不设 `TARKOV_SHOT_DIR` 或目录里没匹配图 → `t.Skip`；跑通但合计 0 命中 → 失败） |
-| 抓一张识别回归 | `$env:TARKOV_PHONE_SHOT='<装备界面 png>'; go test -run TestPhoneScanRealShot -v .` —— **必须走 `ocrRowsMulti`**（1.0+2.0 双档合并）；未设变量 → `t.Skip`（不再回落截图目录）；跑起来时断「连续两遍行数/件数/名字序列一致」+ 命中 > 0，基线图 `2026-12-05[17-08]…_7.01 (0).png` 另断 98 行 / 23 件 |
+| 截图回放识别 | `$env:TARKOV_SHOT_DIR='D:\TarkovScreenshots'; $env:TARKOV_SHOT_GLOB='2026-11-30*00-2[78]*.png'; .\.build\go\bin\go.exe test -run TestScanRealShots -v ./...`（不设 `TARKOV_SHOT_DIR` 或目录里没匹配图 → `t.Skip`；跑通但合计 0 命中 → 失败） |
+| 抓一张识别回归 | `$env:TARKOV_PHONE_SHOT='<装备界面 png>'; .\.build\go\bin\go.exe test -run TestPhoneScanRealShot -v .` —— **必须走 `ocrRowsMulti`**（1.0+2.0 双档合并）；未设变量 → `t.Skip`（不再回落截图目录）；跑起来时断「连续两遍行数/件数/名字序列一致」+ 命中 > 0，基线图 `2026-12-05[17-08]…_7.01 (0).png` 另断 98 行 / 23 件 |
 | 单页 OCR 复核 | `$env:OCR_IMAGE='<png 绝对路径>'; $env:OCR_SCALE='1.0'; & powershell -NoProfile -ExecutionPolicy Bypass -File .\ocr.ps1` → 输出 `---TEXT---` / `---ROWS---`（`x\ty\tw\th\ttext`，坐标已除回原图） |
 | 窗口像素验证 | PowerShell `System.Drawing` `CopyFromScreen` + `GetPixel`，连拍多帧比 `distinct` |
 | 任务区块覆盖率（底图/楼层改动） | `_probe/official-svg/zonefit.html`、`zonefit-layers.html`、`zent.html` —— **不许下降** |
@@ -371,7 +371,7 @@ Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
 ### C. 改 Go 逻辑
 
 ```
-1. go vet . && go test ./...（用 .build\go\bin\go.exe 或 D:\dsh-tmp\goroot\go\bin\go.exe）
+1. .\.build\go\bin\go.exe vet . ; .\.build\go\bin\go.exe test ./...
 2. 补/改对应 *_test.go（37 个测试文件、186 个 Test 函数）
 3. .\build.ps1 -Bump patch 出包（自检会验 Subsystem=2 与 FileVersion）
 4. 看 app.log 最后几行确认起来了
