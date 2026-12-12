@@ -555,6 +555,11 @@ function floorMatch(p) {
   if (!p.f) return true;
   const floors = (currentMapObj && currentMapObj.Floors) || [];
   if (floors.length < 2) return true;
+  // 新数据（update.go 的 pickFloorKey / pickFloorKeyAt 生成）里 `f` 就是楼层标识本身，
+  // 与 floorKeyOf 同构。app-route.js 的 nearestTransitOnFloor 早就是按 `p.f === floorKey`
+  // 比的，说明这才是图层的正式形状 —— 只认数字楼层号会让工厂（f = "maps/Factory.svg#Ground_Floor"）
+  // 的钥门、资源、刷怪整层静默消失。所以先按标识精确比，对不上再退回老的楼层号。
+  if (floors.some(f => floorKeyOf(f) === p.f)) return p.f === floorKey;
   const idx = floorIndexFor(p.f);
   if (idx < 0) return false;
   return floorKeyOf(floors[idx]) === floorKey;
@@ -1263,10 +1268,44 @@ fetch('mapinfo.json').then(r => r.ok ? r.json() : null).then(d => {
 const image = document.querySelector('img');
 const mapsvg = document.querySelector('#mapsvg');
 const svgCache = new Map();
-function floorKeyOf(f) { return (f.Image || '') + (f.Group ? '#' + f.Group : ''); }
+// 楼层标识必须与后端 raid.go 的 floorKey(p) 逐字符同构，三段拼法：
+//   Image                  一层一个文件的图（实验室、破冰船）
+//   Image#key=<Key>        储备站、街区：6 层共用一张底图，只有楼层号能分开
+//   Image#<Group>          工厂：同一张 SVG 里按分组切层
+// 少了 #key= 那一段，储备站/街区的 6 个楼层按钮 dataset.key 全是同一个底图路径，
+// POST manual-floor 永远命中第一层（地下），后端回包的 FloorKey 也对不上任何按钮。
+function floorKeyOf(f) {
+  if (!f) return '';
+  let key = f.Image || '';
+  if (f.Key) key += '#key=' + f.Key;
+  if (f.Group) key += '#' + f.Group;
+  return key;
+}
 // 任务区块自带的楼层号（数据更新时按点位高度算好）；老数据没有 floor 就退回按底图文件判断。
 function zoneFloorKey(z) { return z.floor || z.image; }
-function zoneOnFloor(z) { return zoneFloorKey(z) === floorKey; }
+// 「这张图是不是多层共用同一张底图」——只有储备站、街区是这样（Floors 全部指向同一个 Image）。
+//
+// 这条判据不能放宽成「区域底图 == 地图底图」：实验室的 map.Image 恰好就是第一层
+// （maps/floor-18.png），放宽之后站在二层会把一层的 4 个区域框画出来。
+function floorImagesShared(map) {
+  const floors = (map && map.Floors) || [];
+  if (floors.length < 2) return false;
+  const first = floors[0].Image || '';
+  return !!first && floors.every(f => (f.Image || '') === first);
+}
+// 「这块区域是不是在当前层」。
+//
+// 判据一：楼层标识逐字符相等（新数据，update.go 的 pickFloorKey 生成的就是同构串）。
+// 判据二（兼容）：多层共用底图的老数据只写了底图路径、没有楼层号 —— 储备站 47 个、
+// 街区 85 个 zone 全是这种（floor 为 null、image 是 maps/Reserve.svg）。楼层标识加了
+// #key= 之后它们一条都对不上，整张图的区域框会静默消失（不报错，只是图上什么都没有）。
+// 这条兜底只对「共用底图」的图生效，且等价于加 #key= 之前的行为。
+function zoneOnFloor(z) {
+  const fk = zoneFloorKey(z);
+  if (!fk) return false;
+  if (fk === floorKey) return true;
+  return fk === floorImage && floorImagesShared(currentMapObj);
+}
 function floorName(key) {
   const f = ((currentMapObj && currentMapObj.Floors) || []).find(x => floorKeyOf(x) === key);
   return f ? (f.Name || '别的楼层') : '别的楼层';

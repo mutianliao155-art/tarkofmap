@@ -101,7 +101,12 @@ func registerMapRoutes(mux *http.ServeMux, env *appEnv) {
 		if supported && logError == nil && !previous {
 			position, shotAt, err = latestWithTime(env.folder, m, active.Since)
 			if position != nil {
-				m.Projection = m.floor(position.Y)
+				// 必须走三维判层，不能只看高度：储备站/街区同一 x/z 上叠着 6 层，
+				// floor(y) 只按高度带命中，同一栋楼的一楼与二楼、以及负一层管道与地面
+				// 分不开（v1.3.11 审查实测：储备站 14/95、街区 3/14 个标定点与 floorAt 不一致）。
+				// floorAt 内部在没有 FloorSamples 时原样退回 floor(y)，所以无样本图零回归；
+				// 与 main.go 的 parse() 用的是同一个函数，箭头投影与接口报的楼层不会再分叉。
+				m.Projection = m.floorAt(position.Y, position.X, position.Z)
 				updateLatestShot(position.Name)
 			}
 		}

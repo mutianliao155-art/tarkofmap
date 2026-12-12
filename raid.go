@@ -50,13 +50,30 @@ type Map struct {
 	FloorSampleYRadius float64       `json:"FloorSampleYRadius,omitempty"`
 }
 
-// floorKey 是「同一张底图上不同楼层」的唯一标识：普通楼层就是图层文件路径，
-// 同一张矢量图按分组切层的楼层（工厂）用 路径#分组名。
+// floorKey 是「同一张底图上不同楼层」的唯一标识，由三段拼成，每一段都有图在用它：
+//
+//	Image                    一层一个文件的图（实验室、破冰船）只靠这一段就唯一；
+//	Image#key=<Key>          储备站、街区：6 层共用一张 Reserve.svg / StreetsOfTarkov.svg，
+//	                         Image 逐字节相同，只有游戏楼层号（"-1"/"1".."5"）能分开；
+//	Image#<Group>            工厂：同一张 SVG 里按分组切层，Group 才是层标识；
+//	Image#key=<Key>#<Group>  两段都有时按这个顺序拼（目前没有这种图，但规则要定死）。
+//
+// 少了 #key= 那一段的后果（v1.3.11 审查复现）：储备站/街区 6 个楼层的标识完全一样，
+// floorByKey 只会命中 Floors 的第一条（地下），于是「手动选层」全部被认成地下，
+// 前端 6 个楼层按钮的 dataset.key 也全是同一个底图路径。
+//
+// **前端 web/app.js 的 floorKeyOf(f) 必须与这里逐字符同构**（Image + "#key=" + Key +
+// "#" + Group）。两边分叉就会出现「按钮高亮对不上、手动切层与自动判层各说各话」，
+// 而这类不一致不会报错，只会静默落到错误的楼层。
 func floorKey(p Projection) string {
-	if p.Group == "" {
-		return p.Image
+	key := p.Image
+	if p.Key != "" {
+		key += "#key=" + p.Key
 	}
-	return p.Image + "#" + p.Group
+	if p.Group != "" {
+		key += "#" + p.Group
+	}
+	return key
 }
 
 // merge 把楼层条目里没写的投影字段补齐成整张图的值。
