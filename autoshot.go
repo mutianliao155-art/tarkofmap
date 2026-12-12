@@ -294,6 +294,68 @@ func pressShotKey() {
 	procKeybdEvent.Call(b.VK, b.Scan, flags|keyeventfKeyup, 0)
 }
 
+// autoShotObserve 是按下截图键之后观察新落盘 PNG 的时长。
+//
+// 游戏从收到按键到把图写进磁盘通常几百毫秒，给到 3 秒足够；这个观察在后台 goroutine
+// 里跑，不拖慢发图节奏。宁可晚 3 秒登记，也不要凭时间窗猜出归属。
+// 变量而不是常量：单测要把它压到几百毫秒，否则每条用例都要白等满 3 秒。
+var autoShotObserve = 3 * time.Second
+
+// shotPNGNames 只列文件名，不逐个 stat：它在每次按键前后各取一次，
+// 目录里可能有几百张图，这条路径不该为每张都拿一遍 FileInfo。
+func shotPNGNames(folder string) (map[string]bool, error) {
+	if folder == "" {
+		return nil, os.ErrNotExist
+	}
+	entries, err := os.ReadDir(folder)
+	if err != nil {
+		return nil, err
+	}
+	names := make(map[string]bool, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".png") {
+			continue
+		}
+		names[e.Name()] = true
+	}
+	return names, nil
+}
+
+// observeNewShotFile 在后台短暂观察截图目录，把「确认是本程序产出的那一张」登记进 shotmarks。
+//
+// 只认「窗口内恰好出现 1 张新增 PNG」。0 张（游戏没写盘/写慢了）或 ≥2 张
+// （玩家恰好也按了截图键、或有别的程序往目录里丢图）都无法确定哪张是我们的，
+// 一律不登记 —— 未登记的文件在 runShotClean 里走 fail-closed 判据，宁可留着占硬盘。
+func observeNewShotFile(folder string, before map[string]bool) {
+	if folder == "" || before == nil {
+		return
+	}
+	go func() {
+		deadline := time.Now().Add(autoShotObserve)
+		var added []string
+		for {
+			if names, err := shotPNGNames(folder); err == nil {
+				added = added[:0]
+				for name := range names {
+					if !before[name] {
+						added = append(added, name)
+					}
+				}
+				if len(added) >= 2 {
+					return // 归属不明：期间混进了别的 PNG，一个都不登记
+				}
+			}
+			if !time.Now().Before(deadline) {
+				break
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+		if len(added) == 1 {
+			markAutoShotFile(added[0])
+		}
+	}()
+}
+
 // tryAutoShot 发一次截图，返回 (是否发出, 没发的原因)。
 func tryAutoShot() (bool, string) {
 	if allScan.isRunning() {
@@ -305,8 +367,14 @@ func tryAutoShot() (bool, string) {
 	if currentShotKey().Name == "" {
 		return false, "读不到游戏截图键设置"
 	}
+	// 按键前拍个文件名快照：按完之后只有「快照里没有的名字」才可能是这次产生的。
+	before, err := shotPNGNames(shotFolder)
+	if err != nil {
+		before = nil // 取不到快照就别猜，时间戳照记，清理时 fail-closed 会保住它
+	}
 	pressShotKey()
 	markAutoShot(time.Now())
+	observeNewShotFile(shotFolder, before)
 	shotState.Lock()
 	shotState.Shots++
 	shotState.Last = time.Now().Format("15:04:05")

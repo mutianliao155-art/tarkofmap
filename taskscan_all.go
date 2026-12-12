@@ -238,6 +238,9 @@ func runAllTaskScan(folder, dir string) {
 			allScan.finish("按了截图键但没等到新截图：游戏里的截图键是不是改了？")
 			return
 		}
+		// 已经拿到确认的新文件名，精确登记归属：清理时不必再靠时间窗盲猜。
+		// 时间戳标记 markAutoShot 只作为历史兼容的兜底，不再承担判定职责。
+		markAutoShotFile(name)
 		seen[name] = true
 		allScan.addShot(name, page)
 

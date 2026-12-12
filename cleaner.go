@@ -11,9 +11,17 @@ import (
 )
 
 // 自动截图每隔几秒按一次，一局就能堆几百张。而截图文件夹是游戏自己在用的正式目录，
-// 玩家手动按截图键拍的也躺在里面，所以清理只针对「本程序按出来的」那些：
-// 每按一次记一个时间点（落盘到 shotmarks.json），清理时看文件修改时间是否落在
-// 某个时间点后面 5 秒内来判定，手动截图永远不会被动。
+// 玩家手动按截图键拍的也躺在里面，所以清理只针对「本程序按出来的」那些。判据有两路：
+//
+//  1. 精确文件名（首选）：按完键、确认新落盘的那张图之后把名字登记进 shotmarks.json
+//     的 "files"（markAutoShotFile）。这是唯一可信的归属。
+//  2. 历史时间点（"marks"，老版本只有这个）：每按一次记一个时间点，只能说明「这个时刻
+//     按过一次键」。3 秒/5 秒间隔时相邻窗口首尾相连，整段时间都落窗 —— 所以**不许**
+//     单文件独立落窗就判定，必须按时间窗连通分量做「文件 ↔ 标记」碰撞检测：
+//     每个按键最多对应 1 张自动截图，分量里文件数多于标记数就是归属不明（混进了手动
+//     截图或别的 PNG），该分量内所有未确权文件一律保留。
+//
+// 归属不明就保留：少删几张只是占点硬盘，误删一张就是永久丢数据。
 
 const (
 	shotMarkBefore = 1 * time.Second // 文件可能比按键时间稍早一点
@@ -25,7 +33,8 @@ const (
 
 var shotMarks struct {
 	sync.Mutex
-	times    []int64
+	times    []int64  // 按键时间点（秒），升序
+	files    []string // 精确登记过的自动截图文件名，旧 → 新，同样受 shotMarkCap 封顶
 	loaded   bool
 	dirty    bool // 有还没落盘的新标记：退出时 flushShotMarks 靠它判断要不要写
 	lastSave time.Time
@@ -49,7 +58,8 @@ func loadShotMarks() {
 	shotMarks.Unlock()
 
 	var file struct {
-		Marks []int64 `json:"marks"`
+		Marks []int64  `json:"marks"`
+		Files []string `json:"files,omitempty"` // 老版本没有这个键：读不到就是空集合，纯时间窗兜底
 	}
 	data, err := os.ReadFile(shotMarksPath())
 	if err != nil {
@@ -65,13 +75,18 @@ func loadShotMarks() {
 	if len(shotMarks.times) > shotMarkCap {
 		shotMarks.times = shotMarks.times[len(shotMarks.times)-shotMarkCap:]
 	}
+	shotMarks.files = file.Files
+	if len(shotMarks.files) > shotMarkCap {
+		shotMarks.files = shotMarks.files[len(shotMarks.files)-shotMarkCap:]
+	}
 	shotMarks.Unlock()
 }
 
 func saveShotMarksLocked() {
 	file := struct {
-		Marks []int64 `json:"marks"`
-	}{Marks: shotMarks.times}
+		Marks []int64  `json:"marks"`
+		Files []string `json:"files,omitempty"`
+	}{Marks: shotMarks.times, Files: shotMarks.files}
 	data, err := json.Marshal(file)
 	if err != nil {
 		return
@@ -88,6 +103,35 @@ func markAutoShot(t time.Time) {
 	shotMarks.Lock()
 	defer shotMarks.Unlock()
 	shotMarks.times = appendShotMark(shotMarks.times, t.Unix(), shotMarkCap)
+	shotMarks.dirty = true
+	if time.Since(shotMarks.lastSave) > 10*time.Second {
+		saveShotMarksLocked()
+	}
+}
+
+// markAutoShotFile 精确登记「这张 PNG 是本程序按出来的」，是清理时唯一可信的归属。
+//
+// 时间点只能说明「那一秒按过键」，隔 3~5 秒连按时整段时间都落窗，落窗的手动截图
+// 会被一起算成自动的（v1.3.11 审查报告里的 TestAuditManual 就是这条）。
+// 只有确认了新落盘的文件名，才敢写进这里。
+func markAutoShotFile(name string) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return
+	}
+	loadShotMarks()
+	shotMarks.Lock()
+	defer shotMarks.Unlock()
+	// 同名重复登记只留一份：files 是「哪些文件属于我」的集合，不是按键流水。
+	for i := len(shotMarks.files) - 1; i >= 0; i-- {
+		if shotMarks.files[i] == name {
+			return
+		}
+	}
+	shotMarks.files = append(shotMarks.files, name)
+	if len(shotMarks.files) > shotMarkCap {
+		shotMarks.files = shotMarks.files[len(shotMarks.files)-shotMarkCap:]
+	}
 	shotMarks.dirty = true
 	if time.Since(shotMarks.lastSave) > 10*time.Second {
 		saveShotMarksLocked()
@@ -135,6 +179,10 @@ func flushShotMarks() bool {
 }
 
 // isAutoShot 判断某个文件的修改时间是否落在某次自动按键附近。
+//
+// 注意：这只是「落窗」这一层的判据，单独用它判定归属会被相邻按键的重叠窗口骗到
+// （3 秒/5 秒间隔时窗口首尾相连，整段时间里任何 PNG 都落窗）。真正决定删不删的是
+// shotAutoNames 的碰撞检测，本函数只服务于历史用例与单点查询。
 func isAutoShot(mod time.Time) bool {
 	loadShotMarks()
 	sec := mod.Unix()
@@ -145,6 +193,110 @@ func isAutoShot(mod time.Time) bool {
 	hi := sec + int64(shotMarkBefore/time.Second)
 	i := sort.Search(len(shotMarks.times), func(i int) bool { return shotMarks.times[i] >= lo })
 	return i < len(shotMarks.times) && shotMarks.times[i] <= hi
+}
+
+// shotMarkSpan 是一段「窗口彼此重叠」的按键标记的连通分量。
+type shotMarkSpan struct {
+	from, to int64 // 这段所有窗口的并集（秒）
+	marks    int   // 段内按键次数
+	lastMark int64 // 段内最后一个标记（判断下一段是否与之相接）
+}
+
+// shotMarkSpans 把按键时间点折成连通分量。
+//
+// 单次按键的归属窗口是 [标记-1s, 标记+5s]：文件可能比按键稍早一点落盘（缓存刷盘），
+// 也可能晚几秒（游戏写盘慢）—— 与 isAutoShot 的偏移完全一致。两次按键相隔 ≤6 秒时
+// 两个窗口首尾相接，文件落在这段时间里根本无法区分是哪一次按出来的；3 秒/5 秒的
+// 自动间隔正好整段重叠，所以必须以「段」为单位判定，不能逐文件独立落窗。
+func shotMarkSpans(marks []int64) []shotMarkSpan {
+	before := int64(shotMarkBefore / time.Second)
+	after := int64(shotMarkAfter / time.Second)
+	spans := make([]shotMarkSpan, 0, len(marks))
+	for _, m := range marks {
+		if n := len(spans); n > 0 && m-spans[n-1].lastMark <= before+after {
+			spans[n-1].lastMark = m
+			spans[n-1].to = m + after
+			spans[n-1].marks++
+			continue
+		}
+		spans = append(spans, shotMarkSpan{from: m - before, to: m + after, marks: 1, lastMark: m})
+	}
+	return spans
+}
+
+// shotAutoNames 返回 files 里「确认属于本程序按出来」的那些名字。
+//
+// 两层判据，宁可少认不可错认：
+//  1. 精确登记（shotMarks.files）—— 按完键确认了新落盘的文件名，直接认定。
+//  2. 只有历史时间戳的老标记 —— 按连通分量做「文件 ↔ 标记」碰撞检测：
+//     每个按键最多对应 1 张截图，所以分量内**落窗文件总数**（含已登记的那些）
+//     不能超过分量内的标记数。超了就说明这段时间里混进了别的 PNG（手动截图、
+//     同秒连拍、改过名的文件），分量内所有未确权文件全部视为归属不明、一个都不删。
+//     没超时按 1-to-1 认领（现有间隔 1 分钟的用例走这条）。
+//
+// 返回的集合只包含 files 里真实存在的名字。
+func shotAutoNames(files []shotFile) map[string]bool {
+	auto := make(map[string]bool, len(files))
+	if len(files) == 0 {
+		return auto
+	}
+	loadShotMarks()
+	shotMarks.Lock()
+	marks := append([]int64(nil), shotMarks.times...)
+	registered := make(map[string]bool, len(shotMarks.files))
+	for _, name := range shotMarks.files {
+		registered[name] = true
+	}
+	shotMarks.Unlock()
+
+	type cand struct {
+		name  string
+		sec   int64
+		owned bool // 已精确登记
+	}
+	all := make([]cand, 0, len(files))
+	for _, f := range files {
+		owned := registered[f.Name]
+		if owned {
+			auto[f.Name] = true // 精确登记：唯一可信的归属
+		}
+		all = append(all, cand{name: f.Name, sec: f.Mod.Unix(), owned: owned})
+	}
+	if len(marks) == 0 {
+		return auto
+	}
+	sort.Slice(marks, func(i, j int) bool { return marks[i] < marks[j] })
+	sort.Slice(all, func(i, j int) bool { return all[i].sec < all[j].sec })
+
+	// 两边一起扫：分量之间互不重叠，指针只会前进。
+	idx := 0
+	for _, sp := range shotMarkSpans(marks) {
+		for idx < len(all) && all[idx].sec < sp.from {
+			idx++ // 落在所有窗口之外：不是自动截图
+		}
+		start := idx
+		unknown := 0
+		for idx < len(all) && all[idx].sec <= sp.to {
+			if !all[idx].owned {
+				unknown++
+			}
+			idx++
+		}
+		if unknown == 0 {
+			continue
+		}
+		if total := idx - start; total > sp.marks {
+			// 这段归属不明：落窗文件比按键还多，分不清哪张是程序拍的 —— 整段保留。
+			// 少删几张只占硬盘，误删一张是永久丢数据。
+			continue
+		}
+		for _, c := range all[start:idx] {
+			if !c.owned {
+				auto[c.name] = true
+			}
+		}
+	}
+	return auto
 }
 
 // shotCleanConfig 存 shotclean.json。
@@ -161,7 +313,10 @@ func shotCleanPath() string {
 }
 
 func loadShotCleanConfig() shotCleanConfig {
-	cfg := shotCleanConfig{Enabled: true, Keep: 300}
+	// 默认关闭：没有 shotclean.json 时一律不删。首次启动就默认开启永久删除，
+	// 等于把一个还没被验证过的判据直接接到用户唯一的截图目录上。
+	// 用户在页面上显式保存过（文件存在）之后，才按配置值生效。
+	cfg := shotCleanConfig{Enabled: false, Keep: 300}
 	if data, err := os.ReadFile(shotCleanPath()); err == nil {
 		var c shotCleanConfig
 		if json.Unmarshal(data, &c) == nil {
@@ -334,11 +489,7 @@ func refreshShotCounts(dir string) {
 	total, auto := 0, 0
 	if err == nil {
 		total = len(files)
-		for _, f := range files {
-			if isAutoShot(f.Mod) {
-				auto++
-			}
-		}
+		auto = len(shotAutoNames(files))
 	}
 	shotClean.Lock()
 	shotClean.Total, shotClean.Auto = total, auto
@@ -362,9 +513,12 @@ func runShotClean(dir string, force bool) (deleted int, freed int64, err error) 
 	if err != nil {
 		return 0, 0, err
 	}
-	auto := make([]shotFile, 0, len(files))
+	// 归属判定走 shotAutoNames：精确登记的文件直接认定，只有历史时间戳的走碰撞检测，
+	// 归属不明的整段保留。别退回「逐文件 isAutoShot」——那正是误删手动截图的判据。
+	owned := shotAutoNames(files)
+	auto := make([]shotFile, 0, len(owned))
 	for _, f := range files {
-		if isAutoShot(f.Mod) {
+		if owned[f.Name] {
 			auto = append(auto, f)
 		}
 	}
