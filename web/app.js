@@ -1960,6 +1960,10 @@ function persistTasks() {
   // 开页面点一下别的按钮就全没了。进度没就绪就一个字节都不许写。
   // 回滚：删掉这两行（外面那处 + 定时器里那处）即可恢复旧行为。
   if (!taskStateReady) return;
+  // 本地有未落盘的勾选：打脏标记，并把「最后一次与服务端对齐时的集合」当三向合并的基准。
+  // 晚到的任务轮询靠它认出「哪几项是玩家本地撤掉的、哪几项是本地新加的」，不再整份覆盖。
+  const sync = applyTaskState._sync || (applyTaskState._sync = {dirty: false, baseIds: new Set(), baseDone: new Set(), baseStory: new Set(), baseStoryDone: new Set()});
+  sync.dirty = true;
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => {
     // 必须归零：这个变量留着上一次的定时器 id 就永远为真，
@@ -1973,10 +1977,22 @@ function persistTasks() {
     if (taskStateReady) { payload.story = [...storyActive]; payload.storyDone = [...storyDone]; }
     fetch('tasks-selected', {method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(payload)})
-      .then(r => r.ok ? r.json() : null)
+      .then(r => {
+        // 非 2xx 也走 catch：保存没成功，本地改动就还算「没落盘」，脏标记必须留着。
+        if (!r.ok) throw new Error('tasks-selected ' + r.status);
+        return r.json();
+      })
       .then(applyServerPrereqs)
-      .then(() => { savingNow = false; })
-      .catch(() => { savingNow = false; });
+      .then(() => {
+        // 本地集合已经落盘，这就是新的合并基准；还有下一次保存排着队时脏标记不能被清掉。
+        sync.baseIds = new Set(selectedTasks);
+        sync.baseDone = new Set(doneTasks);
+        sync.baseStory = new Set(storyActive);
+        sync.baseStoryDone = new Set(storyDone);
+        if (!saveTimer) sync.dirty = false;
+        savingNow = false;
+      })
+      .catch(() => { sync.dirty = true; savingNow = false; });
   }, 150);
 }
 // 服务端保存时会再按前置链补一次完成（手机端、旧页面走的是同一条保存路径，
@@ -3896,10 +3912,17 @@ function stateSigOf(d) {
   return list(d && d.ids) + '|' + list(d && d.done) + '|' + list(d && d.story) + '|' + list(d && d.storyDone);
 }
 function applyTaskState(d) {
+  const sync = applyTaskState._sync || (applyTaskState._sync = {dirty: false, baseIds: new Set(), baseDone: new Set(), baseStory: new Set(), baseStoryDone: new Set()});
   selectedTasks = new Set((d && d.ids) || []);
   doneTasks = new Set((d && d.done) || []);
   storyActive = new Set((d && d.story) || []);
   storyDone = new Set((d && d.storyDone) || []);
+  // 整份套用服务端状态 = 本地和服务端已经对齐，脏标记清零、基准就地刷新。
+  sync.dirty = false;
+  sync.baseIds = new Set(selectedTasks);
+  sync.baseDone = new Set(doneTasks);
+  sync.baseStory = new Set(storyActive);
+  sync.baseStoryDone = new Set(storyDone);
   taskStateReady = true;
   taskSig = '';
   renderTasks();
@@ -3910,15 +3933,47 @@ function applyTaskState(d) {
 function pollTaskState() {
   if (statePollBusy || savingNow || saveTimer) return;
   statePollBusy = true;
+  const sync = applyTaskState._sync || (applyTaskState._sync = {dirty: false, baseIds: new Set(), baseDone: new Set(), baseStory: new Set(), baseStoryDone: new Set()});
   fetchT('tasks-selected', {cache: 'no-store'}, 8000)
     .then(r => r.ok ? r.json() : null)
     .then(d => {
       statePollBusy = false;
       if (!d) return;
       const sig = stateSigOf(d);
-      if (sig === lastStateSig) return;
+      // 请求在途期间玩家可能又勾了任务（persistTasks 排着定时器）：这时候直接 applyTaskState
+      // 会把本地集合整份盖掉，刚勾的 B 静默丢失。先看有没有待保存的本地修改。
+      const pending = Boolean(saveTimer || savingNow || sync.dirty);
+      if (sig === lastStateSig && !pending) return;
+      if (!pending) {
+        lastStateSig = sig;
+        applyTaskState(d);
+        return;
+      }
+      // 三向合并：以服务端最新列表为底，剔除「基准里有、本地已移除」的（撤销意图），
+      // 再并进本地当前集合（未保存的勾选），所以晚到的 {ids:[A]} 吃不掉本地的 B，
+      // 后台完成的 C 又能并进 doneTasks，下一次保存同时带上 B 与 C。
+      const merge = (serverList, base, local) => {
+        const out = new Set();
+        for (const id of (serverList || [])) out.add(id);
+        for (const id of base) if (!local.has(id)) out.delete(id);
+        for (const id of local) out.add(id);
+        return out;
+      };
+      selectedTasks = merge(d && d.ids, sync.baseIds, selectedTasks);
+      doneTasks = merge(d && d.done, sync.baseDone, doneTasks);
+      storyActive = merge(d && d.story, sync.baseStory, storyActive);
+      storyDone = merge(d && d.storyDone, sync.baseStoryDone, storyDone);
+      // 已完成的不能同时挂在进行中（服务端保存时也是这么规整的）。
+      for (const id of doneTasks) selectedTasks.delete(id);
+      sync.baseIds = new Set((d && d.ids) || []);
+      sync.baseDone = new Set((d && d.done) || []);
+      sync.baseStory = new Set((d && d.story) || []);
+      sync.baseStoryDone = new Set((d && d.storyDone) || []);
       lastStateSig = sig;
-      applyTaskState(d);
+      taskStateReady = true;
+      taskSig = '';
+      renderTasks();
+      try { refreshPoiLayers(); } catch (_) {}
     })
     .catch(() => { statePollBusy = false; });
 }
