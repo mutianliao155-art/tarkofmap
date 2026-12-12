@@ -1,4 +1,4 @@
-package main
+package fsutil
 
 import (
 	"os"
@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// writeFileAtomic 原子落盘：先写一个**唯一名字**的临时文件，再 os.Rename 顶掉目标。
+// WriteFileAtomic 原子落盘：先写一个**唯一名字**的临时文件，再 os.Rename 顶掉目标。
 //
 // 为什么不能直接 os.WriteFile：它只做「打开（截断）→ 写」两步，中途崩了/断电/被杀进程，
 // 目标文件就剩半截 JSON。这些文件（tasks-selected.json / layers.json / hideout-levels.json）
@@ -24,17 +24,17 @@ import (
 //
 // 失败时要把临时文件删掉：留着它既占位置，也会让下一次写盘多一个残留文件
 // （.gitignore 里 *.tmp 是被忽略的，所以肉眼还看不出来）。
-func writeFileAtomic(path string, data []byte) error {
+func WriteFileAtomic(path string, data []byte) error {
 	return writeFileAtomicOpt(path, data, true)
 }
 
-// writeFileAtomicNoSync 是不带 fsync 的变体：写盘路径和上面完全一样，只是不调 f.Sync()。
+// WriteFileAtomicNoSync 是不带 fsync 的变体：写盘路径和上面完全一样，只是不调 f.Sync()。
 //
 // 为什么要有：mini-window.json 在拖动窗口时每秒要写十几次，每次 fsync 都要等磁盘，
 // 拖动就会一顿一顿的。它丢的只是「最后一次位置」—— 断电后窗口回到上一个位置，
 // 用户顶多手动挪一下，不值得为它付同步写盘的代价。进度类文件（tasks-selected.json /
 // phone-loot.json）绝不能用这个变体。
-func writeFileAtomicNoSync(path string, data []byte) error {
+func WriteFileAtomicNoSync(path string, data []byte) error {
 	return writeFileAtomicOpt(path, data, false)
 }
 

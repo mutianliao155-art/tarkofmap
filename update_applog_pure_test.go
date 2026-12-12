@@ -1,20 +1,17 @@
 package main
 
-// update.go / taskpoints.go / applog.go 三块纯函数的边界测试：
+// update.go / taskpoints.go 两块纯函数的边界测试：
 //   - mapProjection / insideBase / pickFloorImage / pickFloorKey：坐标投影与楼层挑选，
 //     错了就是「箭头画在别的楼层」或「点位整体偏移」；全部用手搓 Map，不读 maps.json；
 //   - taskPoints 的运行期索引：byMap/byTask 的排序、指针直连 Maps（热替换契约）、
-//     跨图拼接顺序与空 receiver 的降级；
-//   - truncateTail：app.log 超限截断时不能把中文 UTF-8 劈成半个字符。
-//     优先在换行处切；「整份日志一行都没有换行」的退化分支走裸字节切，但生产代码
-//     已按 utf8.RuneStart 退到最近的 rune 边界（见文末测试），两个分支都不会切出半个汉字。
+//     跨图拼接顺序与空 receiver 的降级。
+//
+// applog.go 的 TruncateTail 三组用例已随文件迁到 internal/fsutil/applog_test.go。
 
 import (
-	"bytes"
 	"strconv"
 	"strings"
 	"testing"
-	"unicode/utf8"
 )
 
 // TestMapProjectionAffine 锁 u = A*x + B*z + C、v = D*x + E*z + F 的系数顺序。
@@ -298,64 +295,5 @@ func TestTaskPointsCountInfoAndName(t *testing.T) {
 	ei := empty.info()
 	if ei.Maps == nil || len(ei.Maps) != 0 || ei.Count != 0 {
 		t.Errorf("空库的 info 应是空 map / count 0，实际 %+v", ei)
-	}
-}
-
-// TestTruncateTailKeepsShortInput 短于上限时原样返回（不能多做一次拷贝或裁掉尾行）。
-func TestTruncateTailKeepsShortInput(t *testing.T) {
-	data := []byte("启动完成\n小地图就绪\n")
-	for _, keep := range []int{len(data), len(data) + 1024} {
-		if got := truncateTail(data, keep); !bytes.Equal(got, data) {
-			t.Errorf("keep=%d 时应原样返回，实际 %q", keep, got)
-		}
-	}
-}
-
-// TestTruncateTailStartsAtLineBoundary：超限时只从换行之后开始，
-// 即使切点落在中文中间也不能把半截汉字露出来。
-func TestTruncateTailStartsAtLineBoundary(t *testing.T) {
-	prefix := "旧的一行\n" // 13 字节
-	data := []byte(prefix + "第二行：中文内容\n第三行：退出\n")
-	// 让 cut = prefix 之后 4 字节 —— 正落在「第二行」的「二」中间。
-	keep := len(data) - (len(prefix) + 4)
-	got := truncateTail(data, keep)
-	if want := "第三行：退出\n"; string(got) != want {
-		t.Fatalf("应从切点之后第一个换行开始，want %q，got %q", want, got)
-	}
-	if !utf8.Valid(got) {
-		t.Fatalf("截断结果必须是合法 UTF-8，实际 %q", got)
-	}
-
-	// 切点正好落在换行上：换行后的整行保留。
-	if got := truncateTail([]byte("aaa\nbbb\n"), 5); string(got) != "bbb\n" {
-		t.Errorf("切点在换行上时应保留后一行，实际 %q", got)
-	}
-	// keep=0：返回空，不 panic。
-	if got := truncateTail([]byte("abc\ndef\n"), 0); len(got) != 0 {
-		t.Errorf("keep=0 应返回空切片，实际 %q", got)
-	}
-}
-
-// TestTruncateTailNoNewlineStaysOnRuneBoundary：整份日志一行都没有换行时，
-// truncateTail 走 data[cut:] 的裸字节切法，必须自己退到最近的 rune 边界。
-// cut 落在汉字中间就切出半个字符，而这段正是「崩溃前最后几行」—— 乱码出现在最该看的位置。
-func TestTruncateTailNoNewlineStaysOnRuneBoundary(t *testing.T) {
-	data := []byte("中文中文中文中文") // 每字 3 字节，共 24 字节
-	keep := 7                  // cut = 17，落在第 6 个字的第 2 字节
-	got := truncateTail(data, keep)
-	if !utf8.Valid(got) {
-		t.Fatalf("无换行时也不能切出半个汉字，实际 %q", got)
-	}
-	if !bytes.HasSuffix(data, got) {
-		t.Fatalf("截断结果必须是原文后缀，实际 %q", got)
-	}
-	if len(got) > keep {
-		t.Fatalf("截断后不该比 keep 还长：keep=%d got=%d", keep, len(got))
-	}
-	// 每个 keep 都过一遍：只要有任何一个切出非法 UTF-8，说明对齐写错了。
-	for keep := 1; keep <= len(data); keep++ {
-		if g := truncateTail(data, keep); !utf8.Valid(g) {
-			t.Fatalf("keep=%d 切出了非法 UTF-8：%q", keep, g)
-		}
 	}
 }

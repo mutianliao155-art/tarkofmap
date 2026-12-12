@@ -1,10 +1,11 @@
-package main
+package fsutil
 
 import (
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -17,7 +18,7 @@ func TestWriteFileAtomic(t *testing.T) {
 	path := filepath.Join(dir, "x.json")
 
 	// 1) 目标不存在时也能写（rename 到不存在的名字是合法的）。
-	if err := writeFileAtomic(path, []byte(`{"a":1}`)); err != nil {
+	if err := WriteFileAtomic(path, []byte(`{"a":1}`)); err != nil {
 		t.Fatalf("新写失败：%v", err)
 	}
 	got, err := os.ReadFile(path)
@@ -29,7 +30,7 @@ func TestWriteFileAtomic(t *testing.T) {
 	}
 
 	// 2) 覆盖：旧内容必须整份被顶掉，不能出现「旧的尾巴还在」。
-	if err := writeFileAtomic(path, []byte(`{"a":2}`)); err != nil {
+	if err := WriteFileAtomic(path, []byte(`{"a":2}`)); err != nil {
 		t.Fatalf("覆盖失败：%v", err)
 	}
 	got, _ = os.ReadFile(path)
@@ -65,7 +66,7 @@ func TestWriteFileAtomicTargetIsDir(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := writeFileAtomic(target, []byte("x")); err == nil {
+	if err := WriteFileAtomic(target, []byte("x")); err == nil {
 		t.Fatal("目标是目录时 rename 应该失败")
 	}
 	// 临时文件必须被清掉；留着它既占位置又会干扰下一次写盘。
@@ -90,7 +91,7 @@ func TestWriteFileAtomicSurvivesOldContent(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "keep.json")
 	want := `{"keep":"旧内容不能丢"}`
-	if err := writeFileAtomic(path, []byte(want)); err != nil {
+	if err := WriteFileAtomic(path, []byte(want)); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(path, 0o444); err != nil {
@@ -98,7 +99,7 @@ func TestWriteFileAtomicSurvivesOldContent(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = os.Chmod(path, 0o644) })
 
-	if err := writeFileAtomic(path, []byte(`{"new":1}`)); err == nil {
+	if err := WriteFileAtomic(path, []byte(`{"new":1}`)); err == nil {
 		t.Skip("当前平台允许覆盖只读文件，这条断言没有判别力（Windows 上会失败）")
 	}
 
@@ -131,7 +132,7 @@ func TestAtomicTempPathUnique(t *testing.T) {
 			t.Fatalf("临时文件名应以 %q 开头，实际 %q", path+".tmp.", tmp)
 		}
 		// pid 与序号都在名字里：跨进程 / 进程内都不会撞。
-		if !strings.Contains(tmp, "."+itoa(os.Getpid())+".") {
+		if !strings.Contains(tmp, "."+strconv.Itoa(os.Getpid())+".") {
 			t.Fatalf("临时文件名里没有 pid（跨进程会撞名）：%q", tmp)
 		}
 		if seen[tmp] {
@@ -181,7 +182,7 @@ func TestWriteFileAtomicConcurrent(t *testing.T) {
 	}
 
 	// 先写一份「正式格式」的初值：读者可能在任何一次写入之前就读到它。
-	if err := writeFileAtomic(path, bodyFor(0, 0)); err != nil {
+	if err := WriteFileAtomic(path, bodyFor(0, 0)); err != nil {
 		t.Fatal(err)
 	}
 
@@ -241,13 +242,13 @@ func TestWriteFileAtomicConcurrent(t *testing.T) {
 			for i := 0; i < rounds; i++ {
 				body := bodyFor(w, i)
 				// 读者一直在开这个文件，Windows 上 Go 的 open 不带 FILE_SHARE_DELETE，
-				// rename 顶替目标时会被拒（ACCESS_DENIED）。writeFileAtomic 自己已经重试
+				// rename 顶替目标时会被拒（ACCESS_DENIED）。WriteFileAtomic 自己已经重试
 				// 3×20ms，这里再给几轮重试：本测试要断言的是「内容不会坏」，
 				// 不是「在持续读压下每次 rename 都能一次成功」（后者是 Windows 的物理限制，
 				// 真实代码遇到它只记一条日志，下一拍再写）。
 				var err error
 				for attempt := 0; attempt < 10; attempt++ {
-					if err = writeFileAtomic(path, body); err == nil {
+					if err = WriteFileAtomic(path, body); err == nil {
 						break
 					}
 					time.Sleep(5 * time.Millisecond)
