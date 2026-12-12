@@ -435,6 +435,28 @@ func newestApplicationLog(root string) (string, error) {
 	return path, nil
 }
 
+// raidEnded 报告上一局是否已经收尾：回菜单（Phase == phaseMenu），
+// 或者已经写下过 Ended。两条都成立不了就是「同一局还在继续」。
+//
+// 这个判据是「新一局」与「同一局内转图」的唯一分界，别再加别的信号：
+// 同一局内 [Transit] / scene preset 会重复出现，而 RaidId 在转图时是否换号
+// 各版本日志并不一致，拿它当分界会在合法转图时把本局计时清零。
+func raidEnded(cur raid) bool {
+	return cur.Phase == phaseMenu || !cur.Ended.IsZero()
+}
+
+// beginRaid 在「上一局已经结束、现在进入新一局」的边界上清掉跨局状态。
+//
+// 同一局内的转图必须原样返回 —— 那是合法延续，清掉就会把本局计时重置成转图时刻。
+// 保留 Side / Session：它们属于「这次登录」而不是「这一局」，
+// 阵营只在 Matching/NetworkGameCreate 行里变，会话模式只在登录时打一次。
+func beginRaid(cur raid) raid {
+	if !raidEnded(cur) {
+		return cur
+	}
+	return raid{Side: cur.Side, Session: cur.Session}
+}
+
 // applyLogLine 是整条解析链路的唯一实现：整份重扫和增量追加都走它，
 // 免得「重启后全扫」和「开着程序边玩边读」两种模式各写一份规则、慢慢跑偏。
 func applyLogLine(cur raid, line string) raid {
@@ -455,6 +477,8 @@ func applyLogLine(cur raid, line string) raid {
 		if current == "" {
 			return cur
 		}
+		// 上一局已回菜单：这条 Transit 属于新一局，先把旧局的起止时间与 RaidId 清掉。
+		cur = beginRaid(cur)
 		cur.ID, cur.Raid, cur.Since = current, strings.ToLower(match[1]), stamp
 		cur.Phase = phaseLoading
 		return cur
@@ -464,7 +488,13 @@ func applyLogLine(cur raid, line string) raid {
 		if match != nil {
 			id = presetMapID(match[1])
 		}
-		if !hasStamp || id == "" || (cur.ID != "" && !stamp.After(cur.Since)) {
+		if !hasStamp || id == "" {
+			return cur
+		}
+		// 上一局已回菜单：这是新一局的加载阶段，先清掉旧局的 Started/Ended/RaidId，
+		// 否则 cur.Since 还停在上一局，下面的「时间更早就不认」会挡掉这次换图。
+		cur = beginRaid(cur)
+		if cur.ID != "" && !stamp.After(cur.Since) {
 			return cur
 		}
 		cur.ID, cur.Since, cur.Phase = id, stamp, phaseLoading
@@ -499,6 +529,12 @@ func applyLogLine(cur raid, line string) raid {
 		}
 		return cur
 	case strings.Contains(line, "LocationLoaded"):
+		// 上一局结束后又出现加载行 = 新一局已经在加载：清掉上一局的起止时间与 RaidId。
+		// 但保留 ID/Since —— 这一刻还不知道新图是哪张，界面上继续挂着上一张图，
+		// 别让地图名先闪成空；紧接着的 scene preset / [Transit] 会把 ID 补上。
+		if raidEnded(cur) {
+			cur.Started, cur.Ended, cur.Raid = time.Time{}, time.Time{}, ""
+		}
 		if cur.ID != "" && cur.Phase != phaseRaid {
 			cur.Phase = phaseLoading
 		}
@@ -507,8 +543,14 @@ func applyLogLine(cur raid, line string) raid {
 		if cur.ID == "" {
 			return cur
 		}
+		// 上一局已回菜单（Phase == menu）或已经写下 Ended → 这是新一局：
+		// 本局开始时间按这条 stamp 重算，上一局的 Ended 一并清掉。
+		// 同一局内（loading/raid、Ended 还是零）GameRunned+GameStarted 成对出现、
+		// 转图后重打、掉线重连都保留原 Started，否则每次重连都会把「战局中」的时长抹成 0。
+		fresh := raidEnded(cur)
 		cur.Phase = phaseRaid
-		if cur.Started.IsZero() && hasStamp {
+		cur.Ended = time.Time{}
+		if hasStamp && (fresh || cur.Started.IsZero()) {
 			cur.Started = stamp
 		}
 		return cur
