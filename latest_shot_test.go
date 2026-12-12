@@ -90,8 +90,9 @@ func TestLatestShotScanFastPathEqualsFullScan(t *testing.T) {
 	m := testShotMap()
 	base := time.Date(2026, 12, 5, 17, 0, 0, 0, time.UTC)
 
-	// 20 张普通截图：文件名与 mtime 同序（真实截图目录就是这样落盘的）。
-	// 20 > latestShotFastCandidates(12)，所以「只倒着看 12 张」这条路径真的被用上了。
+	// 20 张普通截图：文件名与 mtime 同序（真实截图目录就是这样落盘的），每张隔一分钟。
+	// 20 > 12，历史上「只倒着看末尾 12 张」的上限还在时，这条路径真的会截断 ——
+	// 现在按分钟分组全收，但目录项依然多，能顺带盯住跨分钟时的贪婪遍历。
 	for i := 0; i < 20; i++ {
 		writeShot(t, dir, base.Add(time.Duration(i)*time.Minute), fmt.Sprintf("s%02d", i))
 	}
@@ -144,6 +145,126 @@ func TestLatestShotScanFastPathEqualsFullScan(t *testing.T) {
 	if wantPos != nil || gotPos != nil {
 		t.Fatalf("目录里没有合法截图时两条路径都该返回 nil，拿到快=%v 全=%v", posText(gotPos), posText(wantPos))
 	}
+}
+
+// writeCoordShot 写一张坐标由调用方指定的截图（真实文件名格式），mtime 设成 when。
+// 坐标串直接写进文件名，好构造「同一分钟里 X 递减 / 负数」这种字典序与时间序相反的现场。
+func writeCoordShot(t *testing.T, dir string, when time.Time, x, label string) string {
+	t.Helper()
+	name := fmt.Sprintf("%s_%s, 17.72, 123.07_0.00000, 0.74010, 0.00000, 0.67249_%s.png",
+		when.Format("2006-01-02[15-04]"), x, label)
+	writeShotFile(t, dir, name, when)
+	return name
+}
+
+// TestLatestShotSameMinuteDescendingX 复现审查报告里的 TestAuditSameMinute：
+// 同一分钟内每 3 秒一张，X 从 119 递减到 100。
+//
+// 文件名只精确到分钟，同一分钟里紧跟时间的是坐标字段 —— 所以 X 递减时，
+// 「更晚拍的那张」在字典序上排在**前面**。旧实现只倒着看末尾 12 张，取到的就是
+// 最老的那批里的最后一张（X=108，比最新那张落后 24 秒），地图箭头也就停在旧位置上。
+func TestLatestShotSameMinuteDescendingX(t *testing.T) {
+	dir := t.TempDir()
+	m := testShotMap()
+	base := time.Date(2026, 11, 14, 16, 47, 0, 0, time.UTC)
+	for i := 0; i < 20; i++ {
+		// 和审查用例一样用 %.6f：等宽正数时字典序与时间序**相反**，正是漏图的现场。
+		writeCoordShot(t, dir, base.Add(time.Duration(3*i)*time.Second),
+			fmt.Sprintf("%.6f", float64(119-i)), fmt.Sprintf("s%02d", i))
+	}
+
+	pos, at, err := scanLatestShot(dir, m, time.Time{})
+	if err != nil || pos == nil {
+		t.Fatalf("同分钟递减：取不到位置 err=%v pos=%v", err, pos)
+	}
+	want := base.Add(57 * time.Second)
+	if pos.X != 100 || !at.Equal(want) {
+		t.Fatalf("同分钟递减：应该选中 X=100 @ %v，实际 X=%g @ %v（落后 %v）",
+			want, pos.X, at, want.Sub(at))
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPos, wantAt, wantErr := scanLatestShotAll(entries, m, time.Time{})
+	if wantErr != nil {
+		t.Fatal(wantErr)
+	}
+	shotEqual(t, "同分钟递减：快路径 vs 全量扫描", pos, at, wantPos, wantAt)
+}
+
+// TestLatestShotSameMinuteScrambledEqualsFullScan 锁住「同分钟超过 12 张、字典序乱序
+// （含负坐标 / 手动改名 / 非坐标 PNG）」时快路径与全量扫描给出同一个答案：
+//
+//   - 同一分钟 16 张，坐标在正负之间跳，字典序完全不代表落盘顺序；
+//   - 一张手动改名的同分钟 PNG（标签是中文），旧上限只看 12 张时很容易被挤出去；
+//   - 上一分钟里有一张 mtime 更晚的图：跨分钟边界时秒级落盘顺序会错位，
+//     所以快路径必须把相邻上一分钟一起纳入评估；
+//   - 同分钟和下一分钟都掺了不合格式的 PNG，倒着扫时必须跳过而不是当成锚点。
+func TestLatestShotSameMinuteScrambledEqualsFullScan(t *testing.T) {
+	dir := t.TempDir()
+	m := testShotMap()
+	minute := time.Date(2026, 11, 14, 16, 48, 0, 0, time.UTC)
+
+	// 落盘顺序（mtime 递增）与字典序完全错位：数值上先降后跳，正负混排。
+	xs := []string{
+		"-10.000000", "-200.000000", "-9.000000", "-100.000000",
+		"7.000000", "-7.000000", "100.000000", "99.000000",
+		"-1000.000000", "5.000000", "-5.000000", "0.000000",
+		"-1.000000", "1.000000", "-2.000000", "-20.000000",
+	}
+	for i, x := range xs {
+		writeCoordShot(t, dir, minute.Add(time.Duration(3*i)*time.Second), x, fmt.Sprintf("s%02d", i))
+	}
+	// 手动改名的同分钟截图：坐标合法、标签是人写的，mtime 夹在中段。
+	writeCoordShot(t, dir, minute.Add(10*time.Second), "123.450000", "手工改名")
+	// 上一分钟（文件名 16:47）里的一张，落盘却晚于同分钟所有图：跨分钟边界时
+	// 文件名里的分钟与 mtime 就是这么错位的，锚点分钟必须把上一分钟一起评估。
+	writeShotFile(t, dir, "2026-11-14[16-47]_-300.000000, 17.72, 123.07_0.00000, 0.74010, 0.00000, 0.67249_跨分钟.png",
+		minute.Add(55*time.Second))
+	// 不合格式的 PNG：同分钟与下一分钟各一张，倒着扫时会先撞到它们。
+	writeShotFile(t, dir, "2026-11-14[16-48]_拼图.png", minute.Add(20*time.Second))
+	writeShotFile(t, dir, "2026-11-14[16-49]_截图.png", minute.Add(40*time.Second))
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) <= 12 {
+		t.Fatalf("前置条件：同分钟候选要超过 12 张，实际目录里只有 %d 项", len(entries))
+	}
+
+	check := func(label string, since time.Time) {
+		t.Helper()
+		wantPos, wantAt, wantErr := scanLatestShotAll(entries, m, since)
+		gotPos, gotAt, gotErr := scanLatestShot(dir, m, since)
+		if (gotErr == nil) != (wantErr == nil) {
+			t.Fatalf("%s：错误不一致 %v vs %v", label, gotErr, wantErr)
+		}
+		shotEqual(t, label, gotPos, gotAt, wantPos, wantAt)
+	}
+
+	check("同分钟乱序：since 是零值", time.Time{})
+	check("同分钟乱序：since 在最早一张之前", minute.Add(-time.Hour))
+	check("同分钟乱序：since 落在中段", minute.Add(20*time.Second))
+	check("同分钟乱序：since 正好等于跨分钟那张的 mtime", minute.Add(55*time.Second))
+	check("同分钟乱序：since 比所有都新", minute.Add(10*time.Minute))
+
+	// 显式钉住选中的是 mtime 最新那张（上一分钟、X=-300），
+	// 而不是字典序最大的那张 —— 否则「相等」可能只是两边一起选错。
+	pos, at, err := scanLatestShot(dir, m, time.Time{})
+	if err != nil || pos == nil {
+		t.Fatalf("同分钟乱序：取不到位置 err=%v", err)
+	}
+	if pos.X != -300 || !at.Equal(minute.Add(55*time.Second)) {
+		t.Fatalf("同分钟乱序：应该选中上一分钟的 X=-300 @ %v，实际 X=%g @ %v",
+			minute.Add(55*time.Second), pos.X, at)
+	}
+
+	// since 落在跨分钟那张之后：只剩下最早的那批（都早于 since）以外的候选，
+	// 两条路径仍必须一致 —— 不允许快路径因为「锚点分钟里没合格的」就提前返回 nil。
+	check("同分钟乱序：since 卡在最新两张之间", minute.Add(50*time.Second))
 }
 
 // TestLatestWithTimeSnapshotWindow 钉住 200ms 快照的语义：

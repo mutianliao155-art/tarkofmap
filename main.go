@@ -425,9 +425,9 @@ func latestWithTime(folder string, m Map, since time.Time) (*Position, time.Time
 // 而 since 一变（换局）key 就变，立刻重扫 —— 玩家看不到任何区别。
 const latestShotCacheTTL = 200 * time.Millisecond
 
-// latestShotFastCandidates 是逆序快路径最多看几张：截图文件名按时间递增，
-// 最新的坐标必然在这几张里。
-const latestShotFastCandidates = 12
+// 历史上这里还有一个 latestShotFastCandidates = 12 的「倒着最多看 12 张」上限，
+// 已随同分钟漏图缺陷一起删掉：同一分钟内的文件名顺序不含时间信息，12 张这个数字
+// 与「该看多少张」没有关系（见 scanLatestShot 的注释）。
 
 type latestShotResult struct {
 	folder string
@@ -476,7 +476,18 @@ func latestShotCached(folder string, m Map, since time.Time) (*Position, time.Ti
 // scanLatestShot 扫目录找「since 之后最新的一张带坐标截图」。
 //
 // 快路径：os.ReadDir 按文件名排序，截图文件名（`2026-12-05[17-08]_x,y,z_...png`）
-// 天然就是时间序，所以从末尾倒着最多看 12 个 PNG 就够了 —— 只对这几张调 parse() + Info()。
+// 里只有前 17 个字符（`2006-01-02[15-04]`）是时间，精确到分钟；同一分钟之内紧接着
+// 就是坐标字段。所以「文件名顺序 == 落盘顺序」只在跨分钟时成立：同一分钟里 X 递减
+// （或负坐标）时，更晚拍的新图在字典序上反而排在前面。曾经这里「只倒着看末尾 12 张」，
+// 结果同分钟高频截图时会漏掉更新的那张，地图箭头卡在旧位置（落后半分钟）。
+//
+// 现在的做法：
+//  1. 从末尾倒着找到第一张真能 parse 出坐标的截图，记下它的分钟键 anchorMinute；
+//  2. 继续把这一个分钟分组（以及相邻上一分钟，防跨分钟边界时秒级落盘顺序错位）
+//     的候选**全部**纳入评估，不设张数上限 —— 因为同分钟内的顺序不可信；
+//     别的分钟的分组在字典序上可能更晚拍吗？不会：文件名前 17 个字符就是分钟。
+//  3. 按 mtime 最新（同一时刻比文件名）选，且必须不早于 since。
+//
 // 一张带坐标的都找不到（目录里混着别的 PNG、或者有人手改过文件名）就整段回退到全量扫描，
 // 保证「遍历所有 PNG 取 mtime 最新」的原语义不丢。
 func scanLatestShot(folder string, m Map, since time.Time) (*Position, time.Time, error) {
@@ -484,26 +495,35 @@ func scanLatestShot(folder string, m Map, since time.Time) (*Position, time.Time
 	if err != nil {
 		return nil, time.Time{}, err
 	}
-	var tail []os.DirEntry
-	for i := len(entries) - 1; i >= 0 && len(tail) < latestShotFastCandidates; i-- {
-		if shotEntry(entries[i]) {
-			tail = append(tail, entries[i])
-		}
-	}
 	var result *Position
 	var newest time.Time
+	anchorMinute, prevMinute := "", ""
 	sawCoords := false
-	for _, entry := range tail {
-		position := parse(entry.Name(), m)
+	for i := len(entries) - 1; i >= 0; i-- {
+		entry := entries[i]
+		if !shotEntry(entry) {
+			continue
+		}
+		name := entry.Name()
+		// 已经锁定分钟分组之后，别的分钟的分组既不可能是锚点分钟、也不可能更晚拍，
+		// 只做一次字符串前缀比较就跳过，不 parse、更不 stat。
+		if anchorMinute != "" && !shotInMinuteGroup(name, anchorMinute, prevMinute) {
+			continue
+		}
+		position := parse(name, m)
 		if position == nil {
 			continue
+		}
+		if anchorMinute == "" {
+			anchorMinute = shotMinuteKey(name)
+			prevMinute = shotPrevMinuteKey(anchorMinute)
 		}
 		sawCoords = true
 		info, err := entry.Info()
 		if err != nil || info.ModTime().Before(since) {
 			continue
 		}
-		if result == nil || info.ModTime().After(newest) || (info.ModTime().Equal(newest) && entry.Name() > result.Name) {
+		if result == nil || info.ModTime().After(newest) || (info.ModTime().Equal(newest) && name > result.Name) {
 			result, newest = position, info.ModTime()
 		}
 	}
@@ -511,8 +531,8 @@ func scanLatestShot(folder string, m Map, since time.Time) (*Position, time.Time
 		return result, newest, nil
 	}
 	if sawCoords {
-		// 最新的这几张都带坐标、只是都早于 since —— 「这局还没拍过新图」。
-		// 文件名与 mtime 同序（截图工具按时间落盘），更老的名字只会更早，不必再去全量扫一遍。
+		// 锚点分钟（含上一分钟）的候选都带坐标、只是都早于 since —— 「这局还没拍过新图」。
+		// 更早的分钟分组按文件名就是更早拍的，不必再去全量扫一遍。
 		return nil, time.Time{}, nil
 	}
 	// 快路径连一张带坐标的都没看到：目录里混着别的 PNG（`0成就.png`）、或者有人手改过文件名。
@@ -543,6 +563,36 @@ func scanLatestShotAll(entries []os.DirEntry, m Map, since time.Time) (*Position
 // shotEntry 判断这一项是不是候选截图文件（普通文件 + .png）。
 func shotEntry(entry os.DirEntry) bool {
 	return entry.Type().IsRegular() && strings.EqualFold(filepath.Ext(entry.Name()), ".png")
+}
+
+// shotMinuteLayout 是截图文件名里唯一精确到时间的那一段：`2026-12-05[17-08]`。
+const shotMinuteLayout = "2006-01-02[15-04]"
+
+// shotMinuteKey 取文件名的分钟键（前 17 个字符）。
+//
+// 只做切片、不做解析：这个函数在热路径上每张 PNG 都要调一次，而且名字不合法时
+// 也必须是纯字符串操作（parse 已经先挡过一遍，这里只是给分组用）。
+func shotMinuteKey(name string) string {
+	if len(name) <= len(shotMinuteLayout) {
+		return name
+	}
+	return name[:len(shotMinuteLayout)]
+}
+
+// shotPrevMinuteKey 给出「上一分钟」的分钟键，跨小时/跨天由 time 负责。
+// 键本身就解析不出来（手改过的文件名）时返回空串，表示「只看这一分钟」。
+func shotPrevMinuteKey(key string) string {
+	at, err := time.Parse(shotMinuteLayout, key)
+	if err != nil {
+		return ""
+	}
+	return at.Add(-time.Minute).Format(shotMinuteLayout)
+}
+
+// shotInMinuteGroup 判断文件名是否属于 anchor（或相邻上一分钟 prev）这个分组。
+func shotInMinuteGroup(name, anchor, prev string) bool {
+	key := shotMinuteKey(name)
+	return key == anchor || (prev != "" && key == prev)
 }
 
 var mapChoice struct {
