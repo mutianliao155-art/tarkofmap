@@ -33,8 +33,8 @@
 
 ```powershell
 # 只编译（调试用，产物 tarkovmap.exe）
-$env:PATH="D:\dsh-tmp\goroot\go\bin;$env:PATH"; $env:GOPROXY="https://goproxy.cn,direct"
-go build -o tarkovmap.exe . ; go vet ./... ; go test ./...
+$env:GOPROXY="https://goproxy.cn,direct"
+.\.build\go\bin\go.exe build -o tarkovmap.exe . ; .\.build\go\bin\go.exe vet ./... ; .\.build\go\bin\go.exe test ./...
 
 # 正式出包（自动 bump 版本、生成 syso、停旧进程、起新进程）
 & powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Bump patch
@@ -65,11 +65,11 @@ v1.0.4 修掉的三条**静默丢行**：
 - 截图回放：`taskscan_live_test.go` 的 `TestScanRealShots`，环境变量 `TARKOV_SHOT_DIR`（**必须显式设置**，
   没设或目录里没匹配图就 `t.Skip`）、`TARKOV_SHOT_GLOB`。
   `filepath.Glob` 里 `[` 必须配对，写 `[00-2*.png` 会 `syntax error in pattern`；用 `2026-11-30*00-2[78]*.png` 这种。
-  `go test -run TestScanRealShots -v ./...`，末尾打「合计：命中 N 次 / 去重后 M 个任务」；
+  `.\.build\go\bin\go.exe test -run TestScanRealShots -v ./...`，末尾打「合计：命中 N 次 / 去重后 M 个任务」；
   合计命中 0 条直接失败（OCR 跑通却一条没认出来 = 匹配链路坏了，不许绿灯）。
 - 单页 OCR 复核：`ocr.ps1`（Windows.Media.Ocr），`$env:OCR_IMAGE=<png 绝对路径>; $env:OCR_SCALE="1.0"; & powershell -NoProfile -ExecutionPolicy Bypass -File .\ocr.ps1`，输出 `---TEXT---` / `---ROWS---`（`x\ty\tw\th\ttext`，坐标已按 Scale 除回原图）。
 - 窗口像素验证：PowerShell `System.Drawing` `CopyFromScreen` + `GetPixel`，连拍多帧比 `distinct`。
-- 「抓一张」识别回归：`$env:TARKOV_PHONE_SHOT='<装备界面 png>'; go test -run TestPhoneScanRealShot -v .`。
+- 「抓一张」识别回归：`$env:TARKOV_PHONE_SHOT='<装备界面 png>'; .\.build\go\bin\go.exe test -run TestPhoneScanRealShot -v .`。
   **必须走 `ocrRowsMulti`**（1.0 + 2.0 两档合并），单跑 1.0 与手机上看到的不是同一套结果。
   基线：`2026-12-05[17-08]…_7.01 (0).png` → 98 行 / 命中 23 件 / 六次连跑一致。改匹配器先跑这条，
   数字变小说明丢件、变大要逐条核（`phoneLootRow.Text` 会带出认的那行原文）。

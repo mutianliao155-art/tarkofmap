@@ -23,7 +23,7 @@
 - **Windows**（依赖 WebView2）。程序目录下的 `webview2-runtime/`（微软 Fixed Version 运行时）优先加载，
   该目录不存在时回落系统 Evergreen；这个目录不进仓库（被 `.gitignore` 忽略）。
 - **Go 1.22 以上**（`go.mod` 声明 `go 1.22`，本机实测 go1.23.4 windows/amd64）。
-  本机两套工具链任选：项目内 `.build\go\bin\go.exe` 或 `D:\dsh-tmp\goroot\go\bin\go.exe`；**PATH 里默认没有 go**。
+  本机统一用项目内自带工具链 `.\.build\go\bin\go.exe`（`build.ps1` 用的也是它）；**PATH 里默认没有 go**。
 - **PowerShell**：脚本一律用 `powershell`（本机没有 `pwsh`）。
 - **Python**：只有重生成数据（`tools/*.py`）时需要，本机为 `D:\Python\Python314\python.exe`。
 
@@ -46,8 +46,8 @@
 平时手工编译验证（改完前端想快速看一眼）：
 
 ```powershell
-$env:PATH="D:\dsh-tmp\goroot\go\bin;$env:PATH"; $env:GOPROXY="https://goproxy.cn,direct"
-go build -o tarkovmap.exe . ; go vet ./... ; go test ./...
+$env:GOPROXY="https://goproxy.cn,direct"
+.\.build\go\bin\go.exe build -o tarkovmap.exe . ; .\.build\go\bin\go.exe vet ./... ; .\.build\go\bin\go.exe test ./...
 ```
 
 启动：双击 `启动地图.vbs`（无窗口启动，等价 `TarkovLocalMap.exe`）。部署后请用 `TarkovLocalMap.exe`，
