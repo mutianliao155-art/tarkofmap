@@ -53,7 +53,7 @@ go build -o tarkovmap.exe . ; go vet ./... ; go test ./...
 启动：双击 `启动地图.vbs`（无窗口启动，等价 `TarkovLocalMap.exe`）。部署后请用 `TarkovLocalMap.exe`，
 不要再用调试产物 `tarkovmap.exe` —— 后者占着 `127.0.0.1:8787` 会让下次出包报「进程没起来」。
 
-两个注意点：`app.js` / `app.css` / `*.html` 全部是 `//go:embed`，服务端只读二进制里的副本，
+两个注意点：`web/` 目录下的前端静态资源（`web/app.js` / `web/app.css` / `web/*.html` 等）全部由 `main.go` 的 `//go:embed web/*` 嵌进二进制，服务端只读二进制里的副本，
 **改完必须重新出包**，浏览器强刷无效；`build.ps1` 报「进程没起来，看 app.log」时先 `Stop-Process` 掉手工起的旧进程。
 
 ## 核心目录结构
@@ -61,13 +61,13 @@ go build -o tarkovmap.exe . ; go vet ./... ; go test ./...
 | 路径 | 说明 |
 | --- | --- |
 | 根目录 `*.go` | 全部 `package main`，无子包。按职责分：进程与窗口（`main.go`、`ui_windows.go`、`mini_window.go`）、路由薄层（`routes_*.go`）、业务逻辑（`questlog.go`、`taskscan*.go`、`raid.go`、`phone_*.go`、`update.go` 等）与同目录 `*_test.go` |
-| `app.js` / `app-route.js` / `app-mini.js` / `app-panels.js` | 主页面逻辑，按此顺序加载的四段零构建链脚本 |
-| `app.css`、`index.html`、`mini.html`、`phone.html`、`items-ui.js`、`task-tree.js`、`ui-shell.js`、`qr.js` | 主页面样式与骨架、小地图页、手机面板页、物品库与任务树前端 |
+| `web/app.js` / `web/app-route.js` / `web/app-mini.js` / `web/app-panels.js` | 主页面逻辑，按此顺序加载的四段零构建链脚本（`//go:embed web/*`） |
+| `web/app.css`、`web/index.html`、`web/mini.html`、`web/phone.html`、`web/items-ui.js`、`web/task-tree.js`、`web/ui-shell.js`、`web/qr.js`、`web/manifest.webmanifest` | 主页面样式与骨架、小地图页、手机面板页与 PWA 清单、物品库与任务树前端 |
 | `maps/` | 底图：15 张 `.svg` + 20 张楼层 `.png` |
 | `voice/` | 语音导航片段（296 段 `.ogg`）+ `pack.json` |
 | 根目录 `*.json` | 图层与数据：`loot/doors/caches/spawns/switches/transits/weapons/mapinfo/extracts/task-guides/quest-locale/yx-*.json`、`items/keys/tasks/task-points/task-fir/task-unlock/extract-switchneed.json`。多为**磁盘优先、embed 兜底**的可热替换覆盖层，删了会静默退回二进制里的旧数据 |
 | `third_party/go-webview2/` | 本地补丁版 WebView2 绑定（`go.mod` 的 `replace` 指过来，缺了编译不过）；小地图逐像素透明需要它 |
-| `tools/` | Python 数据生成器（点位合并、坐标转换、语音包、攻略图抓取等） |
+| `tools/` | Python 数据生成器（点位合并、坐标转换、语音包、攻略图抓取等）与前端契约门禁脚本 `tools/contract_check.py`（`python tools/contract_check.py`，全 PASS 退出 0；改前端后先跑它再出包） |
 | `docs/` | 交接文档（`HANDOFF-项目总览.md`）、按主题的历史根因（`history-*.md`）、每版摘要（`releases/v*.md`）、用户手册（`README.txt`） |
 | `.build/` | 本地工具链与缓存（go、git、gocache 等），不进仓库；`.build\gocache` 会长到 GB 级 |
 | `_probe/`、`dev/`、`docs/shots/`、`docs/archive/`、`maps-official/` | 现场排查探针、历史开发草稿、验证截图、历史原件、官方参考底图。**保留在本地磁盘，不入 Git**（见 `.gitignore` 末段） |

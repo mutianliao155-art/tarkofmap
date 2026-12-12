@@ -44,7 +44,7 @@
 
 1. `& .\build.ps1` 直接调用会被执行策略拒（SecurityError），**必须** `powershell -NoProfile -ExecutionPolicy Bypass -File`。
 2. 报「警告：进程没起来，看 app.log」通常是**手工起的 `tarkovmap.exe` 占着 127.0.0.1:8787** —— 先 `Stop-Process` 掉它。部署后用 `TarkovLocalMap.exe`，不要再用 `tarkovmap.exe`。
-3. 本机**没有** `pwsh` 这个可执行名，脚本一律用 `powershell`；**没有** `node`，所以 `app.js` 不能 `node --check`。
+3. 本机**没有** `pwsh` 这个可执行名，脚本一律用 `powershell`；**没有** `node`，所以 `web/app.js` 不能 `node --check`。
 
 `build.ps1` **自带工具链绝对路径**（`.build\go\bin\go.exe`、`.build\gopath\bin\goversioninfo.exe`），所以它不需要你先设 `PATH`。上面 §二 第一段代码块里那条 `PATH=D:\dsh-tmp\goroot\go\bin` 是**手工敲 `go build` 时**用的，两套 go 都是 go1.23.4，任选其一即可。
 
@@ -128,26 +128,27 @@ Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
 | `unlock.go` / `prereq.go` | 181/118 | 交完解锁什么、前置推理 | — |
 | `mobile.go` | 116 | 局域网多网卡监听 + token 鉴权 | — |
 
-### 4) 前端（全部 `//go:embed`，改完必须重新出包）
+### 4) 前端（全在 `web/` 目录，`//go:embed web/*`，改完必须重新出包）
 
 | 文件 | 行数 | 说明 |
 | --- | --- | --- |
-| `app.js` | **4748** | 主页面逻辑（v1.2.94 起是 4 个**按序加载**的零构建链脚本的第 1 段）。改前先 `grep -n` 定位，**别整文件读** |
-| `app-route.js` | 1348 | 第 2 段：路线/标记/登记表等 |
-| `app-mini.js` | 293 | 第 3 段：小地图壳页遥控通道 + 背景抓帧兜底（文件头注释已改为「小地图宿主与抓帧」） |
-| `app-panels.js` | 518 | 第 4 段：侧栏面板、亮度滑块（`fetch('gamma/apply')`）等 |
-| `app.css` | 796 | 主页面样式 |
-| `index.html` | 240 | 主页面骨架（侧栏 + 地图 + 任务面板三块），按上面顺序引入 4 个脚本 |
-| `items-ui.js` | 719 | 物品库 **4993 件**（`items.json.items` 键数）的跳壳页/价格/兑换（1137 条 barters）/制造（191 条 crafts） |
-| `task-tree.js` | 756 | 任务树（848 张任务卡的绝对坐标 + 117 条依赖连线 + 商人分区框，数字写死在文件头注释里） |
-| `ui-shell.js` | 46 | 侧栏页签切换（localStorage 记选择） |
-| `qr.js` | 1（单行压缩） | 手机连接二维码 |
-| `mini.html` | 272 | 小地图页面 |
-| `phone.html` | 670 | 手机面板页面（含返回栈 `backLayer()`） |
+| `web/app.js` | **4748** | 主页面逻辑（v1.2.94 起是 4 个**按序加载**的零构建链脚本的第 1 段）。改前先 `grep -n` 定位，**别整文件读** |
+| `web/app-route.js` | 1348 | 第 2 段：路线/标记/登记表等 |
+| `web/app-mini.js` | 293 | 第 3 段：小地图壳页遥控通道 + 背景抓帧兜底（文件头注释已改为「小地图宿主与抓帧」） |
+| `web/app-panels.js` | 518 | 第 4 段：侧栏面板、亮度滑块（`fetch('gamma/apply')`）等 |
+| `web/app.css` | 796 | 主页面样式 |
+| `web/index.html` | 240 | 主页面骨架（侧栏 + 地图 + 任务面板三块），按上面顺序引入 4 个脚本 |
+| `web/items-ui.js` | 719 | 物品库 **4993 件**（`items.json.items` 键数）的跳壳页/价格/兑换（1137 条 barters）/制造（191 条 crafts） |
+| `web/task-tree.js` | 756 | 任务树（848 张任务卡的绝对坐标 + 117 条依赖连线 + 商人分区框，数字写死在文件头注释里） |
+| `web/ui-shell.js` | 46 | 侧栏页签切换（localStorage 记选择） |
+| `web/qr.js` | 1（单行压缩） | 手机连接二维码 |
+| `web/mini.html` | 272 | 小地图页面 |
+| `web/phone.html` | 670 | 手机面板页面（含返回栈 `backLayer()`） |
+| `web/manifest.webmanifest` | 小 | 手机面板 PWA 清单（`/phone/manifest.webmanifest` 由 `routes_phone.go` 提供） |
 
-**前端契约静态检查**：`python _probe/contract_check.py`（全 PASS 退出 0）。它按上面 4 段的加载顺序拼成一份再断言，
+**前端契约静态检查**：`python tools/contract_check.py`（全 PASS 退出 0）。它按上面 4 段的加载顺序拼成一份再断言，
 覆盖 `mergeNearSteps` 三处调用、`layoutPlaceLabel`/`centerViewOn` 唯一、攻略卡片不挂 `pointerdown`、
-`/tasks-selected` 同发 ids+done、`EXIT_SHORT_NAMES`、三处 `scale(var(--inv,1))`、面板不自己滚、`phone.html` 只走 `__back()`。
+`/tasks-selected` 同发 ids+done、`EXIT_SHORT_NAMES`、三处 `scale(var(--inv,1))`、面板不自己滚、`web/phone.html` 只走 `__back()`。
 **改前端后先跑它再出包**，不用起 exe。
 
 **判断新脚本有没有真的加载**：看页面里某个新函数存不存在，别只看"刷新后好像变了"。服务端只读 embed、不读磁盘，浏览器强刷也没用。
@@ -188,7 +189,7 @@ Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
 | --- | --- |
 | 编译 + 全部单测 | `& powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -SkipDeploy` |
 | 只跑单测 | `go test -count=1 ./...`（37 个 `*_test.go` / 186 个 `Test*` 函数，覆盖 cleaner/cleaner_purge/questlog/questgen/taskscan/raid/unlock/prereq/taskfir/hideoutlevels/itemneeds/follow/phone/phone_scan/phone_marker/mini_remote/main/p2security/atomicfile/taskpoints） |
-| 前端契约（不用起 exe） | `python _probe/contract_check.py` —— 按 `app.js → app-route.js → app-mini.js → app-panels.js` 拼接后断言 10 组契约（`mergeNearSteps` 三处、唯一公式、不挂 `pointerdown`、ids+done、`--inv` 反缩放、面板不自己滚、返回栈），全 PASS 退出 0 |
+| 前端契约（不用起 exe） | `python tools/contract_check.py` —— 按 `web/app.js → web/app-route.js → web/app-mini.js → web/app-panels.js` 拼接后断言 10 组契约（`mergeNearSteps` 三处、唯一公式、不挂 `pointerdown`、ids+done、`--inv` 反缩放、面板不自己滚、返回栈），全 PASS 退出 0 |
 | 截图回放识别 | `$env:TARKOV_SHOT_DIR='D:\TarkovScreenshots'; $env:TARKOV_SHOT_GLOB='2026-11-30*00-2[78]*.png'; go test -run TestScanRealShots -v ./...`（不设 `TARKOV_SHOT_DIR` 或目录里没匹配图 → `t.Skip`；跑通但合计 0 命中 → 失败） |
 | 抓一张识别回归 | `$env:TARKOV_PHONE_SHOT='<装备界面 png>'; go test -run TestPhoneScanRealShot -v .` —— **必须走 `ocrRowsMulti`**（1.0+2.0 双档合并）；未设变量 → `t.Skip`（不再回落截图目录）；跑起来时断「连续两遍行数/件数/名字序列一致」+ 命中 > 0，基线图 `2026-12-05[17-08]…_7.01 (0).png` 另断 98 行 / 23 件 |
 | 单页 OCR 复核 | `$env:OCR_IMAGE='<png 绝对路径>'; $env:OCR_SCALE='1.0'; & powershell -NoProfile -ExecutionPolicy Bypass -File .\ocr.ps1` → 输出 `---TEXT---` / `---ROWS---`（`x\ty\tw\th\ttext`，坐标已除回原图） |
@@ -223,7 +224,7 @@ Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
 ### 3) 小地图透明（改一行就白屏或闪双层）
 
 - **只剩一条合成路径**（v1.2.90 起连 `miniNativeComposite` 开关本身都删了）：全走 WebView2 原生合成 + `WS_POPUP` 无框 —— `initLayered` 只挂子类化 + 清一遍子窗底色，`applyMiniWindowState` 只切 `WS_EX_TRANSPARENT`，透明度由页面 `--map-alpha` 负责。**不要再加第二个绘制源**，也不要再手推 `PrintWindow → UpdateLayeredWindow`（历史根因：「背后多一层在闪」）。
-- 透明是 `mini.html` 的 `#inner` 整块 `opacity:var(--map-alpha,1)`，只调面板底色 rgba 不够（线条文字仍 100%）。
+- 透明是 `web/mini.html` 的 `#inner` 整块 `opacity:var(--map-alpha,1)`，只调面板底色 rgba 不够（线条文字仍 100%）。
 - 起子进程时**不能**设 `SysProcAttr{HideWindow: true}` / `CREATE_NO_WINDOW` —— 子进程会白屏（DOM 正常、尺寸正常、就是不画）。
 - 「居中到某个点」**只许走 `centerViewOn(u, v, zMin)`**（v1.2.71 收口）。u/v 是相对**底图内容**的比例，系数用 `mapEl.offsetWidth/offsetHeight`，中心用 `screenEl.clientWidth/Height`。别再写第二份（海关放大 7 倍曾偏出 1900px）。
 
@@ -303,7 +304,7 @@ Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
 | --- | --- |
 | 当前有效规则（每轮自动加载） | `AGENTS.md`（约 32 KB，顶部有目录表） |
 | 一版改了什么 | `CHANGELOG.md`（索引，94 行覆盖 v1.0.0→v1.2.94）→ `docs/releases/v*.md`（45 个） |
-| 前端契约怎么快速核对 | `_probe/contract_check.py`（`python _probe/contract_check.py`，全 PASS 退出 0） |
+| 前端契约怎么快速核对 | `tools/contract_check.py`（`python tools/contract_check.py`，全 PASS 退出 0） |
 | **git 历史为什么是断的** | `docs/git-历史断层.md`（v1.1.0→v1.2.84 无提交、无源码快照、补不出来；一版一提交的规矩） |
 | 为什么这样改（根因/踩坑） | `docs/history-tasks.md`(58K)、`questlog-history.md`(14K)、`history-mini-window.md`(22K)、`history-phone-panel.md`(32K)、`history-items.md`、`history-maps-official.md`、`voice-nav-history.md`、`v1.1.54-61-mini-history.md` |
 | 证伪过的方案（别再试） | `docs/v1.2.62-svg-normalize-abandoned.md`（底图留白拉满） |
@@ -311,15 +312,15 @@ Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
 | 拆分前的完整原件 | `docs/archive/AGENTS-20261203-v1.1.83.md` |
 
 > **`docs/HANDOFF-任务步骤连线.md` 已过期**：它列的「没做完的三件」（圆圈内改任务首字、连线默认隐藏、连线加箭头）**现在都已实现** ——
-> `app.js` 的 `stepNode()` 有 `heads`/`stepLabels` 首字逻辑（撞名升两字再退单字）；`app.css` 里 `.s-route`/`.s-arrow` 默认 `opacity:0`，`.lit … .hi` 才亮；
+> `web/app.js` 的 `stepNode()` 有 `heads`/`stepLabels` 首字逻辑（撞名升两字再退单字）；`web/app.css` 里 `.s-route`/`.s-arrow` 默认 `opacity:0`，`.lit … .hi` 才亮；
 > `renderDots()` 生成 `polygon.s-arrow`、`placeArrow()` 按 `poiPer()/view.z` 缩放。`docs/releases/v1.0.0.md:30-31` 也把这三条写成了已完成能力。
 
 ---
 
 ## 八、协作约定（给 agent 的硬要求）
 
-1. **改前端必须重新出包**。`app.js`/`app.css`/`index.html`/`mini.html`/`phone.html` 全是 `//go:embed`，服务端只读 embed。改完不 `.build.ps1` 就等于没改。
-2. **长文件定点 `edit`，禁止 `read → write` 全量回写**。`app.js` 4748 行、`app-route.js` 1348 行、`mini_window.go` 835 行、`questlog.go` 1161 行、`phone_board.go` 1005 行（`phone.go` 已拆成 7 个文件）——全量回写会截断（历史上把 850 行 md 写成 367 行且无备份）。
+1. **改前端必须重新出包**。`web/app.js`/`web/app.css`/`web/index.html`/`web/mini.html`/`web/phone.html` 全是 `//go:embed web/*`，服务端只读 embed。改完不 `.build.ps1` 就等于没改。
+2. **长文件定点 `edit`，禁止 `read → write` 全量回写**。`web/app.js` 4748 行、`web/app-route.js` 1348 行、`mini_window.go` 835 行、`questlog.go` 1161 行、`phone_board.go` 1005 行（`phone.go` 已拆成 7 个文件）——全量回写会截断（历史上把 850 行 md 写成 367 行且无备份）。
 3. **改 `tasks-selected.json` 前先 `Stop-Process TarkovLocalMap`**。常驻进程内存里拿着旧状态，下一拍会覆盖回去。
 4. **别整目录 `gofmt`**。根目录 `.go` 不是全量格式化后的状态，这是既有状态，整目录格式化会造出巨大 diff（`docs/releases/v1.0.0.md` 明写）。
 5. **新增 embed 文件要同步改 `main.go` 顶部 `//go:embed` 行**，否则编译报错。
@@ -332,7 +333,7 @@ Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
 
 ```
 1. 读 本文 §二（跑起来）→ 跑一次 .\build.ps1 -SkipDeploy，确认 go vet / go test 绿
-2. 读 本文 §三（代码地图）→ 打开 app.js 只看 6 个关键函数：
+2. 读 本文 §三（代码地图）→ 打开 `web/app.js` 只看 6 个关键函数：
    centerViewOn / mergeNearSteps / stepNode / revealTaskCard / poiRowsOf / placeArrow
 3. 读 AGENTS.md 的「任务点位渲染契约」+「任务物品与藏身处」两节（这两节最容易踩）
 4. 起程序（启动地图.vbs），打开 http://127.0.0.1:8787/
@@ -348,14 +349,14 @@ Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
 
 每一种都是「改 → 验 → 出包」三步，别跳。
 
-### A. 改前端行为（`app.js` / `app.css` / `*.html`）
+### A. 改前端行为（`web/app.js` / `web/app.css` / `web/*.html`）
 
 ```
-1. grep -n '<函数名或元素 id>' app.js        # 定位，别整文件读（4748 行；其它三段 app-route/app-mini/app-panels.js）
+1. grep -n '<函数名或元素 id>' web/app.js        # 定位，别整文件读（4748 行；其它三段 web/app-route.js、web/app-mini.js、web/app-panels.js）
 2. 定点 edit
 3. powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Bump patch
 4. 起程序 → 打开 127.0.0.1:8787 → 在 Console 里确认新函数/新元素真的存在
-   （只改磁盘上的 app.js 不生效：服务端读的是 embed 副本）
+   （只改磁盘上的 web/app.js 不生效：服务端读的是 embed 副本）
 ```
 
 ### B. 改图层数据（`*.json`）
