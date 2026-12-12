@@ -7,8 +7,10 @@ package main
 // 三条都是纯本地逻辑（不联网、不碰根目录真实数据），全部跑在 t.TempDir() 里。
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -105,7 +107,8 @@ func TestTryStartDataUpdateOnlyOnce(t *testing.T) {
 	}
 }
 
-// assertNoDataTempResidue 检查目录里没有 .new.<pid> 残留。
+// assertNoDataTempResidue 检查目录里没有 .new.<pid> 也没有 .bak.<pid> 残留。
+// 备份文件同样会落在程序目录里（而且 *.json 会被当覆盖层读），必须一起查。
 func assertNoDataTempResidue(t *testing.T, dir string) {
 	t.Helper()
 	entries, err := os.ReadDir(dir)
@@ -113,8 +116,10 @@ func assertNoDataTempResidue(t *testing.T, dir string) {
 		t.Fatal(err)
 	}
 	for _, e := range entries {
-		if strings.Contains(e.Name(), ".new.") {
-			t.Fatalf("残留临时文件：%s", e.Name())
+		for _, mark := range dataTempMarks {
+			if strings.Contains(e.Name(), mark) {
+				t.Fatalf("残留临时文件：%s", e.Name())
+			}
 		}
 	}
 }
@@ -167,8 +172,8 @@ func TestCommitDataFilesLeavesTargetsUntouchedOnWriteFailure(t *testing.T) {
 	assertNoDataTempResidue(t, dir)
 }
 
-// rename 阶段失败：已经 rename 成功的是完整文件，失败的那个临时文件必须和后面没轮到的
-// 一起清掉 —— 程序目录里的 *.json 会被当覆盖层读，残留文件会误导排查的人。
+// rename 阶段失败：目标位置被一个目录占着。这种情况在阶段 1（校验）就被拦下 ——
+// 绝不把那个目录 rename 走再盖文件上去，也绝不留下任何临时文件。
 func TestCommitDataFilesRenameFailureCleansTemps(t *testing.T) {
 	dir := t.TempDir()
 	// 目标位置被一个目录占着，os.Rename 覆盖不了目录。
@@ -183,4 +188,194 @@ func TestCommitDataFilesRenameFailureCleansTemps(t *testing.T) {
 		t.Fatal("目标的路径是个目录时必须报错")
 	}
 	assertNoDataTempResidue(t, dir)
+	// 之前那个文件也不能被写新：校验阶段失败 = 一个文件都不动。
+	if _, statErr := os.Stat(filepath.Join(dir, "doors.json")); statErr == nil {
+		t.Fatal("校验阶段就失败了，doors.json 不该被创建")
+	}
+	if info, statErr := os.Stat(filepath.Join(dir, "tasks.json")); statErr != nil || !info.IsDir() {
+		t.Fatalf("占位的目录被动了：%v", statErr)
+	}
+}
+
+// withRenameFailure 让满足 pred 的那次重命名失败，用来稳定复现「第 k 个文件替换失败」。
+// 只拦前进方向：回滚在 commitDataFiles 里走的是 os.Rename 本体，注入的失败不会连回滚一起挡掉。
+func withRenameFailure(t *testing.T, pred func(old, new string) bool) {
+	t.Helper()
+	prev := dataRename
+	dataRename = func(old, new string) error {
+		if pred(old, new) {
+			return errors.New("注入的重命名失败")
+		}
+		return prev(old, new)
+	}
+	t.Cleanup(func() { dataRename = prev })
+}
+
+// failReplacing 只在「临时文件 → 指定目标」这一步失败；备份旧版（目标 → .bak）仍然成功。
+func failReplacing(name string) func(old, new string) bool {
+	suffix := ".new." + strconv.Itoa(os.Getpid())
+	return func(old, new string) bool {
+		return strings.HasSuffix(old, suffix) && filepath.Base(new) == name
+	}
+}
+
+// readOrEmpty 读文件内容；文件不存在时返回 ""（用来断言「本来不存在的新文件被撤回了」）。
+func readOrEmpty(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return ""
+		}
+		t.Fatalf("读 %s 失败：%v", filepath.Base(path), err)
+	}
+	return string(data)
+}
+
+// writeOld 先在目录里放一份「更新前的旧版」。
+func writeOld(t *testing.T, dir, name, content string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// assertAllOld 断言整批文件仍然是更新前的旧版，且一个临时文件都没留下。
+func assertAllOld(t *testing.T, dir string, want map[string]string) {
+	t.Helper()
+	for name, content := range want {
+		if got := readOrEmpty(t, filepath.Join(dir, name)); got != content {
+			t.Fatalf("%s 没回到更新前的样子：%q（期望 %q）", name, got, content)
+		}
+	}
+	assertNoDataTempResidue(t, dir)
+}
+
+// 首个文件替换失败：一个都没换上，磁盘必须整批还是旧版。
+func TestCommitDataFilesFirstReplaceFailureRollsBack(t *testing.T) {
+	dir := t.TempDir()
+	writeOld(t, dir, "doors.json", "old-doors")
+	writeOld(t, dir, "tasks.json", "old-tasks")
+	withRenameFailure(t, failReplacing("doors.json"))
+
+	err := commitDataFiles(dir, []pendingDataFile{
+		{name: "doors.json", data: []byte("new-doors")},
+		{name: "tasks.json", data: []byte("new-tasks")},
+	})
+	if err == nil {
+		t.Fatal("第一个文件替换失败时必须报错")
+	}
+	assertAllOld(t, dir, map[string]string{"doors.json": "old-doors", "tasks.json": "old-tasks"})
+}
+
+// 中间文件替换失败（等价审查报告里的 TestAuditMixedUpdate）：前一个已经换上了新版，
+// 必须把它连备份一起退回旧版 —— 这正是原来的半更新。
+func TestCommitDataFilesMiddleReplaceFailureRollsBack(t *testing.T) {
+	dir := t.TempDir()
+	writeOld(t, dir, "doors.json", "old")
+	writeOld(t, dir, "tasks.json", "old")
+	writeOld(t, dir, "loot.json", "old")
+	withRenameFailure(t, failReplacing("loot.json"))
+
+	err := commitDataFiles(dir, []pendingDataFile{
+		{name: "doors.json", data: []byte("new")},
+		{name: "loot.json", data: []byte("new")},
+		{name: "tasks.json", data: []byte("new")},
+	})
+	if err == nil {
+		t.Fatal("中间文件替换失败时必须报错")
+	}
+	assertAllOld(t, dir, map[string]string{"doors.json": "old", "loot.json": "old", "tasks.json": "old"})
+}
+
+// 末尾文件替换失败：前面两个都已经换成新版，必须全部退回旧版。
+func TestCommitDataFilesLastReplaceFailureRollsBack(t *testing.T) {
+	dir := t.TempDir()
+	writeOld(t, dir, "doors.json", "old")
+	writeOld(t, dir, "loot.json", "old")
+	writeOld(t, dir, "tasks.json", "old")
+	withRenameFailure(t, failReplacing("tasks.json"))
+
+	err := commitDataFiles(dir, []pendingDataFile{
+		{name: "doors.json", data: []byte("new")},
+		{name: "loot.json", data: []byte("new")},
+		{name: "tasks.json", data: []byte("new")},
+	})
+	if err == nil {
+		t.Fatal("末尾文件替换失败时必须报错")
+	}
+	assertAllOld(t, dir, map[string]string{"doors.json": "old", "loot.json": "old", "tasks.json": "old"})
+}
+
+// 全新文件创建到一半失败：本来不存在的新文件也必须撤回，不能留下「失败的更新其实写成了」的文件；
+// 同批里被换掉的已有文件照样要退回旧版。
+func TestCommitDataFilesRollsBackBrandNewFiles(t *testing.T) {
+	dir := t.TempDir()
+	writeOld(t, dir, "doors.json", "old-doors")
+	writeOld(t, dir, "tasks.json", "old-tasks")
+	withRenameFailure(t, failReplacing("tasks.json"))
+
+	err := commitDataFiles(dir, []pendingDataFile{
+		{name: "doors.json", data: []byte("new-doors")},
+		{name: "caches.json", data: []byte("new-caches")}, // 更新前不存在
+		{name: "tasks.json", data: []byte("new-tasks")},
+	})
+	if err == nil {
+		t.Fatal("末尾文件替换失败时必须报错")
+	}
+	assertAllOld(t, dir, map[string]string{
+		"doors.json":  "old-doors",
+		"tasks.json":  "old-tasks",
+		"caches.json": "", // 撤回：必须不存在
+	})
+	if _, statErr := os.Stat(filepath.Join(dir, "caches.json")); !os.IsNotExist(statErr) {
+		t.Fatalf("全新文件 caches.json 应该被撤回，实际还在（%v）", statErr)
+	}
+}
+
+// 备份阶段自己失败（目标 → .bak 这一步）也要整批回滚。
+func TestCommitDataFilesBackupFailureRollsBack(t *testing.T) {
+	dir := t.TempDir()
+	writeOld(t, dir, "doors.json", "old-doors")
+	writeOld(t, dir, "loot.json", "old-loot")
+	suffix := ".bak." + strconv.Itoa(os.Getpid())
+	withRenameFailure(t, func(old, new string) bool {
+		return strings.HasSuffix(new, suffix) && filepath.Base(old) == "loot.json"
+	})
+
+	err := commitDataFiles(dir, []pendingDataFile{
+		{name: "doors.json", data: []byte("new-doors")},
+		{name: "loot.json", data: []byte("new-loot")},
+	})
+	if err == nil {
+		t.Fatal("备份旧版失败时必须报错")
+	}
+	assertAllOld(t, dir, map[string]string{"doors.json": "old-doors", "loot.json": "old-loot"})
+}
+
+// 上一轮更新崩溃留下的 .new.<pid> / .bak.<pid> 要在启动时清掉，
+// 但正常数据文件、名字只像临时文件的其它文件一律不许删。
+func TestCleanStaleDataTemps(t *testing.T) {
+	dir := t.TempDir()
+	keep := []string{"doors.json", "loot.json", "items.json", "notes.txt", "doors.json.bak", "doors.json.new", "x.new.abc"}
+	stale := []string{"doors.json.new.1234", "loot.json.bak.999", "tasks.json.new.0", "tasks.json.bak.12"}
+	for _, name := range append(append([]string{}, keep...), stale...) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if got := cleanStaleDataTemps(dir); got != len(stale) {
+		t.Fatalf("清掉 %d 个，期望 %d 个", got, len(stale))
+	}
+	for _, name := range stale {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("残留的临时文件 %s 没删掉（%v）", name, err)
+		}
+	}
+	for _, name := range keep {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Fatalf("正常文件 %s 被误删了：%v", name, err)
+		}
+	}
 }

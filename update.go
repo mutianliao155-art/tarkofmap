@@ -578,14 +578,83 @@ type pendingDataFile struct {
 	data []byte
 }
 
-// commitDataFiles 批量原子落盘：先把每个文件都写成 <name>.new.<pid>（写完 fsync），
-// 全部写成功之后再逐个 os.Rename 顶掉目标文件。
+// dataRename 是 commitDataFiles 前进方向（备份旧版 / 换上新版）唯一的重命名入口。
+//
+// 做成包级变量只为让单测能把「第 1 个 / 中间 / 最后一个替换失败」稳定复现出来：
+// Windows 上没有任何可移植的办法命令某一次 os.Rename 失败（以前用来制造失败的
+// 「目标路径是个目录」现在已经在校验阶段就被拦下，见阶段 1）。生产路径永远指向 os.Rename。
+// 回滚路径**不走**它 —— 注入的失败必须只影响前进方向，否则回滚本身会被同一个坑挡住。
+var dataRename = os.Rename
+
+// 数据落盘的临时文件标记：<数据文件>.new.<pid>（暂存的新版）与 <数据文件>.bak.<pid>（换下来的旧版）。
+var dataTempMarks = []string{".new.", ".bak."}
+
+// isDataTempName 判断某个文件名是不是落盘过程留下的临时文件（<名字>.json.new.<pid> / .json.bak.<pid>）。
+//
+// 为什么判得这么死：程序目录里的 *.json 会被当成覆盖层读（loadLayerFile 磁盘优先），
+// 真数据文件和临时文件只差几个字符 —— 启动清理多删一个就是用户的真实数据没了。
+// 所以要求「前缀以 .json 结尾 + 标记 + 纯数字进程号」三条同时成立。
+func isDataTempName(name string) bool {
+	for _, mark := range dataTempMarks {
+		idx := strings.LastIndex(name, mark)
+		if idx <= 0 {
+			continue
+		}
+		stem, pid := name[:idx], name[idx+len(mark):]
+		if !strings.HasSuffix(stem, ".json") || pid == "" {
+			continue
+		}
+		digits := true
+		for _, r := range pid {
+			if r < '0' || r > '9' {
+				digits = false
+				break
+			}
+		}
+		if digits {
+			return true
+		}
+	}
+	return false
+}
+
+// cleanStaleDataTemps 清掉上一次更新崩在中间留下的 <数据文件>.new.<pid> / .bak.<pid>，
+// 返回删掉的个数。只认 isDataTempName 那套命名，正常数据文件一律不碰。
+func cleanStaleDataTemps(dir string) int {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	removed := 0
+	for _, e := range entries {
+		if e.IsDir() || !isDataTempName(e.Name()) {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, e.Name())); err == nil {
+			removed++
+		}
+	}
+	return removed
+}
+
+// commitDataFiles 整批事务化落盘：一次更新要换掉 doors/loot/… 十几个文件，
+// 要么整批都是新版，要么整批保持旧版 —— 不允许「doors 新的、tasks 还是旧的」。
 //
 // 为什么不能像以前那样「算一份、写一份」：doors.json 写完了、loot 算到一半出错时，
 // 磁盘上是**半旧半新**的两套数据 —— 页面按同一份地图 id 混着读旧门新资源点，
 // 点位和楼层都会错，而且这种状态要等下次更新才自愈，中间没有任何报错。
-// 现在写阶段（最可能失败的一段：磁盘满、火绒拦写、路径不可写）任何一步失败，
-// 所有 .new.* 临时文件一起清掉，一个目标文件都不动。
+// 光把写阶段做成原子的还不够：逐个 rename 顶掉目标时第 k 个失败，前面已经换掉的那几个
+// 同样退不回去，磁盘上照样是半新半旧。所以旧版必须先在磁盘上留一份备份。
+//
+// 三个阶段：
+//  1. 校验 + 暂存：先用 os.Lstat 把全部目标路径检查一遍（目标被目录占着就直接报错中止，
+//     绝不把那个目录 rename 走再盖文件上去），再把内容全写进同目录的 <target>.new.<pid>
+//     并 Sync() 落盘。这一步失败 → 清掉全部临时文件，目标文件零改动。
+//  2. 备份 + 切换：逐个 目标 → <target>.bak.<pid>，再 临时文件 → 目标。
+//     备份先于替换，所以整批切换完成前旧版一直留在磁盘上。
+//  3. 收尾：全部成功 → 删掉全部备份；任何一步失败 → 逆向回滚已处理的 0..i
+//     （放上去的新版删掉、原本不存在的新文件撤回，旧版从 .bak.<pid> 改回来），
+//     再清掉所有 .new.<pid> / .bak.<pid>，失败返回后整批保持更新前的旧版。
 //
 // 残留清理为什么必须做：这些临时文件落在程序目录里，而程序目录里的 *.json 会被
 // 当成覆盖层读（loadLayerFile 是磁盘优先），名字再像一点就会有人去手改。
@@ -593,23 +662,36 @@ func commitDataFiles(dir string, files []pendingDataFile) error {
 	if len(files) == 0 {
 		return nil
 	}
-	suffix := ".new." + strconv.Itoa(os.Getpid())
-	temps := make([]string, len(files))
-	targets := make([]string, len(files))
-	cleanup := func() {
+	pid := strconv.Itoa(os.Getpid())
+	n := len(files)
+	targets := make([]string, n)
+	temps := make([]string, n)
+	baks := make([]string, n)
+	existed := make([]bool, n)
+
+	removeTemps := func() {
 		for _, tmp := range temps {
 			if tmp != "" {
 				os.Remove(tmp)
 			}
 		}
 	}
+
+	// 阶段 1：先校验全部目标路径。目标被目录占着时**一个字节都不写**就返回 ——
+	// 若是先备份再替换，就是把那个目录 rename 走，用户放错位置的东西会跟着丢。
 	for i, f := range files {
 		targets[i] = filepath.Join(dir, f.name)
-		temps[i] = targets[i] + suffix
+		if info, err := os.Lstat(targets[i]); err == nil && info.IsDir() {
+			return fmt.Errorf("%s：目标路径是个目录，不能覆盖（这次一个文件都没动）", f.name)
+		}
+	}
+
+	// 阶段 1 续：全部写成同目录临时文件并 fsync。
+	for i, f := range files {
+		temps[i] = targets[i] + ".new." + pid
 		handle, err := os.OpenFile(temps[i], os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
 		if err != nil {
-			temps[i] = ""
-			cleanup()
+			removeTemps()
 			return fmt.Errorf("%s：%v", f.name, err)
 		}
 		_, err = handle.Write(f.data)
@@ -622,18 +704,61 @@ func commitDataFiles(dir string, files []pendingDataFile) error {
 			err = closeErr
 		}
 		if err != nil {
-			cleanup()
+			removeTemps()
 			return fmt.Errorf("%s：%v", f.name, err)
 		}
 	}
+
+	// rollback 把 0..upto 恢复成更新前的样子：删掉换上去的新版（原本不存在的新文件也一起撤回，
+	// 不能让失败返回后目录里多出一个「失败的更新其实写成了」的文件），旧版从备份改回去。
+	// 用的是 os.Rename 而不是 dataRename：注入的失败只该拦住前进方向。
+	rollback := func(upto int) {
+		for j := upto; j >= 0; j-- {
+			if baks[j] == "" {
+				if !existed[j] {
+					os.Remove(targets[j])
+				}
+				continue
+			}
+			os.Remove(targets[j])
+			if err := os.Rename(baks[j], targets[j]); err != nil {
+				// 还原不了就**不能删备份**：那是磁盘上仅剩的一份旧数据，留着比删掉好。
+				continue
+			}
+			baks[j] = ""
+		}
+		removeTemps()
+	}
+
+	// 阶段 2：逐个「备份旧版 → 换上新版」，任何一步失败立刻逆向回滚。
 	for i := range files {
-		if err := os.Rename(temps[i], targets[i]); err != nil {
-			// 这一个的临时文件还在（rename 失败不会删它），和后面还没轮到的临时文件一起清掉。
-			// 已经 rename 成功的那几个没法回滚，但它们是**完整**文件，不是半截。
-			cleanup()
-			return fmt.Errorf("%s：%v", files[i].name, err)
+		if info, err := os.Lstat(targets[i]); err == nil {
+			if info.IsDir() {
+				// 校验之后目标位置被塞了个目录进来：绝不动它，按失败处理并回滚前面的。
+				rollback(i - 1)
+				return fmt.Errorf("%s：目标路径变成了目录，不能覆盖", files[i].name)
+			}
+			existed[i] = true
+			bak := targets[i] + ".bak." + pid
+			if err := dataRename(targets[i], bak); err != nil {
+				rollback(i - 1)
+				return fmt.Errorf("%s：备份旧版失败（%v），整批已回滚", files[i].name, err)
+			}
+			baks[i] = bak
+		}
+		if err := dataRename(temps[i], targets[i]); err != nil {
+			// 这一项可能已经备份走了：回滚到 i（含）才能把它还原回旧版。
+			rollback(i)
+			return fmt.Errorf("%s：替换失败（%v），整批已回滚", files[i].name, err)
 		}
 		temps[i] = ""
+	}
+
+	// 阶段 3：整批都换好了，备份没用了。
+	for _, bak := range baks {
+		if bak != "" {
+			os.Remove(bak)
+		}
 	}
 	return nil
 }
@@ -722,8 +847,14 @@ func byteProgress(stage [2]int) func(got, total int64) {
 	}
 }
 
-// runDataUpdate 拉数据、重新生成全部图层文件。出错就返回错误，成功的文件已经落盘。
+// runDataUpdate 拉数据、重新生成全部图层文件。出错就返回错误，这次更新没有落盘任何文件。
 func runDataUpdate(dir string) error {
+	// 入口先扫一遍上一次更新崩溃留下的 .new.<pid> / .bak.<pid>：
+	// 它们会被 loadLayerFile 当成覆盖层读，留着就是「点了更新、数据反而更旧」。
+	// 放在下载之前：早失败早清，且此刻没有任何更新的临时文件在写。
+	if n := cleanStaleDataTemps(dir); n > 0 {
+		logEvent("data update: 清掉 %d 个上次残留的临时文件", n)
+	}
 	setUpdateStep("下载地图数据（约 9 MB）…")
 	stageProgress(updateStageDownloadMaps)(0)
 	var mapsPayload srcMapsPayload
@@ -1039,8 +1170,8 @@ func runDataUpdate(dir string) error {
 	})
 
 	// ---- 落盘 ----
-	// 先把所有文件都算出来（内存里），交给 commitDataFiles 一次批量原子落盘：
-	// 写阶段任何一步失败都将「一个目标文件都不动」，不会留下半旧半新的一套数据。
+	// 先把所有文件都算出来（内存里），交给 commitDataFiles 一次整批事务化落盘：
+	// 写阶段或替换阶段任何一步失败都会整批回滚，磁盘上不会留下半旧半新的一套数据。
 	writers := []struct {
 		name  string
 		build func() ([]byte, error)
