@@ -2,7 +2,7 @@
 
 > 这份是**入口文件**：读完你就能跑起来、知道东西在哪、知道哪些地方一碰就坏。
 > 深一点的规则在 `AGENTS.md`（每轮自动加载），历史根因在 `docs/history-*.md`。
-> 事实基线：**2026-12-09 23:45** 实测（`go vet` 无输出、`go test` = `ok tarkovmap 5.539s` / 37 个 `*_test.go`、exe FileVersion 1.3.0、产物 23,980,032 字节、pid 24692、`/app-version` = 1.3.0）。**当前已出包版本 v1.3.0** —— 本文件写的版本号以已部署的 exe 为准。
+> 事实基线：**2026-12-11 15:36** 出包实测（`go vet` 无输出、`go test` = `ok tarkovmap 5.601s` / 43 个 `*_test.go`、exe FileVersion 1.3.11、产物 24,250,368 字节、pid 30556、`/app-version` = 1.3.11）。**当前已出包版本 v1.3.11** —— 本文件写的版本号以已部署的 exe 为准。
 
 ---
 
@@ -263,20 +263,20 @@ Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
 
 ---
 
-## 七、当前状态（2026-12-09 实测）
+## 七、当前状态（2026-12-11 实测）
 
 ### 事实
 
 | 项 | 值 |
 | --- | --- |
-| 版本 | **v1.2.94**（`version.go` 的 `appVersion`，`versioninfo.json`，exe 属性三处一致）。**下一个版本 v1.2.95 尚未出包** |
-| exe | `TarkovLocalMap.exe` 23.98 MB（23,978,496 字节），mtime 2026-12-09 23:08:42 |
-| 单测 | `go vet .` exit 0；`go test -count=1 ./...` → `ok tarkovmap 4.716s`（37 个测试文件 / 186 个 `Test*`） |
+| 版本 | **v1.3.11**（`version.go` 的 `appVersion`，`versioninfo.json`，exe 属性三处一致） |
+| exe | `TarkovLocalMap.exe` 23.13 MB（24,250,368 字节），mtime 2026-12-11 15:36:41 |
+| 单测 | `go vet .` exit 0；`go test -count=1 ./...` → `ok tarkovmap 5.601s`（43 个测试文件 / 248 个 `Test*`） |
 | 端点 | 50 个唯一路径（40 全方法 + 10 个 `POST /x` 限定）+ 2 个外部图片目录（`/item-icons/`、`/guide-images/`） |
 | 数据规模 | `maps.json` 30 条（15 张图 × 昼夜/活动别名）、`maps/` 35 个文件（15 svg + 20 张楼层 png）、攻略图 2084、物品图标 4992、语音 296 段 ogg（+`pack.json`）、点位 682（`task-points.json` 14 张图 / 246 个任务） |
 | 任务库 | `tasks.json` **502 条任务**；`yx-tasks.json` 1.3 MB（任务树 848 卡）；`items.json` **4993 件物品** / 4.29 MB |
 | 工作区体积 | **1.56 GB**（1560.49 MB），其中 `.build` 1212.15 MB（`.build\gocache` **839.65 MB**） |
-| 进程 | v1.2.94 已出包部署（exe mtime 23:08）。**本单不出包**，进程是否在跑请在出包单确认（`127.0.0.1:8787` + `/app-version`） |
+| 进程 | v1.3.11 已出包部署（exe mtime 15:36）。**本单不出包**，进程是否在跑请在出包单确认（`127.0.0.1:8787` + `/app-version`） |
 
 ### 仓库状态：**已提交（2026-12-09），历史断层仍在，但已按「一版一提交」走**
 
@@ -303,7 +303,7 @@ Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
 | 想看什么 | 去哪 |
 | --- | --- |
 | 当前有效规则（每轮自动加载） | `AGENTS.md`（约 32 KB，顶部有目录表） |
-| 一版改了什么 | `CHANGELOG.md`（索引，94 行覆盖 v1.0.0→v1.2.94）→ `docs/releases/v*.md`（45 个） |
+| 一版改了什么 | `CHANGELOG.md`（索引，覆盖 v1.0.0→v1.3.11）→ `docs/releases/v*.md`（58 个） |
 | 前端契约怎么快速核对 | `tools/contract_check.py`（`python tools/contract_check.py`，全 PASS 退出 0） |
 | **git 历史为什么是断的** | `docs/git-历史断层.md`（v1.1.0→v1.2.84 无提交、无源码快照、补不出来；一版一提交的规矩） |
 | 为什么这样改（根因/踩坑） | `docs/history-tasks.md`(58K)、`questlog-history.md`(14K)、`history-mini-window.md`(22K)、`history-phone-panel.md`(32K)、`history-items.md`、`history-maps-official.md`、`voice-nav-history.md`、`v1.1.54-61-mini-history.md` |
