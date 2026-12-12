@@ -23,8 +23,6 @@ package main
 import (
 	"bufio"
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -853,50 +851,8 @@ var questLibraryMu sync.RWMutex
 
 var questLibraryCache questLibrary
 
-// sourceStamp 给一份字节算指纹：长度 + sha256 前 16 字节。1 MB 的 tasks.json 算一次约 1 毫秒，
-// 解开成 map 要几十毫秒，所以按指纹判重是划算的。
-//
-// **指纹跟着文件缓存走**：readCachedJSON 读盘时把 stamp 一起存进 fileCacheEntry，
-// 这里按「同一块底层数组」把它捞出来复用。原因是一轮 /phone/board 会对同一份 4.5 MB 的
-// items.json 调好几次（loadPhoneItems / loadItemNeeds / loadTaskNeedIndex 各自判重），
-// 每次重算 SHA-256 就是好几毫秒白烧，手机面板 3 秒一刷直接变成持续 CPU。
-//
-// 只认「同起点、同长度」的底层数组：fileCache 里的 data 一旦被替换就是新分配的字节，
-// 旧指针不会原地改内容，所以不会把旧指纹套到新内容上。embed 兜底的数据不在缓存里，
-// 照旧现算（它没有 (path, size, mtime) 可挂）。
-func sourceStamp(raw []byte) string {
-	if len(raw) == 0 {
-		return rawSourceStamp(raw)
-	}
-	fileCache.RLock()
-	for path, ent := range fileCache.entries {
-		if len(ent.data) != len(raw) || &ent.data[0] != &raw[0] {
-			continue
-		}
-		if ent.stamp != "" {
-			stamp := ent.stamp
-			fileCache.RUnlock()
-			return stamp
-		}
-		fileCache.RUnlock()
-		stamp := rawSourceStamp(raw)
-		fileCache.Lock()
-		if cur, ok := fileCache.entries[path]; ok && len(cur.data) == len(raw) && &cur.data[0] == &raw[0] {
-			cur.stamp = stamp
-			fileCache.entries[path] = cur
-		}
-		fileCache.Unlock()
-		return stamp
-	}
-	fileCache.RUnlock()
-	return rawSourceStamp(raw)
-}
-
-// rawSourceStamp 是不走缓存的原始指纹计算（readCachedJSON 写缓存时也用它）。
-func rawSourceStamp(raw []byte) string {
-	sum := sha256.Sum256(raw)
-	return strconv.Itoa(len(raw)) + ":" + hex.EncodeToString(sum[:16])
-}
+// sourceStamp / rawSourceStamp 已搬到 assetstore.go（assetStore 的方法 + 包级薄转发），
+// 原来的匿名包级 fileCache 一并收口成 defaultAssetStore。
 
 // parseQuestLibrary 解析 tasks.json：{updated, tasks:[{id,name,trader:<商人中文名字符串>,…}]}。
 // trader 在这一版数据里就是字符串（"治疗师"/"BTR 司机"），别按对象解 —— 早期我用结构体解过一次，
@@ -1039,7 +995,7 @@ func questGenCheck(root string) int {
 		} else if len(gone) > 0 {
 			dropped = len(gone)
 			// 摘掉旧代结论 = 任务列表变了，手机面板下一屏必须是新的。
-			invalidatePhoneBoardCache()
+			notifyStateMutated()
 		}
 	}
 	// sweep 是每轮都要做的幂等复核，别每 3 秒刷一行日志。
@@ -1398,7 +1354,7 @@ func parseQuestApply(root string, events []questEvent) questSyncResult {
 		return result
 	}
 	// 日志交任务/接任务都改了进度，手机面板要立刻反映（不然用户会以为没同步上再点一次）。
-	invalidatePhoneBoardCache()
+	notifyStateMutated()
 	result.Changed = true
 	logEvent("quest sync: done=%d fail=%d accept=%d (events=%d)",
 		len(result.Added), len(result.Failed), len(result.Accepted), len(events))

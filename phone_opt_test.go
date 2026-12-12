@@ -286,7 +286,7 @@ func TestPhoneItemInDescPrefilterMatchesFullScan(t *testing.T) {
 	}
 }
 
-// TestSourceStampReusesFileCache 覆盖 P1-2：readCachedJSON 把指纹存进 fileCacheEntry，
+// TestSourceStampReusesFileCache 覆盖 P1-2：readCachedJSON 把指纹存进 assetStoreEntry，
 // sourceStamp 对同一份字节返回同一个戳；文件真变了就换新戳。
 func TestSourceStampReusesFileCache(t *testing.T) {
 	dir := t.TempDir()
@@ -302,11 +302,9 @@ func TestSourceStampReusesFileCache(t *testing.T) {
 	if got := sourceStamp(data); got != want {
 		t.Fatalf("sourceStamp 复用缓存后结果不对：%q vs %q", got, want)
 	}
-	fileCache.RLock()
-	ent, okEnt := fileCache.entries[path]
-	fileCache.RUnlock()
-	if !okEnt || ent.stamp != want {
-		t.Fatalf("fileCacheEntry 没存下指纹：ok=%v stamp=%q want=%q", okEnt, ent.stamp, want)
+	// 只读检查走 assetStore.cachedStamp，不再直接摸匿名全局 fileCache 的字段。
+	if stamp, okEnt := defaultAssetStore.cachedStamp(path); !okEnt || stamp != want {
+		t.Fatalf("assetStore 没存下指纹：ok=%v stamp=%q want=%q", okEnt, stamp, want)
 	}
 
 	// 换内容（长度也变，确保不靠 mtime 抖动）→ 必须重新算。

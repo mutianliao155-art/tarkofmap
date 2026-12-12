@@ -263,7 +263,7 @@ func applyShot(path, exeDir string) {
 	// 走到这里说明任务进度真的变了（上面那条「无变化」的早退已经 return 了）。
 	// 手机面板的「本局任务」整份数据都建在这份状态上，3 秒缓存必须立刻作废 ——
 	// 不然截图同步已经把任务写进去了，手机上还要再等几秒才显示。
-	invalidatePhoneBoardCache()
+	notifyStateMutated()
 	taskSync.mu.Lock()
 	taskSync.applied++
 	taskSync.mu.Unlock()

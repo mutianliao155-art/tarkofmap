@@ -32,8 +32,8 @@ func registerMapRoutes(mux *http.ServeMux, env *appEnv) {
 		floorChoice.Unlock()
 		// 手机面板的「本局」是跟着手动选图走的（buildPhoneBoard 里读 pickedMap）：
 		// 不作废这 3 秒缓存的话，桌面上点了「海关」，手机上还得等最多 3 秒才换过去 ——
-		// 用户会以为没生效，反复点。
-		invalidatePhoneBoardCache()
+		// 用户会以为没生效，反复点。走钩子喊一声，不直接依赖 phone 域。
+		env.notifyStateMutated()
 		w.WriteHeader(204)
 	})
 

@@ -21,86 +21,9 @@ import (
 // exeFolder 是程序所在目录；keys.json 每次请求都从那里重读，改完不用重启。
 var exeFolder string
 
-// loadKeys 优先用程序目录下的 keys.json，方便随时改；没有或格式不对就用内置的。
-// 这几个 JSON 都是几百 KB 的大文件，页面每刷新一次都要重新读一遍：
-// tasks.json 356KB、task-guides.json 883KB、loot.json 209KB……而且读完还要
-// json.Valid 扫一遍全部字节。按「大小 + 修改时间」缓存住，文件被 update.go
-// 重写了就自动重新读，改标注（手工编辑 tasks.json）同样能立刻生效。
-type fileCacheEntry struct {
-	data  []byte
-	mtime time.Time
-	size  int64
-	// stamp 是这份字节的 sourceStamp，跟 data 一起缓存。
-	//
-	// 为什么放在这里：同一份 items.json 在一轮 /phone/board 里要过好几次指纹判重
-	// （物品库、藏身处索引、任务需求索引各算一次），4.5 MB 的文件每次 SHA-256 都要几毫秒，
-	// 手机面板 3 秒一刷就是持续的 CPU 白烧。指纹只跟字节内容有关，跟 (path, size, mtime)
-	// 一一对应 —— 文件没变就是同一份字节，算一次就够了。文件真被重写了这里会整体换新
-	// （新 data、stamp 重新算），所以不会把旧指纹套到新内容上。
-	stamp string
-}
-
-var fileCache struct {
-	sync.RWMutex
-	entries map[string]fileCacheEntry
-}
-
-// readCachedJSON 读一个 JSON 文件并缓存；文件不存在或不是合法 JSON 时返回 ok=false。
-func readCachedJSON(path string) ([]byte, bool) {
-	fi, err := os.Stat(path)
-	if err != nil {
-		return nil, false
-	}
-	fileCache.RLock()
-	hit, ok := fileCache.entries[path]
-	fileCache.RUnlock()
-	if ok && hit.size == fi.Size() && hit.mtime.Equal(fi.ModTime()) {
-		return hit.data, true
-	}
-	data, err := os.ReadFile(path)
-	if err != nil || !json.Valid(data) {
-		return nil, false
-	}
-	fileCache.Lock()
-	if fileCache.entries == nil {
-		fileCache.entries = make(map[string]fileCacheEntry)
-	}
-	fileCache.entries[path] = fileCacheEntry{data: data, mtime: fi.ModTime(), size: fi.Size(), stamp: rawSourceStamp(data)}
-	fileCache.Unlock()
-	return data, true
-}
-
-func loadKeys(dir string) []byte {
-	if data, ok := readCachedJSON(filepath.Join(dir, "keys.json")); ok {
-		return data
-	}
-	if data, err := assets.ReadFile("keys.json"); err == nil {
-		return data
-	}
-	return nil
-}
-
-// loadTasks 同样优先生效程序目录下的 tasks.json，方便补任务/改标注。
-func loadTasks(dir string) []byte {
-	if data, ok := readCachedJSON(filepath.Join(dir, "tasks.json")); ok {
-		return data
-	}
-	if data, err := assets.ReadFile("tasks.json"); err == nil {
-		return data
-	}
-	return nil
-}
-
-// 图层数据（钥匙门、资源点、散落物资）同样优先用程序目录下的文件，方便以后替换。
-func loadLayerFile(dir, name string) []byte {
-	if data, ok := readCachedJSON(filepath.Join(dir, name)); ok {
-		return data
-	}
-	if data, err := layerAssets.ReadFile(name); err == nil {
-		return data
-	}
-	return []byte("{}")
-}
+// 文件缓存（readCachedJSON / loadKeys / loadTasks / loadLayerFile）与指纹计算
+// （sourceStamp / rawSourceStamp）已收口到 assetstore.go 的 assetStore，这里只留
+// 包级薄转发函数 —— 调用签名不变，未改动的文件零破坏。
 
 // 图层开关存在 layers.json：电脑和手机共用，换设备不用重新勾。
 var layerDefaults = map[string]bool{
@@ -579,7 +502,8 @@ var activeState struct {
 
 func handler(folder, logs string, logConfigErr error, mobile bool) http.Handler {
 	mux := http.NewServeMux()
-	env := &appEnv{folder: folder, logs: logs, logConfigErr: logConfigErr, mobile: mobile}
+	env := &appEnv{folder: folder, logs: logs, logConfigErr: logConfigErr, mobile: mobile,
+		assets: defaultAssetStore, onStateMutated: notifyStateMutated}
 	// 23 个路由分三组注册：系统（退出/开浏览器/置顶/图层/更新/自动截图/清理）、
 	// 地图（选图/选层/定位/路线转发/小地图）、任务（数据/进度/前置/扫描）。
 	// 原来这些全塞在这一个函数里，640 行，改一个接口要在里面翻半天。

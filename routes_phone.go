@@ -60,6 +60,17 @@ func invalidatePhoneBoardCache() {
 	phoneBoardCache.Unlock()
 }
 
+// init 把 phone 域的两个缓存失效挂到包级钩子上。
+//
+// 为什么放 init 而不是 main()：单测不经过 main()，直接调领域函数（parseQuestApply）、
+// 直接打 handler（/manual-map、/tasks-selected…）也要完整触发失效。
+// 注册一次、多方受益：状态变更（任务进度/藏身处等级/手动选图/战利品）走 registerStateMutatedHook，
+// /update-data 收尾走 registerDataUpdatedHook。
+func init() {
+	registerStateMutatedHook(invalidatePhoneBoardCache)
+	registerDataUpdatedHook(invalidatePhoneBoardCache)
+}
+
 // phoneBoardCacheHit 判断能不能直接返回缓存（调用方与测试只问「热不热」的薄封装）。
 //
 // **`key == ""` 也要能命中**：phone.html 默认每 3 秒请求不带参数的 /phone/board，

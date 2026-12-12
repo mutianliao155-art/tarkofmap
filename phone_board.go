@@ -176,6 +176,12 @@ func resetPhoneGuideImages() {
 	phoneGuideImgMu.Unlock()
 }
 
+// init 把「攻略图清单作废」挂到 /update-data 的数据更新钩子上。
+// 走钩子而不是让 update.go 直接调 resetPhoneGuideImages：updater 不该依赖 phone 域。
+func init() {
+	registerDataUpdatedHook(resetPhoneGuideImages)
+}
+
 func phoneGuideImgs(urls []string) []string {
 	var out []string
 	for _, u := range urls {

@@ -115,11 +115,12 @@ func tryStartDataUpdate() bool {
 //   - 手机面板的 3 秒整份缓存（phoneBoardCache）按时间失效，与数据无关。
 //
 // 这两处必须在这里显式清，否则「点了更新数据、页面还是旧的」。
+// 具体清哪几个缓存由钩子说了算（routes_phone.go / phone_board.go 各自在 init 里注册），
+// updater 不再直接依赖 phone 域符号。
 //
-// 以后新加缓存，先问一句「它有 sourceStamp 吗」：没有就加到这个函数里。
+// 以后新加缓存，先问一句「它有 sourceStamp 吗」：没有就注册一个 data-updated 钩子。
 func invalidateDataCaches() {
-	resetPhoneGuideImages()
-	invalidatePhoneBoardCache()
+	notifyDataUpdated()
 	logEvent("data caches: 已作废（攻略图清单 / 手机面板）")
 }
 

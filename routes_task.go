@@ -209,7 +209,7 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 			http.Error(w, "Cannot save", 500)
 			return
 		}
-		invalidatePhoneBoardCache()
+		env.notifyStateMutated()
 		if len(added) > 0 {
 			logEvent("task state: 勾选补前置 %d 个", len(added))
 		}
@@ -281,7 +281,7 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 			json.NewEncoder(w).Encode(result)
 			return
 		}
-		invalidatePhoneBoardCache()
+		env.notifyStateMutated()
 		logEvent("close prereqs: added=%d cleared=%d", len(added), len(cleared))
 		if len(added) > 0 {
 			logEvent("close prereqs: %s", graph.describe(added, 12))
@@ -427,7 +427,8 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 			}
 			// 藏身处等级会改「藏身处还要什么」那一整块（手机面板的 bring/pick 都读它），
 			// 写完必须立刻作废手机面板的 3 秒缓存，否则手机上还是按旧等级算的数字。
-			invalidatePhoneBoardCache()
+			// 走钩子喊一声，和别的写路径保持一致（不再直接依赖 phone 域）。
+			env.notifyStateMutated()
 		}
 		levels := loadHideoutLevels()
 		json.NewEncoder(w).Encode(hideoutLevelView{
