@@ -104,7 +104,7 @@ if (-not (Test-Path $env:TMP)) { New-Item -ItemType Directory -Force -Path $env:
 if (-not $SkipTests) {
     if (Test-Path 'tools\contract_check.py') { python tools/contract_check.py; if ($LASTEXITCODE -ne 0) { throw "contract_check 失败" } }
     Write-Host 'go vet'
-    & $go vet .
+    & $go vet ./...
     if ($LASTEXITCODE -ne 0) { throw "go vet 失败（exit $LASTEXITCODE）" }
     Write-Host 'go test'
     & $go test ./...
