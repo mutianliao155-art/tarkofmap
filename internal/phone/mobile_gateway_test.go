@@ -1,6 +1,6 @@
-package main
+package phone
 
-// 手机网关（mobileGateway / mobilePathAllowed）的回归测试。
+// 手机网关（Gateway / PathAllowed）的回归测试。
 //
 // 网关后面挂的是**整张桌面路由表**，desktopOnly 只挡写操作。这里的判据只有两条：
 //  1. 手机行动面板真正会拉的路径（phone.html 的 fetch、../item-icons/、../guide-images/、
@@ -21,7 +21,7 @@ import (
 
 const (
 	testMobileHost  = "192.168.1.5:8769"
-	testMobileToken = "0123456789abcdef0123456789abcdef01234567" // 与 phoneConfig 的 48 位 hex 同形
+	testMobileToken = "0123456789abcdef0123456789abcdef01234567" // 与 Config 的 48 位 hex 同形
 )
 
 // mobileFence 是内层 handler：记下最后一次被调到的路径，然后回 200。
@@ -38,7 +38,7 @@ func mobileFence(seen *string) http.Handler {
 // mobileGatewayForTest 建一个只认 testMobileHost 的网关。
 func mobileGatewayForTest(t *testing.T, seen *string) http.Handler {
 	t.Helper()
-	return mobileGateway(mobileFence(seen), "/"+testMobileToken, []string{testMobileHost})
+	return Gateway(mobileFence(seen), "/"+testMobileToken, []string{testMobileHost})
 }
 
 func mobileDo(h http.Handler, method, target, host string) *httptest.ResponseRecorder {
@@ -203,7 +203,7 @@ func TestMobilePathAllowed(t *testing.T) {
 		"/phone/icon-192.svg", "/phone/icon-512.svg",
 	}
 	for _, p := range allowed {
-		if !mobilePathAllowed(p) {
+		if !PathAllowed(p) {
 			t.Fatalf("%q 应该放行", p)
 		}
 	}
@@ -215,14 +215,14 @@ func TestMobilePathAllowed(t *testing.T) {
 		"/quit", "/layers", "/tasks-selected",
 	}
 	for _, p := range rejected {
-		if mobilePathAllowed(p) {
+		if PathAllowed(p) {
 			t.Fatalf("%q 应该被拒", p)
 		}
 	}
 }
 
 // TestMobileAccessWiresGatewayAndPanelURL 走一次真监听：
-// mobileAccess 必须先把 phonePanelURL 写好再起服务（/phone/open 的读点在服务 goroutine 里），
+// Access 必须先把 PanelURL 写好再起服务（/phone/open 的读点在服务 goroutine 里），
 // 并且网关真的挂在监听上。这里验的是行为顺序，不是 data race 本身
 // （race 由「写在 go 语句之前」的代码结构保证，见 mobile.go 的注释）。
 func TestMobileAccessWiresGatewayAndPanelURL(t *testing.T) {
@@ -231,19 +231,19 @@ func TestMobileAccessWiresGatewayAndPanelURL(t *testing.T) {
 		t.Skipf("本机起不了回环监听：%v", err)
 	}
 	host := ln.Addr().String()
-	oldPanel := phonePanelURL
+	oldPanel := PanelURL()
 	t.Cleanup(func() {
-		phonePanelURL = oldPanel
+		SetPanelURL(oldPanel)
 		ln.Close() // 关监听让 server.Serve 退出
 	})
 
-	urls := mobileAccess(mobileFence(nil), []net.Listener{ln}, "/"+testMobileToken, []string{host})
+	urls := Access(mobileFence(nil), []net.Listener{ln}, "/"+testMobileToken, []string{host})
 	if len(urls) != 1 || urls[0] != "http://"+host+"/"+testMobileToken+"/" {
 		t.Fatalf("手机地址算错：%v", urls)
 	}
 	want := "http://" + host + "/" + testMobileToken + "/phone/"
-	if phonePanelURL != want {
-		t.Fatalf("phonePanelURL 应该是 %q（启动监听前就写好），实际 %q", want, phonePanelURL)
+	if got := PanelURL(); got != want {
+		t.Fatalf("PanelURL 应该是 %q（启动监听前就写好），实际 %q", want, got)
 	}
 
 	client := &http.Client{Transport: &http.Transport{Proxy: nil}}

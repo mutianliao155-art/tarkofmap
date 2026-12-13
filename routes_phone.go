@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"tarkovmap/internal/phone"
 )
 
 // routes_phone.go —— 手机「行动面板」的接口与页面。
@@ -572,7 +574,7 @@ func registerPhoneRoutes(mux *http.ServeMux, env *appEnv) {
 			phoneMethodNotAllowed(w)
 			return
 		}
-		url := phonePanelURL
+		url := phone.PanelURL()
 		if url == "" {
 			json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "没有可用的局域网地址（手机端地址还没算出来）"})
 			return

@@ -1,4 +1,4 @@
-package main
+package phone
 
 import (
 	"fmt"
@@ -7,6 +7,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"tarkovmap/internal/catalog"
+	"tarkovmap/internal/ocr"
+	"tarkovmap/internal/quest"
 )
 
 // phoneScanBaselineShot：AGENTS.md 记的基线图（2026-12-05 17:08 那张装备界面，
@@ -30,11 +34,13 @@ type phoneScanRun struct {
 func runPhoneScan(path string) (phoneScanRun, []string, error) {
 	start := time.Now()
 	// 走生产路径（不是单跑 1.0 倍），否则测试和手机看到的不是同一套结果。
-	rows, err := ocrRowsMulti(path, 60*time.Second)
+	rows, err := ocr.RowsMulti(path, 60*time.Second, func(s string) int {
+		return quest.RuneLen(catalog.NormName(s))
+	})
 	if err != nil {
 		return phoneScanRun{}, nil, err
 	}
-	items := phoneMatchRows(rows)
+	items := MatchRows(rows)
 	run := phoneScanRun{rows: len(rows), items: len(items), took: time.Since(start)}
 	texts := make([]string, 0, len(rows))
 	for _, r := range rows {
@@ -54,7 +60,7 @@ func runPhoneScan(path string) (phoneScanRun, []string, error) {
 // 没设变量的机器也会拉起两次 OCR，而且一条断言都没有 —— 命中 0 件照样绿，
 // 「只打 log 永远绿」正是这条回归最容易退化的地方。
 //
-//	$env:TARKOV_PHONE_SHOT='<装备界面 png>'; go test -run TestPhoneScanRealShot -v .
+//	$env:TARKOV_PHONE_SHOT='<装备界面 png>'; go test -run TestPhoneScanRealShot -v ./internal/phone
 func TestPhoneScanRealShot(t *testing.T) {
 	path := os.Getenv("TARKOV_PHONE_SHOT")
 	if path == "" {
@@ -80,7 +86,7 @@ func TestPhoneScanRealShot(t *testing.T) {
 		base, first.rows, first.items, first.took.Milliseconds(),
 		second.rows, second.items, second.took.Milliseconds())
 
-	idxs := loadPhoneItems()
+	idxs := loadItems()
 	seen := map[string]bool{}
 	for i, name := range first.names {
 		if seen[name] {

@@ -664,9 +664,9 @@ func TestInvalidateDataCachesClearsEverything(t *testing.T) {
 
 	// 建一份「已经扫过」的攻略图清单：里面这件文件在临时目录里并不存在，
 	// 只要缓存被清掉，再查必然变成 false。
-	phoneGuideImgMu.Lock()
-	phoneGuideImgSet = map[string]bool{"存在的图.png": true}
-	phoneGuideImgMu.Unlock()
+	// 迁移说明（T10）：清单缓存已随 phone_board.go 迁进 internal/phone，用例只能经
+	// phone_bridge.go 的两个薄口子预置 / 读取（等价于原来那三行直接摸包级变量）。
+	seedPhoneGuideImgCache(map[string]bool{"存在的图.png": true})
 	if !phoneGuideImgExists("存在的图.png") {
 		t.Fatal("前置条件：刚塞进去的名字应该命中")
 	}

@@ -1,11 +1,11 @@
-package main
+package phone
 
 // 已拿清单（phone-loot.json）的两条回归（P0-6）：
-//  1. loadPhoneLoot 热路径必须返回与内存缓存**互相隔离**的深拷贝 ——
+//  1. LoadLoot 热路径必须返回与内存缓存**互相隔离**的深拷贝 ——
 //     以前只拷了 Packed，Items 共享底层数组，A 请求的 append / del 会改到 B 正在用的数据；
-//  2. 全部写动作走 updatePhoneLoot（同一把锁里 load → 改 → 写盘），并发 add / del 不丢也不串。
+//  2. 全部写动作走 UpdateLoot（同一把锁里 load → 改 → 写盘），并发 add / del 不丢也不串。
 //
-// 测试全部在 t.TempDir() 里跑，exeFolder 指到临时目录 —— 绝不碰用户根目录的真实
+// 测试全部在 t.TempDir() 里跑，程序目录指到临时目录 —— 绝不碰用户根目录的真实
 // phone-loot.json（项目红线）。
 
 import (
@@ -20,17 +20,13 @@ import (
 	"testing"
 )
 
-// withPhoneLootDir 把 exeFolder 指到临时目录，并清掉清单的内存缓存（包级状态）。
+// withPhoneLootDir 把程序目录指到临时目录，并清掉清单的内存缓存（包级状态）。
 func withPhoneLootDir(t *testing.T, body string) string {
 	t.Helper()
 	dir := t.TempDir()
-	old := exeFolder
-	exeFolder = dir
-	resetPhoneLootStore()
-	t.Cleanup(func() {
-		exeFolder = old
-		resetPhoneLootStore()
-	})
+	useAppDir(t, dir)
+	ResetLootStore()
+	t.Cleanup(ResetLootStore)
 	if body != "" {
 		if err := os.WriteFile(filepath.Join(dir, "phone-loot.json"), []byte(body), 0o644); err != nil {
 			t.Fatalf("写测试清单失败：%v", err)
@@ -39,29 +35,22 @@ func withPhoneLootDir(t *testing.T, body string) string {
 	return dir
 }
 
-func resetPhoneLootStore() {
-	phoneLootStore.Lock()
-	phoneLootStore.loaded = false
-	phoneLootStore.data = phoneLootFile{}
-	phoneLootStore.Unlock()
-}
-
-// 热路径（缓存命中）以前直接 `data := phoneLootStore.data`，Items 是同一个底层数组：
+// 热路径（缓存命中）以前直接 `data := lootStore.data`，Items 是同一个底层数组：
 // 调用方 append / 改元素会污染缓存，下一个请求读到的是被别人改过的数据。
 func TestLoadPhoneLootHotPathIsolated(t *testing.T) {
 	withPhoneLootDir(t, `{"raid":"raid-1","items":[{"id":"i1","name":"绳索","count":2}],`+
 		`"packed":{"t1":["绳索","绷带"]},"baseline":true,"at":1}`)
 
-	cold := loadPhoneLoot()
+	cold := LoadLoot()
 	if len(cold.Items) != 1 || cold.Items[0].Name != "绳索" {
 		t.Fatalf("冷读没读到清单：%+v", cold.Items)
 	}
 	// 改动第一次读到的副本：改元素 + 改 Packed 里的子切片 + append。
 	cold.Items[0].Name = "被改坏了"
 	cold.Packed["t1"][0] = "被改坏了"
-	cold.Items = append(cold.Items, phoneLootSaved{ID: "i2", Name: "多出来的"})
+	cold.Items = append(cold.Items, LootSaved{ID: "i2", Name: "多出来的"})
 
-	hot := loadPhoneLoot() // 这一份来自内存缓存（热路径）
+	hot := LoadLoot() // 这一份来自内存缓存（热路径）
 	if len(hot.Items) != 1 {
 		t.Fatalf("热路径把调用方的 append 带进了缓存：%+v", hot.Items)
 	}
@@ -74,7 +63,7 @@ func TestLoadPhoneLootHotPathIsolated(t *testing.T) {
 
 	// 反向也要隔离：改热路径这一份，不能影响下一次读。
 	hot.Items[0].Count = 999
-	again := loadPhoneLoot()
+	again := LoadLoot()
 	if again.Items[0].Count != 2 {
 		t.Fatalf("改热路径的副本污染了缓存：%+v", again.Items)
 	}
@@ -83,7 +72,7 @@ func TestLoadPhoneLootHotPathIsolated(t *testing.T) {
 // 并发 add / del：每次都在锁里读最新状态再改，一条都不能丢、不能重复。
 func TestUpdatePhoneLootConcurrentAddDel(t *testing.T) {
 	dir := withPhoneLootDir(t, "")
-	if _, err := updatePhoneLoot(func(f *phoneLootFile) error {
+	if _, err := UpdateLoot(func(f *LootFile) error {
 		f.Raid = "raid-1"
 		f.Baseline = true
 		return nil
@@ -100,8 +89,8 @@ func TestUpdatePhoneLootConcurrentAddDel(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < perWriter; i++ {
 				name := fmt.Sprintf("物品-%d-%d", w, i)
-				if _, err := updatePhoneLoot(func(f *phoneLootFile) error {
-					f.Items = append(f.Items, phoneLootSaved{ID: "same-id", Name: name, Count: 1})
+				if _, err := UpdateLoot(func(f *LootFile) error {
+					f.Items = append(f.Items, LootSaved{ID: "same-id", Name: name, Count: 1})
 					return nil
 				}); err != nil {
 					errs <- fmt.Errorf("第 %d 个写者第 %d 轮加：%w", w, i, err)
@@ -109,7 +98,7 @@ func TestUpdatePhoneLootConcurrentAddDel(t *testing.T) {
 				}
 				// 一半立刻删掉：删除也必须只删自己那条。
 				if i%2 == 0 {
-					if _, err := updatePhoneLoot(func(f *phoneLootFile) error {
+					if _, err := UpdateLoot(func(f *LootFile) error {
 						out := f.Items[:0]
 						for _, it := range f.Items {
 							if it.Name != name {
@@ -134,7 +123,7 @@ func TestUpdatePhoneLootConcurrentAddDel(t *testing.T) {
 
 	// 每个写者留下 i%2==1 的 12 条（i = 1,3,…,23）。
 	want := writers * (perWriter / 2)
-	final := loadPhoneLoot()
+	final := LoadLoot()
 	if len(final.Items) != want {
 		t.Fatalf("并发增删后条数不对：想要 %d 条，实际 %d 条", want, len(final.Items))
 	}
@@ -148,12 +137,12 @@ func TestUpdatePhoneLootConcurrentAddDel(t *testing.T) {
 		}
 	}
 
-	// 磁盘上那份必须和内存一致，而且是合法 JSON（写盘走 writeFileAtomic）。
+	// 磁盘上那份必须和内存一致，而且是合法 JSON（写盘走 fsutil.WriteFileAtomic）。
 	raw, err := os.ReadFile(filepath.Join(dir, "phone-loot.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var stored phoneLootFile
+	var stored LootFile
 	if err := json.Unmarshal(raw, &stored); err != nil {
 		t.Fatalf("清单文件不是合法 JSON：%v，内容 %q", err, raw)
 	}
@@ -169,16 +158,16 @@ func TestUpdatePhoneLootConcurrentAddDel(t *testing.T) {
 	}
 }
 
-// updatePhoneLoot 里报「参数不对」要让 handler 能翻成 400，而不是 500「保存失败」。
+// UpdateLoot 里报「参数不对」要让 handler 能翻成 400，而不是 500「保存失败」。
 func TestUpdatePhoneLootBadRequest(t *testing.T) {
 	withPhoneLootDir(t, "")
-	_, err := updatePhoneLoot(func(f *phoneLootFile) error {
-		return phoneLootBadRequest("缺少 name")
+	_, err := UpdateLoot(func(f *LootFile) error {
+		return BadRequest("缺少 name")
 	})
 	if err == nil {
 		t.Fatal("应该返回错误")
 	}
-	var bad phoneLootBadRequest
+	var bad BadRequest
 	if !errors.As(err, &bad) {
 		t.Fatalf("错误类型不对：%T %v", err, err)
 	}
@@ -187,27 +176,27 @@ func TestUpdatePhoneLootBadRequest(t *testing.T) {
 	}
 }
 
-// 写盘失败时内存缓存必须保持旧值。以前 savePhoneLootLocked 先把新值塞进
-// phoneLootStore.data、再 writeFileAtomic，落盘一失败（磁盘满 / 被杀软占着 / HIPS 拒写）
+// 写盘失败时内存缓存必须保持旧值。以前 saveLootLocked 先把新值塞进
+// lootStore.data、再 fsutil.WriteFileAtomic，落盘一失败（磁盘满 / 被杀软占着 / HIPS 拒写）
 // 内存里就留着一份没落盘的幻影数据：界面上「加上了」，重启后全没；更糟的是中途任何
 // 一次写盘成功都会把这份幻影顶成正式文件。
 func TestSavePhoneLootWriteFailureKeepsCache(t *testing.T) {
 	dir := withPhoneLootDir(t, `{"raid":"raid-1","items":[{"id":"i1","name":"绳索","count":2}],`+
 		`"packed":{"t1":["绳索"]},"baseline":true,"at":1}`)
 
-	before := loadPhoneLoot() // 冷读一次，把缓存建起来
+	before := LoadLoot() // 冷读一次，把缓存建起来
 	if len(before.Items) != 1 || before.Items[0].Name != "绳索" {
 		t.Fatalf("冷读没读到清单：%+v", before.Items)
 	}
 
-	// 让后面的每一次写盘都失败：把清单所在目录整个删掉，writeFileAtomic 写临时文件时
+	// 让后面的每一次写盘都失败：把清单所在目录整个删掉，fsutil.WriteFileAtomic 写临时文件时
 	// 父目录不存在，必然报错。比改权限 / 设只读稳 —— Windows 上只读标志对 os.Rename 不生效。
 	if err := os.RemoveAll(dir); err != nil {
 		t.Fatalf("删测试目录失败：%v", err)
 	}
 
-	_, err := updatePhoneLoot(func(f *phoneLootFile) error {
-		f.Items = append(f.Items, phoneLootSaved{ID: "i2", Name: "绷带", Count: 1})
+	_, err := UpdateLoot(func(f *LootFile) error {
+		f.Items = append(f.Items, LootSaved{ID: "i2", Name: "绷带", Count: 1})
 		f.Baseline = true
 		return nil
 	})
@@ -215,7 +204,7 @@ func TestSavePhoneLootWriteFailureKeepsCache(t *testing.T) {
 		t.Fatal("目录都没了，写盘居然成功了？")
 	}
 
-	after := loadPhoneLoot()
+	after := LoadLoot()
 	if len(after.Items) != 1 || after.Items[0].Name != "绳索" || after.Items[0].Count != 2 {
 		t.Fatalf("写盘失败后内存缓存被污染了：%+v", after.Items)
 	}
@@ -241,7 +230,7 @@ func TestLoadPhoneLootCorruptQuarantined(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			dir := withPhoneLootDir(t, c.body)
 
-			data := loadPhoneLoot()
+			data := LoadLoot()
 			if len(data.Items) != 0 || data.Raid != "" {
 				t.Fatalf("损坏文件应该按空清单继续，实际 %+v", data)
 			}
@@ -271,9 +260,9 @@ func TestLoadPhoneLootCorruptQuarantined(t *testing.T) {
 			}
 
 			// 真正写一次清单：新文件必须合法，备份必须还在、内容一字节不改。
-			updated, err := updatePhoneLoot(func(f *phoneLootFile) error {
+			updated, err := UpdateLoot(func(f *LootFile) error {
 				f.Raid = "raid-2"
-				f.Items = append(f.Items, phoneLootSaved{ID: "n1", Name: "新的一局"})
+				f.Items = append(f.Items, LootSaved{ID: "n1", Name: "新的一局"})
 				return nil
 			})
 			if err != nil {
@@ -286,7 +275,7 @@ func TestLoadPhoneLootCorruptQuarantined(t *testing.T) {
 			if err != nil {
 				t.Fatalf("新清单没落盘：%v", err)
 			}
-			var stored phoneLootFile
+			var stored LootFile
 			if err := json.Unmarshal(raw, &stored); err != nil {
 				t.Fatalf("新清单不是合法 JSON：%v，内容 %q", err, raw)
 			}
@@ -312,19 +301,19 @@ func TestLoadPhoneLootCorruptQuarantined(t *testing.T) {
 // 跨局事务：换局清空 + fn 写入必须在同一把锁里完成，否则并发两局的识别结果会串账。
 //
 // 判别力：下面两个写者分别代表 A 局、B 局同时在抓图。旧实现是
-// 「ensurePhoneRaid(raidID) 持一次锁 → updatePhoneLoot(fn) 再持一次锁」，两次之间插进
+// 「EnsureRaid(raidID) 持一次锁 → UpdateLoot(fn) 再持一次锁」，两次之间插进
 // 另一个局的请求，就会出现「Raid 已经是 B 局、Items 里还躺着 A 局的条目」——
 // 读者那条「条目名必须带当前 Raid 前缀」的断言直接抓到。单锁事务只可能给出一致快照。
 func TestUpdatePhoneLootForRaidAtomic(t *testing.T) {
 	dir := withPhoneLootDir(t, "")
 
 	// 先摆一局旧数据：3 条条目 + packed + 基线。
-	if _, err := updatePhoneLoot(func(f *phoneLootFile) error {
+	if _, err := UpdateLoot(func(f *LootFile) error {
 		f.Raid = "raid-old"
 		f.Baseline = true
 		f.Packed = map[string][]string{"t1": {"旧局带上的"}}
 		for i := 1; i <= 3; i++ {
-			f.Items = append(f.Items, phoneLootSaved{
+			f.Items = append(f.Items, LootSaved{
 				ID: "old", Name: fmt.Sprintf("raid-raid-old-old%d", i), Count: 1,
 			})
 		}
@@ -335,7 +324,7 @@ func TestUpdatePhoneLootForRaidAtomic(t *testing.T) {
 
 	// 换局那一刻，fn 里看到的状态必须已经是「清干净的新局」。
 	seenClean := false
-	got, err := updatePhoneLootForRaid(dir, "raid-new", func(f *phoneLootFile) {
+	got, err := UpdateLootForRaid(dir, "raid-new", func(f *LootFile) {
 		seenClean = true
 		if f.Raid != "raid-new" {
 			t.Errorf("fn 里 Raid 还是 %q，换局没生效", f.Raid)
@@ -349,7 +338,7 @@ func TestUpdatePhoneLootForRaidAtomic(t *testing.T) {
 		if f.Baseline {
 			t.Error("换局后 Baseline 没重置")
 		}
-		f.Items = append(f.Items, phoneLootSaved{ID: "n1", Name: "raid-raid-new-new1", Count: 1})
+		f.Items = append(f.Items, LootSaved{ID: "n1", Name: "raid-raid-new-new1", Count: 1})
 	})
 	if err != nil {
 		t.Fatalf("换局事务失败：%v", err)
@@ -362,11 +351,11 @@ func TestUpdatePhoneLootForRaidAtomic(t *testing.T) {
 	}
 
 	// 同一局再进一次：不许清空，条目累加。
-	got, err = updatePhoneLootForRaid(dir, "raid-new", func(f *phoneLootFile) {
+	got, err = UpdateLootForRaid(dir, "raid-new", func(f *LootFile) {
 		if len(f.Items) != 1 {
 			t.Errorf("同局不该清空，实际 %d 条：%+v", len(f.Items), f.Items)
 		}
-		f.Items = append(f.Items, phoneLootSaved{ID: "n2", Name: "raid-raid-new-new2", Count: 1})
+		f.Items = append(f.Items, LootSaved{ID: "n2", Name: "raid-raid-new-new2", Count: 1})
 	})
 	if err != nil {
 		t.Fatalf("同局事务失败：%v", err)
@@ -380,7 +369,7 @@ func TestUpdatePhoneLootForRaidAtomic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("事务报成功却没落盘：%v", err)
 	}
-	var stored phoneLootFile
+	var stored LootFile
 	if err := json.Unmarshal(raw, &stored); err != nil {
 		t.Fatalf("清单文件不是合法 JSON：%v，内容 %q", err, raw)
 	}
@@ -401,7 +390,7 @@ func TestUpdatePhoneLootForRaidAtomic(t *testing.T) {
 				return
 			default:
 			}
-			snap := loadPhoneLoot()
+			snap := LoadLoot()
 			want := "raid-" + snap.Raid + "-"
 			for _, it := range snap.Items {
 				if !strings.HasPrefix(it.Name, want) {
@@ -424,8 +413,8 @@ func TestUpdatePhoneLootForRaidAtomic(t *testing.T) {
 		go func(raid string) {
 			defer writers.Done()
 			for i := 0; i < rounds; i++ {
-				if _, err := updatePhoneLootForRaid(dir, raid, func(f *phoneLootFile) {
-					f.Items = append(f.Items, phoneLootSaved{ID: "c", Name: "raid-" + raid + "-新"})
+				if _, err := UpdateLootForRaid(dir, raid, func(f *LootFile) {
+					f.Items = append(f.Items, LootSaved{ID: "c", Name: "raid-" + raid + "-新"})
 				}); err != nil {
 					errCh <- fmt.Errorf("%s 第 %d 轮：%w", raid, i, err)
 					return
@@ -447,7 +436,7 @@ func TestUpdatePhoneLootForRaidAtomic(t *testing.T) {
 	}
 
 	// 收尾也必须一致：Raid 与 Items 同属一局，且不是空的。
-	final := loadPhoneLoot()
+	final := LoadLoot()
 	if final.Raid != "raid-a" && final.Raid != "raid-b" {
 		t.Fatalf("并发结束后 Raid 不对：%q", final.Raid)
 	}

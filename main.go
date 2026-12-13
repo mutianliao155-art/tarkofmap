@@ -12,6 +12,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"tarkovmap/internal/phone"
 )
 
 // exeFolder 是程序所在目录；keys.json 每次请求都从那里重读，改完不用重启。
@@ -379,10 +381,11 @@ func main() {
 			// app.log 里不留明文令牌：打码只作用于这一行，phoneURLs 本身照旧是完整地址。
 			logEvent("phone %s", redactTokens(url))
 		}
-		// phonePanelURL 已经由 mobileAccess 在**启动监听之前**写好（见 mobile.go 的注释：
-		// 先 go server.Serve 再赋值，会和 /phone/open 的读点构成 data race），这里只读不写。
+		// phone.PanelURL 已经由 mobileAccess 在**启动监听之前**写好（见 internal/phone/mobile.go
+		// 的注释：先 go server.Serve 再赋值，会和 /phone/open 的读点构成 data race），
+		// 这里只读不写。
 		if len(phoneURLs) > 0 {
-			logEvent("phone panel %s", redactTokens(phonePanelURL))
+			logEvent("phone panel %s", redactTokens(phone.PanelURL()))
 		}
 		if len(phoneURLs) == 0 {
 			logEvent("phone: no private IPv4 network interface found")

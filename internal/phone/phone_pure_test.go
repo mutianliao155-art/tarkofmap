@@ -1,18 +1,22 @@
-package main
+package phone
 
 import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"tarkovmap/internal/catalog"
+	"tarkovmap/internal/ocr"
+	"tarkovmap/internal/quest"
 )
 
-// 这组测试锁 phone.go 的纯函数边界，不碰磁盘、不读根目录运行态 JSON：
-//   - normPhoneName：OCR 原文 → 库内归一化名的唯一入口（全角数字、中英大小写、
+// 这组测试锁 phone 域纯函数的边界，不碰磁盘、不读根目录运行态 JSON：
+//   - catalog.NormName：OCR 原文 → 库内归一化名的唯一入口（全角数字、中英大小写、
 //     标点、空格、被 OCR 认成汉字「一」的连字符）；
-//   - mergeOCRRowScales：1.0 + 2.0 两档 OCR 合并的「±24px 同位置取字数多者」；
-//   - phoneJudgeWithCtx：任务需要 / 藏身处需要 / 都不需要三条判定主干。
+//   - ocr.MergeRowScales：1.0 + 2.0 两档 OCR 合并的「±24px 同位置取字数多者」；
+//   - JudgeWithCtx：任务需要 / 藏身处需要 / 都不需要三条判定主干。
 //
-// phone_item_index_test.go 已经从 buildPhoneItems 侧面覆盖了归一化，这里直接对函数本身
+// phone_item_index_test.go 已经从 BuildItems 侧面覆盖了归一化，这里直接对函数本身
 // 下断言，补的是它没管到的字符类别与合并顺序。
 
 // TestNormPhoneNameEdges 逐类钉住归一化规则。
@@ -40,29 +44,33 @@ func TestNormPhoneNameEdges(t *testing.T) {
 		{"Salewa 急救包", "salewa急救包", "中英混排"},
 	}
 	for _, c := range cases {
-		got := normPhoneName(c.in)
+		got := catalog.NormName(c.in)
 		if got != c.want {
-			t.Errorf("normPhoneName(%q) = %q，want %q（%s）", c.in, got, c.want, c.why)
+			t.Errorf("NormName(%q) = %q，want %q（%s）", c.in, got, c.want, c.why)
 		}
 		if !utf8.ValidString(got) {
-			t.Errorf("normPhoneName(%q) 输出了非法 UTF-8：%q", c.in, got)
+			t.Errorf("NormName(%q) 输出了非法 UTF-8：%q", c.in, got)
 		}
 	}
 }
 
 // TestMergeOCRRowScalesDedupAndOrder 覆盖两档合并的三条规则：
 // 同位置（±24px）取归一化字数多的那条、位置不同全留、同字数时保留 1.0 档原样。
+//
+// 判分函数必须与生产路径同一份（quest.RuneLen(catalog.NormName(s))），
+// 否则这里绿了、手机上仍然是另一套结果。
 func TestMergeOCRRowScalesDedupAndOrder(t *testing.T) {
-	a := []ocrRow{
+	score := func(s string) int { return quest.RuneLen(catalog.NormName(s)) }
+	a := []ocr.Row{
 		{X: 100, Y: 200, W: 40, H: 12, Text: "6L2ø"},
 		{X: 400, Y: 400, W: 30, H: 12, Text: "甲"},
 	}
-	b := []ocrRow{
+	b := []ocr.Row{
 		{X: 110, Y: 210, W: 42, H: 12, Text: "6L23"}, // 与 a[0] 相距 (10,10) → 同位置，字数多，替换
 		{X: 600, Y: 600, W: 30, H: 12, Text: "绳索"},   // 远处的新行，保留
 		{X: 100, Y: 200, W: 40, H: 12, Text: "6L2"},  // 同位置但字数少，丢掉
 	}
-	got := mergeOCRRowScales(a, b)
+	got := ocr.MergeRowScales(a, b, score)
 	if len(got) != 3 {
 		t.Fatalf("合并后应有 3 行，实际 %d：%+v", len(got), got)
 	}
@@ -80,9 +88,10 @@ func TestMergeOCRRowScalesDedupAndOrder(t *testing.T) {
 	}
 
 	// 边界：dx=dy=24 算同位置（<=24），25 就不算。
-	edge := mergeOCRRowScales(
-		[]ocrRow{{X: 0, Y: 0, Text: "AB"}},
-		[]ocrRow{{X: 24, Y: 24, Text: "ABC"}, {X: 25, Y: 100, Text: "ABCD"}},
+	edge := ocr.MergeRowScales(
+		[]ocr.Row{{X: 0, Y: 0, Text: "AB"}},
+		[]ocr.Row{{X: 24, Y: 24, Text: "ABC"}, {X: 25, Y: 100, Text: "ABCD"}},
+		score,
 	)
 	if len(edge) != 2 {
 		t.Fatalf("±24px 内应合并、25px 应保留，实际 %d 行：%+v", len(edge), edge)
@@ -92,20 +101,21 @@ func TestMergeOCRRowScalesDedupAndOrder(t *testing.T) {
 	}
 
 	// 同字数时不替换（保留 a 的顺序与坐标，保证同一张图重复跑结果稳定）。
-	same := mergeOCRRowScales(
-		[]ocrRow{{X: 0, Y: 0, Text: "AB "}},
-		[]ocrRow{{X: 5, Y: 5, Text: " AB"}},
+	same := ocr.MergeRowScales(
+		[]ocr.Row{{X: 0, Y: 0, Text: "AB "}},
+		[]ocr.Row{{X: 5, Y: 5, Text: " AB"}},
+		score,
 	)
 	if len(same) != 1 || same[0].X != 0 || same[0].Text != "AB " {
 		t.Errorf("同字数应保留 1.0 档那条，实际 %+v", same)
 	}
 
 	// 空输入：不能返回 nil 以外的异常，长度就是 0。
-	if out := mergeOCRRowScales(nil, nil); len(out) != 0 {
+	if out := ocr.MergeRowScales(nil, nil, score); len(out) != 0 {
 		t.Errorf("两档都空时应返回空切片，实际 %d 行", len(out))
 	}
 	// 只有 2.0 档：全部保留（2.0 确实能读到 1.0 漏掉的格子）。
-	onlyB := mergeOCRRowScales(nil, []ocrRow{{X: 1, Y: 2, Text: "绳索"}, {X: 100, Y: 100, Text: "螺钉"}})
+	onlyB := ocr.MergeRowScales(nil, []ocr.Row{{X: 1, Y: 2, Text: "绳索"}, {X: 100, Y: 100, Text: "螺钉"}}, score)
 	if len(onlyB) != 2 {
 		t.Errorf("只有 2.0 档时应全留，实际 %d 行", len(onlyB))
 	}
@@ -122,16 +132,16 @@ const (
 )
 
 // pureJudgeCtx 手搓一份判定上下文：不读 items.json / task-needs / hideout-levels，
-// 所有输入都由本文件给定，断言只反映 phoneJudgeWithCtx 的逻辑本身。
-func pureJudgeCtx() *phoneJudgeCtx {
-	info := func(id, name string) *phoneItemInfo {
-		return &phoneItemInfo{ID: id, Name: name}
+// 所有输入都由本文件给定，断言只反映 JudgeWithCtx 的逻辑本身。
+func pureJudgeCtx() *JudgeCtx {
+	info := func(id, name string) *catalog.ItemInfo {
+		return &catalog.ItemInfo{ID: id, Name: name}
 	}
-	taskInfo := &phoneItemInfo{
+	taskInfo := &catalog.ItemInfo{
 		ID: pureItemTask, Name: "任务物品", Icon: "/item-icons/task.png",
 		Slot: 2, Price: 100000,
 	}
-	return &phoneJudgeCtx{
+	return &JudgeCtx{
 		selected: map[string]bool{"t1": true},
 		done:     map[string]bool{"t2": true},
 		nameOf: map[string]string{
@@ -147,7 +157,7 @@ func pureJudgeCtx() *phoneJudgeCtx {
 			pureItemNone:  {},
 			"ghost-item":  {"t1"}, // byTask 里没有这一条：必须跳过而不是 panic
 		},
-		byTask: map[string]map[string]*taskNeedItem{
+		byTask: map[string]map[string]*quest.TaskNeedItem{
 			"t1": {
 				pureItemTask: {ID: pureItemTask, Count: 2},
 				pureItemFir:  {ID: pureItemFir, Count: 1, FIR: true},
@@ -161,8 +171,8 @@ func pureJudgeCtx() *phoneJudgeCtx {
 				pureItemBoth: {ID: pureItemBoth, Count: 3},
 			},
 		},
-		items: &phoneItemIndex{
-			ByID: map[string]*phoneItemInfo{
+		items: &catalog.ItemIndex{
+			ByID: map[string]*catalog.ItemInfo{
 				pureItemTask:  taskInfo,
 				pureItemFir:   info(pureItemFir, "必交品"),
 				pureItemPend:  info(pureItemPend, "未接物品"),
@@ -172,11 +182,11 @@ func pureJudgeCtx() *phoneJudgeCtx {
 				pureItemNone:  info(pureItemNone, "没人要的"),
 			},
 			// 只放一条无歧义别名，验证「id 查不到时按归一化名回退」。
-			Exact: map[string]*phoneItemInfo{
-				normPhoneName("任务物品"): taskInfo,
+			Exact: map[string]*catalog.ItemInfo{
+				catalog.NormName("任务物品"): taskInfo,
 			},
 		},
-		house: &itemNeeds{HouseRaw: map[string][]hideoutNeed{
+		house: &quest.ItemNeeds{HouseRaw: map[string][]quest.HideoutNeed{
 			// 同一设施两级逐级累加：1 级 ×2、3 级 ×5。levels 只建到 1 级，3 级必须被过滤。
 			pureItemHouse: {
 				{ST: "工作台", Lv: 1, Qty: 2},
@@ -193,8 +203,8 @@ func TestPhoneJudgeCoreBranches(t *testing.T) {
 	ctx := pureJudgeCtx()
 
 	// 1) 进行中任务要，且不要求 FIR → 留着交任务。
-	task := phoneJudgeWithCtx(ctx, pureItemTask, "")
-	if task.Verdict != phoneKeep || task.Head != "留着交任务" {
+	task := JudgeWithCtx(ctx, pureItemTask, "")
+	if task.Verdict != VerdictKeep || task.Head != "留着交任务" {
 		t.Fatalf("进行中任务要的物品应为 keep/留着交任务，实际 %s/%s", task.Verdict, task.Head)
 	}
 	if len(task.Tasks) != 1 || task.Tasks[0] != "进行中任务 ×2" {
@@ -214,14 +224,14 @@ func TestPhoneJudgeCoreBranches(t *testing.T) {
 	}
 
 	// 2) 任务要 AND FIR → 必交（要战局中找到）。
-	fir := phoneJudgeWithCtx(ctx, pureItemFir, "")
-	if fir.Verdict != phoneHand || fir.Head != "必交（要战局中找到）" || !fir.FIR {
+	fir := JudgeWithCtx(ctx, pureItemFir, "")
+	if fir.Verdict != VerdictHand || fir.Head != "必交（要战局中找到）" || !fir.FIR {
 		t.Fatalf("FIR 需求应判 hand/必交（要战局中找到），实际 %s/%s fir=%v", fir.Verdict, fir.Head, fir.FIR)
 	}
 
 	// 3) 只有未接任务要 → 留着（以后的任务要）。
-	pend := phoneJudgeWithCtx(ctx, pureItemPend, "")
-	if pend.Verdict != phoneKeep || pend.Head != "留着（以后的任务要）" {
+	pend := JudgeWithCtx(ctx, pureItemPend, "")
+	if pend.Verdict != VerdictKeep || pend.Head != "留着（以后的任务要）" {
 		t.Fatalf("未接任务要的物品应为 keep/留着（以后的任务要），实际 %s/%s", pend.Verdict, pend.Head)
 	}
 	if len(pend.Tasks) != 1 || pend.Tasks[0] != "未接任务 ×5" {
@@ -229,7 +239,7 @@ func TestPhoneJudgeCoreBranches(t *testing.T) {
 	}
 
 	// 4) 同时被进行中与未接任务要 → 进行中优先，不能两边都列。
-	both := phoneJudgeWithCtx(ctx, pureItemBoth, "")
+	both := JudgeWithCtx(ctx, pureItemBoth, "")
 	if len(both.Tasks) != 1 || both.Tasks[0] != "进行中任务 ×3" {
 		t.Errorf("同时被两种任务要时应只列进行中任务，实际 %v", both.Tasks)
 	}
@@ -238,8 +248,8 @@ func TestPhoneJudgeCoreBranches(t *testing.T) {
 	}
 
 	// 5) 唯一要它的任务已完成 → 不再算任务需求，降级成可以卖。
-	done := phoneJudgeWithCtx(ctx, pureItemDone, "")
-	if done.Verdict != phoneDrop || done.Head != "可以卖" {
+	done := JudgeWithCtx(ctx, pureItemDone, "")
+	if done.Verdict != VerdictDrop || done.Head != "可以卖" {
 		t.Fatalf("任务已完成且别处不要时应为 drop/可以卖，实际 %s/%s", done.Verdict, done.Head)
 	}
 	if len(done.Tasks) != 0 {
@@ -247,8 +257,8 @@ func TestPhoneJudgeCoreBranches(t *testing.T) {
 	}
 
 	// 6) 只有藏身处要（且只算已建到的等级）→ 留着盖藏身处。
-	house := phoneJudgeWithCtx(ctx, pureItemHouse, "")
-	if house.Verdict != phoneKeep || house.Head != "留着盖藏身处" {
+	house := JudgeWithCtx(ctx, pureItemHouse, "")
+	if house.Verdict != VerdictKeep || house.Head != "留着盖藏身处" {
 		t.Fatalf("藏身处要的物品应为 keep/留着盖藏身处，实际 %s/%s", house.Verdict, house.Head)
 	}
 	wantHouse := "藏身处要 2 件：工作台 1 级 ×2"
@@ -257,8 +267,8 @@ func TestPhoneJudgeCoreBranches(t *testing.T) {
 	}
 
 	// 7) 谁都不需要 → 可以卖（名字仍按库里的写法回填）。
-	none := phoneJudgeWithCtx(ctx, pureItemNone, "")
-	if none.Verdict != phoneDrop || none.Head != "可以卖" {
+	none := JudgeWithCtx(ctx, pureItemNone, "")
+	if none.Verdict != VerdictDrop || none.Head != "可以卖" {
 		t.Fatalf("没人要的物品应为 drop/可以卖，实际 %s/%s", none.Verdict, none.Head)
 	}
 	if none.Name != "没人要的" {
@@ -266,19 +276,19 @@ func TestPhoneJudgeCoreBranches(t *testing.T) {
 	}
 
 	// 8) id 为空但名字能命中唯一别名 → 回填 id 并继续走判定。
-	byName := phoneJudgeWithCtx(ctx, "", "任 务 物 品")
+	byName := JudgeWithCtx(ctx, "", "任 务 物 品")
 	if byName.ID != pureItemTask {
 		t.Fatalf("按归一化名应回填物品 id %q，实际 %q", pureItemTask, byName.ID)
 	}
-	if byName.Verdict != phoneKeep || byName.Head != "留着交任务" {
+	if byName.Verdict != VerdictKeep || byName.Head != "留着交任务" {
 		t.Errorf("别名命中后应继续走任务判定，实际 %s/%s", byName.Verdict, byName.Head)
 	}
 
 	// 9) 查不到 id 也查不到名字 → 不 panic，结论保持「数据里查不到」。
 	// 这里**不能**降级成「可以卖」：库里没有这件东西就判不出价格与需求，
 	// 「查不到」和「没人要」是两种结论（P1-8）。
-	unknown := phoneJudgeWithCtx(ctx, "", "库里没有的东西")
-	if unknown.Verdict != phoneNone || unknown.Head != "数据里查不到" {
+	unknown := JudgeWithCtx(ctx, "", "库里没有的东西")
+	if unknown.Verdict != VerdictNone || unknown.Head != "数据里查不到" {
 		t.Errorf("查不到的东西应保持 none/数据里查不到，实际 %s/%s", unknown.Verdict, unknown.Head)
 	}
 }

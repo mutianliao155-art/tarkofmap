@@ -1,26 +1,30 @@
-package main
+package phone
+
+// judge.go（原 phone_judge.go）：这个物品留不留。
+//
+// 判定逻辑全仓只有这一份。前端只负责画 —— 前端自己算一套必然会和这里分叉。
 
 import (
 	"sort"
 	"strconv"
 	"strings"
-)
 
-// ---------------------------------------------------------------------------
-// 判定：这个物品留不留
-// ---------------------------------------------------------------------------
+	"tarkovmap/internal/catalog"
+	"tarkovmap/internal/quest"
+	"tarkovmap/internal/updater"
+)
 
 const (
-	phoneHand = "hand" // 必交（进行中任务要，且要战局中找到）
-	phoneKeep = "keep" // 留着
-	phoneDrop = "drop" // 库里有、没人要，只值钱，可以卖
-	// phoneNone = 数据里查不到（items.json 里根本没有这件）。
+	VerdictHand = "hand" // 必交（进行中任务要，且要战局中找到）
+	VerdictKeep = "keep" // 留着
+	VerdictDrop = "drop" // 库里有、没人要，只值钱，可以卖
+	// VerdictNone = 数据里查不到（items.json 里根本没有这件）。
 	// 它**不等于**「可以卖」：库里没有这件东西就判不出它值不值钱、有没有人要用，
 	// 把 Head 改成「可以卖」等于让用户把不认识的贵重物品卖掉。
-	phoneNone = "none"
+	VerdictNone = "none"
 )
 
-type phoneLootRow struct {
+type LootRow struct {
 	ID      string   `json:"id,omitempty"`
 	Name    string   `json:"name"`
 	Count   int      `json:"count,omitempty"`
@@ -40,21 +44,21 @@ type phoneLootRow struct {
 	Text string `json:"text,omitempty"`
 }
 
-// phoneJudgeCtx 是一次请求里要反复用的判定上下文。
+// JudgeCtx 是一次请求里要反复用的判定上下文。
 //
-// 为什么要有它：phoneJudge 每判一件东西都要重建 selected/done/nameOf 三张 map，
+// 为什么要有它：Judge 每判一件东西都要重建 selected/done/nameOf 三张 map，
 // 再 for range 整张 taskNeedStore.byTask（1200+ 个任务）去找「谁要它」。
 // 手机面板一轮最多 40 条刚拿到的 + 一屏需求，等于几百次全表扫描。
 // 现在三张表 + 反向索引 + 物品库 + 藏身处都只建一次，判定本身只查表。
-type phoneJudgeCtx struct {
+type JudgeCtx struct {
 	selected map[string]bool
 	done     map[string]bool
 	nameOf   map[string]string
 	// byItem / byTask 是 taskneeds 的同一次构建出来的两张表（快照，只读）。
 	byItem map[string][]string
-	byTask map[string]map[string]*taskNeedItem
-	items  *phoneItemIndex
-	house  *itemNeeds
+	byTask map[string]map[string]*quest.TaskNeedItem
+	items  *catalog.ItemIndex
+	house  *quest.ItemNeeds
 	// usedIn 是「材料物品 → 能换/能造」的反向表（取自 house.UsedIn），单独拎一份出来。
 	// 兑换/制造用途和藏身处需求是两件事：house 拿不到、或者 house 里根本没有这件物品的
 	// 藏身处条目时，用途提示不该跟着一起消失（以前它嵌在 `if idx := ctx.house; idx != nil` 里）。
@@ -62,16 +66,16 @@ type phoneJudgeCtx struct {
 	levels map[string]int
 }
 
-// buildPhoneJudgeCtx 建一份判定上下文（一次请求一次）。
-func buildPhoneJudgeCtx(tf *tasksFile, state taskState) *phoneJudgeCtx {
-	house := loadItemNeeds(exeFolder)
-	ctx := &phoneJudgeCtx{
+// BuildJudgeCtx 建一份判定上下文（一次请求一次）。
+func BuildJudgeCtx(tf *updater.TasksFile, state quest.TaskState) *JudgeCtx {
+	house := quest.LoadItemNeeds(AppDir())
+	ctx := &JudgeCtx{
 		selected: make(map[string]bool, len(state.IDs)),
 		done:     make(map[string]bool, len(state.Done)),
 		nameOf:   map[string]string{},
-		items:    loadPhoneItems(),
+		items:    loadItems(),
 		house:    house,
-		levels:   loadHideoutLevels(),
+		levels:   quest.LoadHideoutLevels(),
 	}
 	if house != nil {
 		ctx.usedIn = house.UsedIn
@@ -87,32 +91,32 @@ func buildPhoneJudgeCtx(tf *tasksFile, state taskState) *phoneJudgeCtx {
 			ctx.nameOf[t.ID] = t.Name
 		}
 	}
-	loadTaskNeedIndex()
-	snap := taskNeedSnapshot()
+	quest.LoadTaskNeedIndex()
+	snap := quest.TaskNeedSnapshot()
 	ctx.byTask, ctx.byItem = snap.ByTask, snap.ByItem
 	return ctx
 }
 
-// phoneJudge 是唯一的判定入口。tf / state 由调用方传进来，避免每个物品都重读一次任务表。
-// 批量判定时请自己建一次上下文再调 phoneJudgeWithCtx —— 这个包装是给单条判定和单测用的。
-func phoneJudge(tf *tasksFile, state taskState, id, name string) phoneLootRow {
-	return phoneJudgeWithCtx(buildPhoneJudgeCtx(tf, state), id, name)
+// Judge 是唯一的判定入口。tf / state 由调用方传进来，避免每个物品都重读一次任务表。
+// 批量判定时请自己建一次上下文再调 JudgeWithCtx —— 这个包装是给单条判定和单测用的。
+func Judge(tf *updater.TasksFile, state quest.TaskState, id, name string) LootRow {
+	return JudgeWithCtx(BuildJudgeCtx(tf, state), id, name)
 }
 
-// phoneJudgeWithCtx 是判定本体：语义、字段、顺序与老 phoneJudge 完全一致，
+// JudgeWithCtx 是判定本体：语义、字段、顺序与老 phoneJudge 完全一致，
 // 只是「查什么」都从 ctx 里拿，不再每次重建。
-func phoneJudgeWithCtx(ctx *phoneJudgeCtx, id, name string) phoneLootRow {
+func JudgeWithCtx(ctx *JudgeCtx, id, name string) LootRow {
 	if ctx == nil {
-		ctx = buildPhoneJudgeCtx(nil, taskState{})
+		ctx = BuildJudgeCtx(nil, quest.TaskState{})
 	}
-	row := phoneLootRow{ID: id, Name: name, Verdict: phoneNone, Head: "数据里查不到"}
+	row := LootRow{ID: id, Name: name, Verdict: VerdictNone, Head: "数据里查不到"}
 	items := ctx.items
 	if items == nil {
-		items = loadPhoneItems()
+		items = loadItems()
 	}
 	info := items.ByID[id]
 	if info == nil && name != "" {
-		info = items.Exact[normPhoneName(name)]
+		info = items.Exact[catalog.NormName(name)]
 		if info != nil {
 			row.ID = info.ID
 		}
@@ -127,7 +131,7 @@ func phoneJudgeWithCtx(ctx *phoneJudgeCtx, id, name string) phoneLootRow {
 		}
 	}
 	itemID := row.ID
-	// known = 库里真有这件。false 时后面不许把 Verdict 从 phoneNone 改成 phoneDrop：
+	// known = 库里真有这件。false 时后面不许把 Verdict 从 VerdictNone 改成 VerdictDrop：
 	// 「数据里查不到」和「没人要、可以卖」是两种完全不同的结论。
 	known := info != nil
 
@@ -153,7 +157,7 @@ func phoneJudgeWithCtx(ctx *phoneJudgeCtx, id, name string) phoneLootRow {
 				label = taskID
 			}
 			if need.Count > 0 {
-				label += " ×" + strconv.Itoa(need.Count)
+				label += " ×" + itoa(need.Count)
 			}
 			if ctx.selected[taskID] {
 				if need.FIR {
@@ -172,15 +176,15 @@ func phoneJudgeWithCtx(ctx *phoneJudgeCtx, id, name string) phoneLootRow {
 	var houseText string
 	if itemID != "" {
 		if idx := ctx.house; idx != nil {
-			needs := filterHideoutNeeds(idx.HideoutOf(itemID), ctx.levels)
+			needs := quest.FilterHideoutNeeds(idx.HideoutOf(itemID), ctx.levels)
 			total, parts := 0, []string{}
 			for _, h := range needs {
 				total += h.Qty
-				parts = append(parts, h.ST+" "+strconv.Itoa(h.Lv)+" 级 ×"+strconv.Itoa(h.Qty))
+				parts = append(parts, h.ST+" "+itoa(h.Lv)+" 级 ×"+itoa(h.Qty))
 			}
 			if total > 0 {
 				sort.Strings(parts)
-				houseText = "藏身处要 " + strconv.Itoa(total) + " 件：" + strings.Join(parts, "、")
+				houseText = "藏身处要 " + itoa(total) + " 件：" + strings.Join(parts, "、")
 			}
 		}
 	}
@@ -206,9 +210,9 @@ func phoneJudgeWithCtx(ctx *phoneJudgeCtx, id, name string) phoneLootRow {
 		}
 		row.Reasons = append([]string{"进行中任务要：" + strings.Join(active, "、")}, row.Reasons...)
 		if firActive {
-			row.Verdict, row.Head = phoneHand, "必交（要战局中找到）"
+			row.Verdict, row.Head = VerdictHand, "必交（要战局中找到）"
 		} else {
-			row.Verdict, row.Head = phoneKeep, "留着交任务"
+			row.Verdict, row.Head = VerdictKeep, "留着交任务"
 		}
 	case len(pending) > 0:
 		row.Tasks = pending
@@ -216,22 +220,22 @@ func phoneJudgeWithCtx(ctx *phoneJudgeCtx, id, name string) phoneLootRow {
 			pending = pending[:3]
 		}
 		row.Reasons = append([]string{"未完成任务要：" + strings.Join(pending, "、")}, row.Reasons...)
-		row.Verdict, row.Head = phoneKeep, "留着（以后的任务要）"
+		row.Verdict, row.Head = VerdictKeep, "留着（以后的任务要）"
 	case houseText != "":
 		row.Reasons = append([]string{houseText}, row.Reasons...)
-		row.Verdict, row.Head = phoneKeep, "留着盖藏身处"
+		row.Verdict, row.Head = VerdictKeep, "留着盖藏身处"
 	case known:
 		// 库里有这件、任务/藏身处都不要 → 只能卖。
-		row.Verdict, row.Head = phoneDrop, "可以卖"
+		row.Verdict, row.Head = VerdictDrop, "可以卖"
 	}
 	if row.Price > 0 {
-		row.Reasons = append(row.Reasons, "PVE 跳蚤 "+moneyText(row.Price)+"，每格 "+moneyText(row.PerSlot))
+		row.Reasons = append(row.Reasons, "PVE 跳蚤 "+MoneyText(row.Price)+"，每格 "+MoneyText(row.PerSlot))
 	}
 	return row
 }
 
-// moneyText 把 185000 写成 18.5 万，手机上不占宽度。
-func moneyText(v int64) string {
+// MoneyText 把 185000 写成 18.5 万，手机上不占宽度。
+func MoneyText(v int64) string {
 	if v <= 0 {
 		return "—"
 	}
