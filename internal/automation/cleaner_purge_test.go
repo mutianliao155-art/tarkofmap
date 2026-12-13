@@ -1,4 +1,10 @@
-package main
+package automation
+
+// 火绒一类 HIPS 环境下 os.Remove 会被拦。此时必须留下可执行的批处理，
+// 而不是静默失败——之前 POST /shotclean/run 恒定 deleted:0 就是因为静默。
+//
+// 程序目录由 SetAppDirProvider 注入 t.TempDir()：bat 落点必须在程序目录
+// （真实 exe 目录里），测试里就是临时目录。
 
 import (
 	"os"
@@ -7,15 +13,8 @@ import (
 	"testing"
 )
 
-// 火绒一类 HIPS 环境下 os.Remove 会被拦。此时必须留下可执行的批处理，
-// 而不是静默失败——之前 POST /shotclean/run 恒定 deleted:0 就是因为静默。
 func TestWritePurgeBat(t *testing.T) {
-	dir := t.TempDir()
-	// exeFolder 在测试环境里没初始化，写入落点由 os.Executable() 决定；
-	// 这条测试只验证「内容正确」，所以直接把目标目录换成本次临时目录。
-	old := exeFolder
-	exeFolder = dir
-	defer func() { exeFolder = old }()
+	dir := withTempAppDir(t)
 
 	paths := []string{
 		filepath.Join(dir, "a.png"),
@@ -27,6 +26,9 @@ func TestWritePurgeBat(t *testing.T) {
 	}
 	if bat == "" || !strings.HasSuffix(bat, ".bat") {
 		t.Fatalf("bat 路径不对: %q", bat)
+	}
+	if filepath.Dir(bat) != dir {
+		t.Fatalf("bat 必须落在程序目录 %s，实际 %s", dir, bat)
 	}
 
 	raw, err := os.ReadFile(bat)
@@ -53,10 +55,7 @@ func TestWritePurgeBat(t *testing.T) {
 
 // 路径里带引号或换行时必须整条跳过——那种字符串拼进 bat 会把后面的行变成命令。
 func TestWritePurgeBatRejectsBadPaths(t *testing.T) {
-	dir := t.TempDir()
-	old := exeFolder
-	exeFolder = dir
-	defer func() { exeFolder = old }()
+	withTempAppDir(t)
 
 	paths := []string{
 		`C:\ok\good.png`,
@@ -71,12 +70,9 @@ func TestWritePurgeBatRejectsBadPaths(t *testing.T) {
 
 // 清单没变时不重写：后台每 20 秒跑一次，反复覆盖可能撞上用户正在双击的文件。
 func TestWritePurgeBatIdempotent(t *testing.T) {
-	dir := t.TempDir()
-	old := exeFolder
-	exeFolder = dir
-	defer func() { exeFolder = old }()
+	withTempAppDir(t)
 
-	paths := []string{filepath.Join(dir, "a.png")}
+	paths := []string{`C:\shots\a.png`}
 	bat, _ := writePurgeBat(paths)
 	first, _ := os.Stat(bat)
 
@@ -87,5 +83,26 @@ func TestWritePurgeBatIdempotent(t *testing.T) {
 	second, _ := os.Stat(bat)
 	if !second.ModTime().Equal(first.ModTime()) {
 		t.Fatalf("清单没变却重写了文件")
+	}
+}
+
+// 没有注入程序目录、又拿不到 os.Executable 时不能 panic，也不能写到当前工作目录。
+func TestWritePurgeBatWithoutAppDirIsSafe(t *testing.T) {
+	appDirMu.Lock()
+	prev := appDir
+	appDir = nil
+	appDirMu.Unlock()
+	t.Cleanup(func() {
+		appDirMu.Lock()
+		appDir = prev
+		appDirMu.Unlock()
+	})
+	// 未注入时回落 os.Executable() 的目录（测试二进制走这条）；两者都拿不到才返回空。
+	bat, n := writePurgeBat([]string{`C:\shots\a.png`})
+	if bat == "" || n != 1 {
+		t.Fatalf("应当回落到可写目录并写成功，实际 %q %d", bat, n)
+	}
+	if _, err := os.Stat(bat); err != nil {
+		t.Fatalf("bat 没写出来: %v", err)
 	}
 }

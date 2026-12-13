@@ -1,9 +1,9 @@
-package main
+package updater
 
 // 数据更新（/update-data）的三道闸门：
 //  1. 健全性门槛 —— 拉到的数据不达标就一个文件都不写；
 //  2. 批量原子落盘 —— 写阶段失败时目标文件一个都不动、也不留 .new.* 残留；
-//  3. tryStartDataUpdate —— 并发点击只放行一个更新协程。
+//  3. TryStart —— 并发点击只放行一个更新协程。
 // 三条都是纯本地逻辑（不联网、不碰根目录真实数据），全部跑在 t.TempDir() 里。
 
 import (
@@ -15,29 +15,25 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"tarkovmap/internal/mapstate"
 )
 
 // resetUpdateGateForTest 把 updateState 还原成「没在跑」，并在用例结束后再还原一次，
 // 免得污染同一个包里的其它用例（updateState 是全局的，go test 默认串行）。
 func resetUpdateGateForTest(t *testing.T) {
 	t.Helper()
-	updateMu.Lock()
-	updateState = updateStatus{}
-	updateMu.Unlock()
-	t.Cleanup(func() {
-		updateMu.Lock()
-		updateState = updateStatus{}
-		updateMu.Unlock()
-	})
+	ResetForTest()
+	t.Cleanup(func() { ResetForTest() })
 }
 
 // 门槛拦的是「空 / 过小」的数据，刚过线必须放行 —— 别把正常数据也挡在门外。
 func TestValidateUpdatePayloads(t *testing.T) {
 	cases := []struct {
-		name                   string
-		maps, tasks, items     int
-		wantErr                bool
-		wantErrSubstr          string
+		name               string
+		maps, tasks, items int
+		wantErr            bool
+		wantErrSubstr      string
 	}{
 		{"全空", 0, 0, 0, true, "地图"},
 		{"地图太少", 4, 700, 3000, true, "地图"},
@@ -69,10 +65,10 @@ func TestValidateUpdatePayloads(t *testing.T) {
 }
 
 // 并发点击只能有一个赢家，而且赢家的那次要把进度重置干净（否则页面上还挂着上一次的 80%）。
-func TestTryStartDataUpdateOnlyOnce(t *testing.T) {
+func TestTryStartOnlyOnce(t *testing.T) {
 	resetUpdateGateForTest(t)
 	updateMu.Lock()
-	updateState = updateStatus{Percent: 80, Msgs: []string{"上一次的残留"}, Step: "上一次的步骤"}
+	updateState = Status{Percent: 80, Msgs: []string{"上一次的残留"}, Step: "上一次的步骤"}
 	updateMu.Unlock()
 
 	const workers = 16
@@ -84,7 +80,7 @@ func TestTryStartDataUpdateOnlyOnce(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			if tryStartDataUpdate() {
+			if TryStart() {
 				wins.Add(1)
 			}
 		}()
@@ -95,15 +91,76 @@ func TestTryStartDataUpdateOnlyOnce(t *testing.T) {
 	if got := wins.Load(); got != 1 {
 		t.Fatalf("%d 个并发请求里有 %d 个拿到了启动权，应该只有 1 个", workers, got)
 	}
-	snap := updateStatusSnapshot()
+	snap := StatusSnapshot()
 	if !snap.Running {
 		t.Fatal("放行之后 Running 应该是 true")
 	}
 	if snap.Percent != 0 || len(snap.Msgs) != 0 || snap.Step != "准备中…" {
 		t.Fatalf("启动时没把上一次的进度清干净：%+v", snap)
 	}
-	if tryStartDataUpdate() {
+	if TryStart() {
 		t.Fatal("已经在跑的时候不该再放行")
+	}
+}
+
+// Finish 收尾：Running 归零、Done 按结果、成功时 Percent 100 且有 Updated，失败时带错误文案。
+// 这是原来长在根目录 routes_system.go 的持锁收尾逻辑，搬出来后必须逐字段对得上。
+func TestFinishWritesTerminalState(t *testing.T) {
+	resetUpdateGateForTest(t)
+	if !TryStart() {
+		t.Fatal("空闸门应当放行")
+	}
+
+	Finish(nil)
+	snap := StatusSnapshot()
+	if snap.Running {
+		t.Fatal("收尾后 Running 必须归零")
+	}
+	if !snap.Done || snap.Percent != 100 || snap.Error != "" || snap.Step != "更新完成" {
+		t.Fatalf("成功收尾的状态不对：%+v", snap)
+	}
+	if snap.Updated == "" {
+		t.Fatalf("成功收尾必须写 Updated：%+v", snap)
+	}
+
+	// 失败：Done=false、Error 保留原文、Step 是「更新失败」，Updated 不回填。
+	resetUpdateGateForTest(t)
+	if !TryStart() {
+		t.Fatal("重置后应当放行")
+	}
+	Finish(errors.New("源站 503"))
+	snap = StatusSnapshot()
+	if snap.Running || snap.Done {
+		t.Fatalf("失败收尾后不该是 Done/Running：%+v", snap)
+	}
+	if snap.Error != "源站 503" || snap.Step != "更新失败" {
+		t.Fatalf("失败收尾的文案不对：%+v", snap)
+	}
+	if snap.Updated != "" {
+		t.Fatalf("失败时不该写 Updated：%+v", snap)
+	}
+}
+
+// Finish 成功时必须叫一次「数据变了」的通知（根目录桥接注入的钩子），失败时一次都不能叫。
+func TestFinishNotifiesOnlyOnSuccess(t *testing.T) {
+	resetUpdateGateForTest(t)
+	var calls atomic.Int32
+	SetOnDataUpdated(func() { calls.Add(1) })
+	t.Cleanup(func() { SetOnDataUpdated(nil) })
+
+	if !TryStart() {
+		t.Fatal("空闸门应当放行")
+	}
+	Finish(errors.New("boom"))
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("失败收尾叫了 %d 次通知，应当是 0", got)
+	}
+	if !TryStart() {
+		t.Fatal("收尾后闸门应当重新放行")
+	}
+	Finish(nil)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("成功收尾叫了 %d 次通知，应当是 1", got)
 	}
 }
 
@@ -365,7 +422,7 @@ func TestCleanStaleDataTemps(t *testing.T) {
 		}
 	}
 
-	if got := cleanStaleDataTemps(dir); got != len(stale) {
+	if got := CleanStaleDataTemps(dir); got != len(stale) {
 		t.Fatalf("清掉 %d 个，期望 %d 个", got, len(stale))
 	}
 	for _, name := range stale {
@@ -377,5 +434,29 @@ func TestCleanStaleDataTemps(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
 			t.Fatalf("正常文件 %s 被误删了：%v", name, err)
 		}
+	}
+}
+
+// maps.json 优先从磁盘读：更新时用户可能刚换过一份标定，不能拿 embed 里的旧图覆盖计算。
+// 磁盘上没有时才回落到注入的地图库（根目录 init() 交进来的 embed 那份）。
+func TestReadOurMapsDiskFirstThenInjected(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "maps.json"), []byte(`{"disk":{"Title":"磁盘版"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readOurMaps(dir)
+	if err != nil {
+		t.Fatalf("读磁盘 maps.json 失败：%v", err)
+	}
+	if got["disk"].Title != "磁盘版" {
+		t.Fatalf("应当读到磁盘那份，实际 %+v", got)
+	}
+
+	empty := t.TempDir()
+	prev := mapstate.Maps()
+	mapstate.SetMaps(nil)
+	t.Cleanup(func() { mapstate.SetMaps(prev) })
+	if _, err := readOurMaps(empty); err == nil {
+		t.Fatal("磁盘没有、注入库也为空时必须报错（不能静默返回空标定）")
 	}
 }

@@ -1,10 +1,4 @@
-package main
-
-import (
-	"os"
-	"path/filepath"
-	"strings"
-)
+package automation
 
 // 火绒 6.0 的 HIPS 把这条进程树关进了「只许写自己 exe 所在目录」的笼子。
 // 实测（2026-12-06）在这台机器上，凡是从 TarkovLocalMap.exe 起的进程，下面全部 Access is denied：
@@ -24,11 +18,17 @@ import (
 //
 // 这条路对没装 HIPS 的机器没有副作用：os.Remove 本来就能删，bat 根本不会生成。
 
+import (
+	"os"
+	"path/filepath"
+	"strings"
+)
+
 const purgeBatName = "清理截图.bat"
 
 // purgeBatPath 返回 bat 的落点。必须在程序自己的目录——只有这里写得进去。
 func purgeBatPath() string {
-	dir := exeFolder
+	dir := appDirValue()
 	if dir == "" {
 		if exe, err := os.Executable(); err == nil {
 			dir = filepath.Dir(exe)

@@ -28,13 +28,11 @@ func withTempExeFolder(t *testing.T) string {
 }
 
 // resetShotMarksForUX 清掉 shotmarks 的内存状态（含 dirty），让每条测试从零开始。
+//
+// shotmarks 的状态已经收口进 internal/automation，根目录只能经 automation_bridge.go
+// 的 resetShotMarks（→ automation.ResetShotMarksForTest）复位 —— 不再有第二份包级状态。
 func resetShotMarksForUX() {
-	shotMarks.Lock()
-	shotMarks.times = nil
-	shotMarks.loaded = false
-	shotMarks.dirty = false
-	shotMarks.lastSave = time.Time{}
-	shotMarks.Unlock()
+	resetShotMarks()
 }
 
 func readShotMarkFile(t *testing.T) []int64 {
@@ -184,9 +182,7 @@ func TestAppendShotMarkKeepsAscendingOnRollback(t *testing.T) {
 func TestIsAutoShotFindsMarkAfterClockRollback(t *testing.T) {
 	withTempExeFolder(t)
 	resetShotMarksForUX()
-	shotMarks.Lock()
-	shotMarks.loaded = true
-	shotMarks.Unlock()
+	setShotMarksLoaded(true)
 
 	markAutoShot(time.Unix(2000, 0))
 	markAutoShot(time.Unix(1500, 0)) // 回拨：比上一个小

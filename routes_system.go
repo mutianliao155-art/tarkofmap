@@ -9,6 +9,9 @@ import (
 	"os"
 	"os/exec"
 	"time"
+
+	"tarkovmap/internal/automation"
+	"tarkovmap/internal/updater"
 )
 
 // openExternal 是真正执行「交给系统默认浏览器」的那一步。
@@ -161,24 +164,9 @@ func registerSystemRoutes(mux *http.ServeMux, env *appEnv) {
 		folder := exeFolder
 		go func() {
 			err := runDataUpdate(folder)
-			updateMu.Lock()
-			updateState.Running = false
-			updateState.Done = err == nil
-			if err != nil {
-				updateState.Error = err.Error()
-				updateState.Step = "更新失败"
-			} else {
-				updateState.Step = "更新完成"
-				updateState.Percent = 100
-				updateState.Updated = time.Now().Format("2006-01-02 15:04")
-			}
-			updateMu.Unlock()
-			if err == nil {
-				// 磁盘上的 items/tasks/guides 全换了一遍：所有进程内缓存都要立刻作废，
-				// 别等下次重启 exe 才认新数据（按 sourceStamp 判重的那些自己会重建，
-				// 这里清的是攻略图清单这类没有指纹的，外加手机面板的 3 秒缓存）。
-				invalidateDataCaches()
-			}
+			// 收尾（Running/Done/Error/Step/Percent/Updated + 成功时的缓存作废）
+			// 全部收口在 updater.Finish 里，路由不再直接摸 updateMu/updateState。
+			updater.Finish(err)
 		}()
 		w.WriteHeader(202)
 	}))
@@ -213,14 +201,9 @@ func registerSystemRoutes(mux *http.ServeMux, env *appEnv) {
 			http.Error(w, "Cannot save", 500)
 			return
 		}
-		shotState.Lock()
-		shotState.Enabled, shotState.Seconds, shotState.Follow = body.Enabled, body.Seconds, body.Follow
-		shotState.Skipped, shotState.Error = "", ""
-		shotState.Unlock()
-		follow.reset()
-		refreshShotKey()
-		// 关掉自动截图时后台循环是 2 秒一拍，这里捅一下让它立刻认新配置。
-		pokeAutoShot()
+		// 内存状态的更新（含 follow 状态机 Reset、刷新快捷键、叫醒后台循环）
+		// 收口在 automation.ApplyAutoShotConfig 里，路由不再直接摸 shotState。
+		automation.ApplyAutoShotConfig(body)
 		w.WriteHeader(204)
 	}))
 	mux.HandleFunc("POST /autoshot/test", desktopOnlyHandler(env, func(w http.ResponseWriter, r *http.Request) {
@@ -231,7 +214,7 @@ func registerSystemRoutes(mux *http.ServeMux, env *appEnv) {
 			return
 		}
 		ok, reason := tryAutoShot()
-		json.NewEncoder(w).Encode(autoShotTestResult{ok, reason, func() int { shotState.Lock(); defer shotState.Unlock(); return shotState.Shots }()})
+		json.NewEncoder(w).Encode(autoShotTestResult{OK: ok, Reason: reason, Shots: automation.AutoShotShots()})
 	}))
 	// 与 /autoshot 同构：GET 读快照放行（手机/局域网都无害），POST 改配置是桌面写操作，非本机来源一律 403。
 	// 漏掉这层时，局域网里的任何页面都能把 keep 改成 20 再顺手打 /shotclean/run 清用户截图。
@@ -266,9 +249,8 @@ func registerSystemRoutes(mux *http.ServeMux, env *appEnv) {
 			http.Error(w, "Cannot save", 500)
 			return
 		}
-		shotClean.Lock()
-		shotClean.Scanned = time.Time{}
-		shotClean.Unlock()
+		// 配置变了就强制重数目录（shotClean 的内部锁只在子包里，路由不再直接摸）。
+		automation.InvalidateShotCleanScan()
 		w.WriteHeader(204)
 	}))
 	mux.HandleFunc("POST /shotclean/run", desktopOnlyHandler(env, func(w http.ResponseWriter, r *http.Request) {

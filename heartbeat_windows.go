@@ -5,6 +5,7 @@ package main
 import (
 	"fmt"
 
+	"tarkovmap/internal/automation"
 	"tarkovmap/internal/fsutil"
 )
 
@@ -21,9 +22,8 @@ func probeHeartbeatStatus() string {
 	gammaState.Lock()
 	hot := gammaState.hotkeys
 	gammaState.Unlock()
-	shotClean.Lock()
-	pending := shotClean.PendingCount
-	shotClean.Unlock()
+	// 待清理张数走 automation.PendingPurgeCount()：shotClean 的内部锁不再穿出子包。
+	pending := automation.PendingPurgeCount()
 	return fmt.Sprintf("mini=%s hotkeys=%v shotPurge=%d", mini, hot, pending)
 }
 

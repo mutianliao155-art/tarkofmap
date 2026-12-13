@@ -1,4 +1,17 @@
-package main
+// Package updater 是「数据更新」这条网络管道的收口处（L2：只依赖 Go 标准库、
+// tarkovmap/internal/fsutil 与 tarkovmap/internal/mapstate）。
+//
+// 从根目录 update.go 整段迁过来，除了名字变大写，语义一个字节都没动：
+//   - 数据健全性门槛（5 / 100 / 1000）拦在任何落盘动作之前；
+//   - 一次更新要换掉十几个文件，整批事务化落盘（备份 → 替换 → 失败逆序回滚）；
+//   - 「更新闸门」TryStart 必须是一次原子操作（双击时只放行一个协程）。
+//
+// 与根目录之间只剩两个接缝：
+//   - SetOnDataUpdated(fn)：数据换完之后「谁该清缓存」由根目录桥接注入
+//     （根目录 updater_bridge.go 里注入的是 notifyDataUpdated）；
+//   - 共享数据结构（TaskOut / TasksFile …）与地图投影纯函数由根目录做类型别名与薄转发，
+//     调用点签名零改动。
+package updater
 
 import (
 	"bytes"
@@ -14,6 +27,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"tarkovmap/internal/fsutil"
+	"tarkovmap/internal/mapstate"
 )
 
 // 数据更新：从 json.tarkov.dev 重新拉官方数据，按本程序的地图标定重新生成
@@ -37,7 +53,8 @@ const dataUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KH
 
 var dataClient = &http.Client{Timeout: 150 * time.Second}
 
-type updateStatus struct {
+// Status 是 /update-status 的响应，JSON 字段与迁移前的 updateStatus 逐字一致。
+type Status struct {
 	Running bool `json:"running"`
 	Done    bool `json:"done"`
 	// Percent 是这一次更新整体走到百分之几（0-100，Done 时固定 100）。
@@ -52,10 +69,23 @@ type updateStatus struct {
 
 var (
 	updateMu    sync.Mutex
-	updateState = updateStatus{}
+	updateState = Status{}
+
+	// onDataUpdated 是「数据换完了」的回调，由根目录桥接注入（见 SetOnDataUpdated）。
+	// 子包不再直接依赖 phone 域符号，也不再 import 根目录。
+	onDataUpdated func()
 )
 
-func updateStatusSnapshot() updateStatus {
+// SetOnDataUpdated 注入「数据更新完成后要做什么」。
+// 根目录 updater_bridge.go 在 init() 里注入 notifyDataUpdated。
+func SetOnDataUpdated(fn func()) {
+	updateMu.Lock()
+	onDataUpdated = fn
+	updateMu.Unlock()
+}
+
+// StatusSnapshot 读一份状态副本给页面轮询。
+func StatusSnapshot() Status {
 	updateMu.Lock()
 	defer updateMu.Unlock()
 	return updateState
@@ -88,24 +118,55 @@ func addUpdateMsg(msg string) {
 	updateMu.Unlock()
 }
 
-// tryStartDataUpdate 原子地占用「数据更新」这个闸门：检查没在跑 + 置 Running + 重置进度，
+// TryStart 原子地占用「数据更新」这个闸门：检查没在跑 + 置 Running + 重置进度，
 // 全在 updateState 的锁里一次做完，返回 true 表示这一轮归你起协程。
 //
-// 为什么必须是一个原子操作：以前路由先 updateStatusSnapshot() 看 Running、再 resetUpdateState()
+// 为什么必须是一个原子操作：以前路由先 StatusSnapshot() 看 Running、再重置状态
 // 置位，两步之间没有任何互斥 —— 双击「更新数据」时两个请求都读到 Running=false，
-// 各起一个 runDataUpdate 协程，两份数据对着同一批文件互相覆盖（TOCTOU）。
+// 各起一个 Run 协程，两份数据对着同一批文件互相覆盖（TOCTOU）。
 // 那种情况下最终落盘的内容取决于时序，和「数据坏了」长得一模一样，却查不出原因。
-func tryStartDataUpdate() bool {
+func TryStart() bool {
 	updateMu.Lock()
 	defer updateMu.Unlock()
 	if updateState.Running {
 		return false
 	}
-	updateState = updateStatus{Running: true, Step: "准备中…"}
+	updateState = Status{Running: true, Step: "准备中…"}
 	return true
 }
 
-// invalidateDataCaches 是「数据变了，进程内的缓存全部作废」的唯一入口。
+// Finish 收尾一轮更新：Running/Done/Error/Step/Percent/Updated 全在这把锁里一次写完
+// （原来长在根目录 routes_system.go 的 POST /update-data 协程尾部）。
+// 成功时顺带作废进程内缓存 —— 磁盘上的 items/tasks/guides/task-fir 已经全换了一遍。
+func Finish(err error) {
+	updateMu.Lock()
+	updateState.Running = false
+	updateState.Done = err == nil
+	if err != nil {
+		updateState.Error = err.Error()
+		updateState.Step = "更新失败"
+	} else {
+		updateState.Step = "更新完成"
+		updateState.Percent = 100
+		updateState.Updated = time.Now().Format("2006-01-02 15:04")
+	}
+	updateMu.Unlock()
+	if err == nil {
+		// 磁盘上的 items/tasks/guides 全换了一遍：所有进程内缓存都要立刻作废，
+		// 别等下次重启 exe 才认新数据（按 sourceStamp 判重的那些自己会重建，
+		// 这里清的是攻略图清单这类没有指纹的，外加手机面板的 3 秒缓存）。
+		InvalidateDataCaches()
+	}
+}
+
+// ResetForTest 把闸门还原成「没在跑」，供单测在每条用例前后调。
+func ResetForTest() {
+	updateMu.Lock()
+	updateState = Status{}
+	updateMu.Unlock()
+}
+
+// InvalidateDataCaches 是「数据变了，进程内的缓存全部作废」的唯一入口。
 //
 // 什么时候调：/update-data 成功收尾（磁盘上的 items/tasks/guides/task-fir 全换了一遍）。
 // 为什么需要它：大部分索引（taskneeds / itemneeds / taskfir / 物品名表 / 手机物品表 / 攻略）
@@ -119,9 +180,14 @@ func tryStartDataUpdate() bool {
 // updater 不再直接依赖 phone 域符号。
 //
 // 以后新加缓存，先问一句「它有 sourceStamp 吗」：没有就注册一个 data-updated 钩子。
-func invalidateDataCaches() {
-	notifyDataUpdated()
-	logEvent("data caches: 已作废（攻略图清单 / 手机面板）")
+func InvalidateDataCaches() {
+	updateMu.Lock()
+	fn := onDataUpdated
+	updateMu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	fsutil.LogEvent("data caches: 已作废（攻略图清单 / 手机面板）")
 }
 
 // fetchTaskData 从 PVE 源取任务相关数据（见 dataTaskEndpoint 的说明）。
@@ -288,7 +354,7 @@ type srcTask struct {
 	Map              string           `json:"map"`
 	MinPlayerLevel   any              `json:"minPlayerLevel"`
 	TaskRequirements []srcRequirement `json:"taskRequirements"`
-	Objectives       []srcObjective  `json:"objectives"`
+	Objectives       []srcObjective   `json:"objectives"`
 }
 
 type srcTasksPayload struct {
@@ -340,7 +406,8 @@ type mapInfo struct {
 	Enemies  int `json:"enemies"`
 }
 
-type taskZoneOut struct {
+// TaskZoneOut 是任务目标的一个区域（字段与 JSON tag 与迁移前逐字一致）。
+type TaskZoneOut struct {
 	Map    string       `json:"map"`
 	Image  string       `json:"image"`
 	Floor  string       `json:"floor,omitempty"`
@@ -350,36 +417,44 @@ type taskZoneOut struct {
 	Bottom any          `json:"bottom"`
 }
 
-type taskObjOut struct {
+// TaskObjOut 是任务的一个目标（字段与 JSON tag 与迁移前逐字一致）。
+type TaskObjOut struct {
 	Desc     string        `json:"desc"`
 	Type     string        `json:"type"`
 	Optional bool          `json:"optional"`
-	Zones    []taskZoneOut `json:"zones"`
+	Zones    []TaskZoneOut `json:"zones"`
 }
 
-type prereqOut struct {
+// PrereqOut 是任务前置的一条引用。
+type PrereqOut struct {
 	ID   string `json:"id"`
 	Name string `json:"name"`
 }
 
-type taskOut struct {
+// TaskOut 是 tasks.json 里的一条任务（字段与 JSON tag 与迁移前逐字一致）。
+type TaskOut struct {
 	ID         string       `json:"id"`
 	Name       string       `json:"name"`
 	Trader     string       `json:"trader"`
 	Wiki       string       `json:"wiki"`
 	Level      any          `json:"level"`
 	Maps       []string     `json:"maps"`
-	Objectives []taskObjOut `json:"objectives"`
-	Prereq     []prereqOut  `json:"prereq,omitempty"`
+	Objectives []TaskObjOut `json:"objectives"`
+	Prereq     []PrereqOut  `json:"prereq,omitempty"`
 }
 
-type tasksFile struct {
+// TasksFile 是 tasks.json 的整体形状。
+type TasksFile struct {
 	Updated string    `json:"updated"`
-	Tasks   []taskOut `json:"tasks"`
+	Tasks   []TaskOut `json:"tasks"`
 }
 
-// 我们的地图 id 与官方 normalizedName 的对应；donor 是没有自己数据时借用的图。
-var dataAlias = map[string]string{
+// DataAlias 是我们的地图 id 与官方 normalizedName 的对应；donor 是没有自己数据时借用的图。
+//
+// 导出而不是只留在包内：根目录 phone_board.go 的「官方图 id → 我们的图名」映射
+// 一直在用同一张表（`all[dataAlias[mapID]]`），updater_bridge.go 用 `var dataAlias =
+// updater.DataAlias` 指回这一份，两张表不会分叉。
+var DataAlias = map[string]string{
 	"factory4_day": "factory", "factory4_night": "night-factory", "bigmap": "customs",
 	"rezervbase": "reserve", "laboratory": "the-lab", "labyrinth": "the-labyrinth",
 	"tarkovstreets": "streets-of-tarkov", "sandbox": "ground-zero", "sandbox_high": "ground-zero-21",
@@ -401,7 +476,9 @@ var officialToOurs = map[string]string{
 	"laboratory": "laboratory",
 }
 
-var traderNames = map[string]string{
+// TraderNames 是官方商人 id -> 中文名。导出原因同 DataAlias：根目录 questlog.go
+// 一直在查这张表（`traderNames[out[i].Trader]`）。
+var TraderNames = map[string]string{
 	"prapor": "普拉波", "therapist": "医生", "fence": "黑市商人 Fence", "skier": "滑雪者",
 	"peacekeeper": "和事佬", "mechanic": "技工", "ragman": "收破烂的", "jaeger": "猎人",
 	"lightkeeper": "灯塔看守人", "taran": "塔兰", "radio-station": "广播站",
@@ -411,11 +488,13 @@ var traderNames = map[string]string{
 const containerBarrel = "5d6d2bb386f774785b07a77a"
 const containerBox = "5d6d2b5486f774785c2ba8ea"
 
-func mapProjection(m Map, x, z float64) (float64, float64) {
+// MapProjection 是 u = A*x + B*z + C、v = D*x + E*z + F 的系数顺序（错一个整张图偏移）。
+func MapProjection(m mapstate.Map, x, z float64) (float64, float64) {
 	return m.A*x + m.B*z + m.C, m.D*x + m.E*z + m.F
 }
 
-func insideBase(u, v float64) bool {
+// InsideBase 判断投影结果是否落在底图范围内（留 8% 余量）。
+func InsideBase(u, v float64) bool {
 	return u >= -0.08 && u <= 1.08 && v >= -0.08 && v <= 1.08
 }
 
@@ -425,7 +504,7 @@ func insideBase(u, v float64) bool {
 // 只是「这张图有这么一层」的占位，没有真实高度；把它们算进「最近中点」会在
 // y 远离所有真实层时选中占位层，前端于是切到一张并不存在的楼层底图。
 // 整张图的楼层全是占位层时退回全量遍历 —— 没有真实高度可依时仍要选一层，行为与旧版一致。
-func nearestFloor(floors []Projection, y float64) Projection {
+func nearestFloor(floors []mapstate.Projection, y float64) mapstate.Projection {
 	best, bestDist := floors[0], math.Inf(1)
 	real := 0
 	for _, f := range floors {
@@ -448,8 +527,8 @@ func nearestFloor(floors []Projection, y float64) Projection {
 	return best
 }
 
-// pickFloorImage 只取底图文件路径（任务区块用，不含工厂那种 #分组 后缀）。
-func pickFloorImage(m Map, y float64) string {
+// PickFloorImage 只取底图文件路径（任务区块用，不含工厂那种 #分组 后缀）。
+func PickFloorImage(m mapstate.Map, y float64) string {
 	if len(m.Floors) == 0 {
 		return m.Image
 	}
@@ -464,7 +543,8 @@ func pickFloorImage(m Map, y float64) string {
 	return nearestFloor(m.Floors, y).Image
 }
 
-func pickFloorKey(m Map, y float64) string {
+// PickFloorKey 取「同一张底图上不同楼层」的图层键（楼层号/分组名的拼法见 mapstate.FloorKey）。
+func PickFloorKey(m mapstate.Map, y float64) string {
 	if len(m.Floors) == 0 {
 		return ""
 	}
@@ -473,35 +553,36 @@ func pickFloorKey(m Map, y float64) string {
 			continue
 		}
 		if f.Low <= y && y < f.High {
-			return floorKey(f)
+			return mapstate.FloorKey(f)
 		}
 	}
-	return floorKey(nearestFloor(m.Floors, y))
+	return mapstate.FloorKey(nearestFloor(m.Floors, y))
 }
 
-// pickFloorImageAt / pickFloorKeyAt 是 pickFloorImage / pickFloorKey 的「带平面坐标」版本：
+// PickFloorImageAt / PickFloorKeyAt 是 PickFloorImage / PickFloorKey 的「带平面坐标」版本：
 // 储备站、街区这种同一 x/z 上叠着 5~6 层的图，只给 y 无法区分「同一栋楼的一楼与二楼」，
 // 必须把 x/z 一起交给 m.FloorAt 走楼层标定样本。
 //
 // 关键是「没有 FloorSamples 就整段退回老函数」，不是「走 FloorAt 再看结果对不对」：
 // 老函数有两处 floor(y) 没有的语义 —— 跳过 Low==0&&High==0 的占位层、无命中时用
 // nearestFloor 取中点最近的真实层。无样本图必须原样继承这两条，否则就是回归。
-func pickFloorImageAt(m Map, y, x, z float64) string {
+func PickFloorImageAt(m mapstate.Map, y, x, z float64) string {
 	if len(m.FloorSamples) == 0 {
-		return pickFloorImage(m, y)
+		return PickFloorImage(m, y)
 	}
 	return m.FloorAt(y, x, z).Image
 }
 
-func pickFloorKeyAt(m Map, y, x, z float64) string {
+// PickFloorKeyAt 返回与 PickFloorKey 同构的图层键，不是 Projection.Key 里的裸楼层号。
+func PickFloorKeyAt(m mapstate.Map, y, x, z float64) string {
 	if len(m.FloorSamples) == 0 {
-		return pickFloorKey(m, y)
+		return PickFloorKey(m, y)
 	}
-	// 返回值**必须**是与 pickFloorKey 同构的图层键，不能是 Projection.Key 里的裸楼层号
+	// 返回值**必须**是与 PickFloorKey 同构的图层键，不能是 Projection.Key 里的裸楼层号
 	// （"1" / "-1"）：F 字段的消费方是前端 `p.f === floorKey`，而 floorKey 由
 	// `floorKeyOf(f)` = Image + ("#"+Group) 生成。返回裸编号会让储备站/街区的全部
 	// 门、资源、刷怪、任务区块一次性静默消失（不报错，只是图上什么都没有）。
-	return floorKey(m.FloorAt(y, x, z))
+	return mapstate.FloorKey(m.FloorAt(y, x, z))
 }
 
 // roundTo 按十进制四舍六入五取偶（和 Python 的 round 一致），
@@ -619,9 +700,9 @@ func isDataTempName(name string) bool {
 	return false
 }
 
-// cleanStaleDataTemps 清掉上一次更新崩在中间留下的 <数据文件>.new.<pid> / .bak.<pid>，
+// CleanStaleDataTemps 清掉上一次更新崩在中间留下的 <数据文件>.new.<pid> / .bak.<pid>，
 // 返回删掉的个数。只认 isDataTempName 那套命名，正常数据文件一律不碰。
-func cleanStaleDataTemps(dir string) int {
+func CleanStaleDataTemps(dir string) int {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return 0
@@ -764,15 +845,25 @@ func commitDataFiles(dir string, files []pendingDataFile) error {
 	return nil
 }
 
-func readOurMaps(dir string) (map[string]Map, error) {
+// readOurMaps 读本程序的地图标定：磁盘优先，没有就用 embed 里的 maps.json。
+//
+// embed 兜底那一路不能直接读 assets：go:embed 只能嵌自己目录及子目录，maps.json 在
+// 仓库根目录。根目录 mapstate_bridge.go 的 init() 已经把 embed 里的那份解析进
+// mapstate.SetMaps，这里取同一份（拷贝一份只读副本，语义与原来的
+// `assets.ReadFile("maps.json")` 完全一致，也不会把共享 map 交出去被改）。
+func readOurMaps(dir string) (map[string]mapstate.Map, error) {
 	data, err := os.ReadFile(filepath.Join(dir, "maps.json"))
 	if err != nil {
-		data, err = assets.ReadFile("maps.json")
-	}
-	if err != nil {
+		if lib := mapstate.Maps(); len(lib) > 0 {
+			out := make(map[string]mapstate.Map, len(lib))
+			for k, v := range lib {
+				out[k] = v
+			}
+			return out, nil
+		}
 		return nil, err
 	}
-	var maps map[string]Map
+	var maps map[string]mapstate.Map
 	if err := json.Unmarshal(data, &maps); err != nil {
 		return nil, err
 	}
@@ -848,13 +939,13 @@ func byteProgress(stage [2]int) func(got, total int64) {
 	}
 }
 
-// runDataUpdate 拉数据、重新生成全部图层文件。出错就返回错误，这次更新没有落盘任何文件。
-func runDataUpdate(dir string) error {
+// Run 拉数据、重新生成全部图层文件。出错就返回错误，这次更新没有落盘任何文件。
+func Run(dir string) error {
 	// 入口先扫一遍上一次更新崩溃留下的 .new.<pid> / .bak.<pid>：
 	// 它们会被 loadLayerFile 当成覆盖层读，留着就是「点了更新、数据反而更旧」。
 	// 放在下载之前：早失败早清，且此刻没有任何更新的临时文件在写。
-	if n := cleanStaleDataTemps(dir); n > 0 {
-		logEvent("data update: 清掉 %d 个上次残留的临时文件", n)
+	if n := CleanStaleDataTemps(dir); n > 0 {
+		fsutil.LogEvent("data update: 清掉 %d 个上次残留的临时文件", n)
 	}
 	setUpdateStep("下载地图数据（约 9 MB）…")
 	stageProgress(updateStageDownloadMaps)(0)
@@ -924,7 +1015,7 @@ func runDataUpdate(dir string) error {
 		recalcDone++
 		// 每张图报一次（12 张图，够细也不会刷屏）
 		recalcStep(float64(recalcDone) / float64(recalcTotal))
-		norm := dataAlias[key]
+		norm := DataAlias[key]
 		if norm == "" {
 			norm = key
 		}
@@ -943,15 +1034,15 @@ func runDataUpdate(dir string) error {
 			if l.LockType != "door" || l.Key == "" {
 				continue
 			}
-			u, v := mapProjection(m, l.Position.X, l.Position.Z)
-			if !insideBase(u, v) {
+			u, v := MapProjection(m, l.Position.X, l.Position.Z)
+			if !InsideBase(u, v) {
 				continue
 			}
-			doors[key] = append(doors[key], doorPoint{N: keyName(l.Key), U: roundTo(u, 4), V: roundTo(v, 4), F: pickFloorKey(m, l.Position.Y)})
+			doors[key] = append(doors[key], doorPoint{N: keyName(l.Key), U: roundTo(u, 4), V: roundTo(v, 4), F: PickFloorKey(m, l.Position.Y)})
 		}
 		for _, c := range src.LootContainers {
-			u, v := mapProjection(m, c.Position.X, c.Position.Z)
-			if !insideBase(u, v) {
+			u, v := MapProjection(m, c.Position.X, c.Position.Z)
+			if !InsideBase(u, v) {
 				continue
 			}
 			if c.LootContainer == containerBarrel || c.LootContainer == containerBox {
@@ -959,13 +1050,13 @@ func runDataUpdate(dir string) error {
 				if c.LootContainer == containerBox {
 					name = "草盖埋藏点"
 				}
-				caches[key] = append(caches[key], doorPoint{N: name, U: roundTo(u, 4), V: roundTo(v, 4), F: pickFloorKey(m, c.Position.Y)})
+				caches[key] = append(caches[key], doorPoint{N: name, U: roundTo(u, 4), V: roundTo(v, 4), F: PickFloorKey(m, c.Position.Y)})
 			}
-			loot[key] = append(loot[key], lootPoint{U: roundTo(u, 3), V: roundTo(v, 3), F: pickFloorKey(m, c.Position.Y)})
+			loot[key] = append(loot[key], lootPoint{U: roundTo(u, 3), V: roundTo(v, 3), F: PickFloorKey(m, c.Position.Y)})
 		}
 		for _, s := range src.Spawns {
-			u, v := mapProjection(m, s.Position.X, s.Position.Z)
-			if !insideBase(u, v) {
+			u, v := MapProjection(m, s.Position.X, s.Position.Z)
+			if !InsideBase(u, v) {
 				continue
 			}
 			kind := "bot"
@@ -976,32 +1067,32 @@ func runDataUpdate(dir string) error {
 			} else if hasString(s.Sides, "scav") {
 				kind = "scav"
 			}
-			spawns[key] = append(spawns[key], spawnPoint{U: roundTo(u, 4), V: roundTo(v, 4), F: pickFloorKey(m, s.Position.Y), T: kind})
+			spawns[key] = append(spawns[key], spawnPoint{U: roundTo(u, 4), V: roundTo(v, 4), F: PickFloorKey(m, s.Position.Y), T: kind})
 		}
 		for _, sw := range src.Switches {
-			u, v := mapProjection(m, sw.Position.X, sw.Position.Z)
-			if !insideBase(u, v) {
+			u, v := MapProjection(m, sw.Position.X, sw.Position.Z)
+			if !InsideBase(u, v) {
 				continue
 			}
 			name := sw.SwitchType
 			if name == "" {
 				name = "开关"
 			}
-			switches[key] = append(switches[key], namedPoint{U: roundTo(u, 4), V: roundTo(v, 4), F: pickFloorKey(m, sw.Position.Y), N: name})
+			switches[key] = append(switches[key], namedPoint{U: roundTo(u, 4), V: roundTo(v, 4), F: PickFloorKey(m, sw.Position.Y), N: name})
 		}
 		for _, tr := range src.Transits {
-			u, v := mapProjection(m, tr.Position.X, tr.Position.Z)
-			if !insideBase(u, v) {
+			u, v := MapProjection(m, tr.Position.X, tr.Position.Z)
+			if !InsideBase(u, v) {
 				continue
 			}
-			transits[key] = append(transits[key], namedPoint{U: roundTo(u, 4), V: roundTo(v, 4), F: pickFloorKey(m, tr.Position.Y), N: "转移点"})
+			transits[key] = append(transits[key], namedPoint{U: roundTo(u, 4), V: roundTo(v, 4), F: PickFloorKey(m, tr.Position.Y), N: "转移点"})
 		}
 		for _, w := range src.StationaryWeapons {
-			u, v := mapProjection(m, w.Position.X, w.Position.Z)
-			if !insideBase(u, v) {
+			u, v := MapProjection(m, w.Position.X, w.Position.Z)
+			if !InsideBase(u, v) {
 				continue
 			}
-			weapons[key] = append(weapons[key], namedPoint{U: roundTo(u, 4), V: roundTo(v, 4), F: pickFloorKey(m, w.Position.Y), N: "固定武器"})
+			weapons[key] = append(weapons[key], namedPoint{U: roundTo(u, 4), V: roundTo(v, 4), F: PickFloorKey(m, w.Position.Y), N: "固定武器"})
 		}
 
 		counts := map[string]int{}
@@ -1062,7 +1153,7 @@ func runDataUpdate(dir string) error {
 	traderName := func(id string) string {
 		if t, ok := tradersPayload.Data[id]; ok {
 			nn := strings.ToLower(t.NormalizedName)
-			if zh := traderNames[nn]; zh != "" {
+			if zh := TraderNames[nn]; zh != "" {
 				return zh
 			}
 			return nn
@@ -1070,9 +1161,9 @@ func runDataUpdate(dir string) error {
 		return ""
 	}
 	ourTaskName := map[string]string{}
-	tasks := make([]taskOut, 0, len(tasksPayload.Data.Tasks))
+	tasks := make([]TaskOut, 0, len(tasksPayload.Data.Tasks))
 	rebuildStep := stageProgress(updateStageRebuild)
-	rebuildTodo := len(tasksPayload.Data.Tasks)*2 + 10   // 每任务两遍 + 10 个落盘文件
+	rebuildTodo := len(tasksPayload.Data.Tasks)*2 + 10 // 每任务两遍 + 10 个落盘文件
 	rebuildDone := 0
 	rebuildTick := func() {
 		rebuildDone++
@@ -1085,7 +1176,7 @@ func runDataUpdate(dir string) error {
 
 	for id, t := range tasksPayload.Data.Tasks {
 		rebuildTick()
-		objectives := make([]taskObjOut, 0, len(t.Objectives))
+		objectives := make([]TaskObjOut, 0, len(t.Objectives))
 		mapSet := map[string]bool{}
 		if key := officialToOurs[officialName[t.Map]]; key != "" {
 			if _, ok := ours[key]; ok {
@@ -1093,7 +1184,7 @@ func runDataUpdate(dir string) error {
 			}
 		}
 		for _, o := range t.Objectives {
-			zones := make([]taskZoneOut, 0, len(o.Zones))
+			zones := make([]TaskZoneOut, 0, len(o.Zones))
 			for _, z := range o.Zones {
 				key := officialToOurs[officialName[z.Map]]
 				m, ok := ours[key]
@@ -1105,22 +1196,22 @@ func runDataUpdate(dir string) error {
 				}
 				poly := make([][2]float64, 0, len(z.Outline))
 				for _, p := range z.Outline {
-					u, v := mapProjection(m, p.X, p.Z)
+					u, v := MapProjection(m, p.X, p.Z)
 					poly = append(poly, [2]float64{roundTo(u, 4), roundTo(v, 4)})
 				}
-				cu, cv := mapProjection(m, z.Position.X, z.Position.Z)
-				if !insideBase(cu, cv) {
+				cu, cv := MapProjection(m, z.Position.X, z.Position.Z)
+				if !InsideBase(cu, cv) {
 					continue
 				}
-				image := pickFloorImage(m, z.Position.Y)
-				zones = append(zones, taskZoneOut{Map: key, Image: image, Floor: pickFloorKey(m, z.Position.Y), Poly: poly, C: [2]float64{roundTo(cu, 4), roundTo(cv, 4)}, Top: z.Top, Bottom: z.Bottom})
+				image := PickFloorImage(m, z.Position.Y)
+				zones = append(zones, TaskZoneOut{Map: key, Image: image, Floor: PickFloorKey(m, z.Position.Y), Poly: poly, C: [2]float64{roundTo(cu, 4), roundTo(cv, 4)}, Top: z.Top, Bottom: z.Bottom})
 				mapSet[key] = true
 			}
 			desc := tasksZh.Data[o.ID]
 			if desc == "" {
 				desc = o.Description
 			}
-			objectives = append(objectives, taskObjOut{Desc: desc, Type: o.Type, Optional: o.Optional, Zones: zones})
+			objectives = append(objectives, TaskObjOut{Desc: desc, Type: o.Type, Optional: o.Optional, Zones: zones})
 		}
 		// 不再丢弃「没有地图点位」的任务：用户要看全量任务进度（接没接/完没完），
 		// 点位只是地图上的副产品。maps 为空的任务前端照常能勾选、能扫，只是地图上不画点。
@@ -1133,7 +1224,7 @@ func runDataUpdate(dir string) error {
 		if name == "" {
 			name = t.Name
 		}
-		tasks = append(tasks, taskOut{
+		tasks = append(tasks, TaskOut{
 			ID: id, Name: name, Trader: traderName(t.Trader), Wiki: t.WikiLink,
 			Level: t.MinPlayerLevel, Maps: maps, Objectives: objectives,
 		})
@@ -1141,7 +1232,7 @@ func runDataUpdate(dir string) error {
 	for i := range tasks {
 		rebuildTick()
 		t := tasksPayload.Data.Tasks[tasks[i].ID]
-		var pre []prereqOut
+		var pre []PrereqOut
 		for _, r := range t.TaskRequirements {
 			if hasString(r.Status, "failed") {
 				continue
@@ -1150,7 +1241,7 @@ func runDataUpdate(dir string) error {
 			if pname == "" {
 				pname = prettifyTaskID(tasksPayload.Data.Tasks[r.Task], r.Task)
 			}
-			pre = append(pre, prereqOut{ID: r.Task, Name: pname})
+			pre = append(pre, PrereqOut{ID: r.Task, Name: pname})
 		}
 		tasks[i].Prereq = pre
 	}
@@ -1202,7 +1293,7 @@ func runDataUpdate(dir string) error {
 	if err != nil {
 		return err
 	}
-	tasksData, err := json.Marshal(tasksFile{Updated: time.Now().Format("2006-01-02"), Tasks: tasks})
+	tasksData, err := json.Marshal(TasksFile{Updated: time.Now().Format("2006-01-02"), Tasks: tasks})
 	if err != nil {
 		return err
 	}
@@ -1246,7 +1337,8 @@ func stripPveSuffix(name string) string {
 	return name
 }
 
-func numberOrZero(v any) (float64, bool) {	if f, ok := v.(float64); ok {
+func numberOrZero(v any) (float64, bool) {
+	if f, ok := v.(float64); ok {
 		return f, true
 	}
 	return 0, false

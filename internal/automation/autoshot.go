@@ -1,25 +1,42 @@
-package main
+// Package automation 是「自动截图」与「截图清理 / HIPS 批处理落盘」两条后台任务的收口处
+// （L2：只依赖 Go 标准库、tarkovmap/internal/fsutil 与 tarkovmap/internal/mapstate）。
+//
+// 从根目录 autoshot.go / cleaner.go / cleaner_purge.go 整段迁过来，两处外部依赖改成注入：
+//   - SetAppDirProvider：程序目录（autoshot.json / shotclean.json / shotmarks.json /
+//     清理截图.bat 都落在那儿）；
+//   - SetScanRunningChecker：全扫任务是否在跑（原来直接调根目录 taskscan_all.go 的
+//     allScan.isRunning()）。
+//
+// Win32 过程在包内自行声明（user32 / kernel32 的 Proc），不再借根目录 winui.go 的包级变量：
+// 子包对根目录的依赖为零，根目录 automation_bridge.go 只做类型别名与一行转发。
+package automation
 
 import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 	"unsafe"
+
+	"tarkovmap/internal/fsutil"
+	"tarkovmap/internal/mapstate"
 )
 
 // Windows 输入与前台窗口相关 API。全部走 user32/kernel32，不引入 cgo。
 var (
+	user32                        = syscall.NewLazyDLL("user32.dll")
 	procGetForegroundWindow       = user32.NewProc("GetForegroundWindow")
 	procGetWindowThreadProcessID  = user32.NewProc("GetWindowThreadProcessId")
 	procKeybdEvent                = user32.NewProc("keybd_event")
+	procMapVirtualKeyW            = user32.NewProc("MapVirtualKeyW")
+	kernel32                      = syscall.NewLazyDLL("kernel32.dll")
 	procOpenProcess               = kernel32.NewProc("OpenProcess")
 	procQueryFullProcessImageName = kernel32.NewProc("QueryFullProcessImageNameW")
 	procCloseHandle               = kernel32.NewProc("CloseHandle")
-	procMapVirtualKeyW            = user32.NewProc("MapVirtualKeyW")
 )
 
 const (
@@ -29,6 +46,51 @@ const (
 	processQueryLimitedInformation = 0x1000
 	tarkovProcessName              = "escapefromtarkov.exe"
 )
+
+// 注入的两个外部依赖：程序目录与「全扫任务是否在跑」。
+var (
+	appDirMu sync.RWMutex
+	appDir   func() string
+
+	scanMu      sync.RWMutex
+	scanRunning func() bool
+)
+
+// SetAppDirProvider 注入「程序所在目录」的取法（根目录传入的是 exeFolder）。
+// 未注入时返回空串：各配置文件退回文件名本身（与迁移前 exeFolder == "" 的分支一致）。
+func SetAppDirProvider(fn func() string) {
+	appDirMu.Lock()
+	appDir = fn
+	appDirMu.Unlock()
+}
+
+func appDirValue() string {
+	appDirMu.RLock()
+	fn := appDir
+	appDirMu.RUnlock()
+	if fn == nil {
+		return ""
+	}
+	return fn()
+}
+
+// SetScanRunningChecker 注入「全扫任务是否在跑」的判据（根目录桥接注入 allScan.isRunning）。
+// 未注入时默认返回 false：宁可多发一张截图，也不要因为少装一个钩子让自动截图整体失效。
+func SetScanRunningChecker(fn func() bool) {
+	scanMu.Lock()
+	scanRunning = fn
+	scanMu.Unlock()
+}
+
+func scanIsRunning() bool {
+	scanMu.RLock()
+	fn := scanRunning
+	scanMu.RUnlock()
+	if fn == nil {
+		return false
+	}
+	return fn()
+}
 
 // EFT 的按键名（Unreal 的 FKey 名）→ Windows 虚拟键码。
 var shotKeyVKs = map[string]uintptr{
@@ -81,8 +143,8 @@ func keyVKOf(name string) (uintptr, bool) {
 	return 0, false
 }
 
-// autoShotConfig 会被写进程序目录的 autoshot.json。
-type autoShotConfig struct {
+// AutoShotConfig 会被写进程序目录的 autoshot.json。
+type AutoShotConfig struct {
 	Enabled bool `json:"enabled"`
 	Seconds int  `json:"seconds"`
 	Follow  bool `json:"follow"` // 跟随手动截图：先手动截一张，之后自动接管
@@ -108,16 +170,17 @@ var (
 )
 
 func autoShotPath() string {
-	if exeFolder == "" {
-		return "autoshot.json"
+	if dir := appDirValue(); dir != "" {
+		return filepath.Join(dir, "autoshot.json")
 	}
-	return filepath.Join(exeFolder, "autoshot.json")
+	return "autoshot.json"
 }
 
-func loadAutoShotConfig() autoShotConfig {
-	cfg := autoShotConfig{Enabled: true, Seconds: 5, Follow: true}
+// LoadAutoShotConfig 读 autoshot.json（旧版本没有 follow 键时升级成「跟随手动截图」并打开）。
+func LoadAutoShotConfig() AutoShotConfig {
+	cfg := AutoShotConfig{Enabled: true, Seconds: 5, Follow: true}
 	if data, err := os.ReadFile(autoShotPath()); err == nil {
-		var c autoShotConfig
+		var c AutoShotConfig
 		if json.Unmarshal(data, &c) == nil {
 			cfg = c
 			// 旧版本没有 follow 键：这次升级成「跟随手动截图」，并默认打开。
@@ -138,12 +201,13 @@ func loadAutoShotConfig() autoShotConfig {
 	return cfg
 }
 
-func saveAutoShotConfig(cfg autoShotConfig) error {
+// SaveAutoShotConfig 原子写 autoshot.json。
+func SaveAutoShotConfig(cfg AutoShotConfig) error {
 	data, err := json.Marshal(cfg)
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(autoShotPath(), data)
+	return fsutil.WriteFileAtomic(autoShotPath(), data)
 }
 
 // foregroundTTL 是「游戏在前台吗」的缓存寿命。
@@ -161,9 +225,9 @@ var foregroundCache struct {
 	valid bool
 }
 
-// foregroundTarkov reports whether the focused window belongs to the game.
+// ForegroundTarkov reports whether the focused window belongs to the game.
 // 结果带 300ms 缓存（见 foregroundTTL），系统调用只在缓存过期时才做。
-func foregroundTarkov() bool {
+func ForegroundTarkov() bool {
 	now := time.Now()
 	foregroundCache.Lock()
 	if foregroundCache.valid && now.Sub(foregroundCache.at) < foregroundTTL {
@@ -207,8 +271,8 @@ func queryForegroundTarkov() bool {
 	return name == tarkovProcessName
 }
 
-// shotBinding 是游戏里「截图」这一项实际绑定的键。
-type shotBinding struct {
+// ShotBinding 是游戏里「截图」这一项实际绑定的键。
+type ShotBinding struct {
 	Name string
 	VK   uintptr
 	Scan uintptr
@@ -216,7 +280,7 @@ type shotBinding struct {
 
 var shotKey struct {
 	sync.RWMutex
-	b shotBinding
+	b ShotBinding
 }
 
 func controlIniPath() string {
@@ -236,9 +300,9 @@ type controlFile struct {
 	} `json:"keyBindings"`
 }
 
-// refreshShotKey 从游戏设置里读出「截图」绑的键。读不到就退回 PrintScreen。
-func refreshShotKey() shotBinding {
-	binding := shotBinding{Name: "PrintScreen", VK: vkSnapshot}
+// RefreshShotKey 从游戏设置里读出「截图」绑的键。读不到就退回 PrintScreen。
+func RefreshShotKey() ShotBinding {
+	binding := ShotBinding{Name: "PrintScreen", VK: vkSnapshot}
 	path := controlIniPath()
 	if path != "" {
 		if data, err := os.ReadFile(path); err == nil {
@@ -254,7 +318,7 @@ func refreshShotKey() shotBinding {
 								continue
 							}
 							if vk, ok := keyVKOf(name); ok {
-								binding = shotBinding{Name: name, VK: vk}
+								binding = ShotBinding{Name: name, VK: vk}
 								goto found
 							}
 						}
@@ -272,19 +336,20 @@ found:
 	return binding
 }
 
-func currentShotKey() shotBinding {
+// CurrentShotKey 读当前缓存的截图键绑定，没读过就先读一次（迁移前的 currentShotKey）。
+func CurrentShotKey() ShotBinding {
 	shotKey.RLock()
 	b := shotKey.b
 	shotKey.RUnlock()
 	if b.Name == "" {
-		return refreshShotKey()
+		return RefreshShotKey()
 	}
 	return b
 }
 
-// pressShotKey 替玩家按一次游戏里绑定的截图键。
-func pressShotKey() {
-	b := currentShotKey()
+// PressShotKey 替玩家按一次游戏里绑定的截图键。
+func PressShotKey() {
+	b := CurrentShotKey()
 	flags := uintptr(0)
 	if extendedKey(b.VK) {
 		flags |= keyeventfExtended
@@ -325,7 +390,7 @@ func shotPNGNames(folder string) (map[string]bool, error) {
 //
 // 只认「窗口内恰好出现 1 张新增 PNG」。0 张（游戏没写盘/写慢了）或 ≥2 张
 // （玩家恰好也按了截图键、或有别的程序往目录里丢图）都无法确定哪张是我们的，
-// 一律不登记 —— 未登记的文件在 runShotClean 里走 fail-closed 判据，宁可留着占硬盘。
+// 一律不登记 —— 未登记的文件在 RunShotClean 里走 fail-closed 判据，宁可留着占硬盘。
 func observeNewShotFile(folder string, before map[string]bool) {
 	if folder == "" || before == nil {
 		return
@@ -351,20 +416,20 @@ func observeNewShotFile(folder string, before map[string]bool) {
 			time.Sleep(150 * time.Millisecond)
 		}
 		if len(added) == 1 {
-			markAutoShotFile(added[0])
+			MarkAutoShotFile(added[0])
 		}
 	}()
 }
 
-// tryAutoShot 发一次截图，返回 (是否发出, 没发的原因)。
-func tryAutoShot() (bool, string) {
-	if allScan.isRunning() {
+// TryAutoShot 发一次截图，返回 (是否发出, 没发的原因)。
+func TryAutoShot() (bool, string) {
+	if scanIsRunning() {
 		return false, "全扫任务进行中，不额外发截图"
 	}
-	if !foregroundTarkov() {
+	if !ForegroundTarkov() {
 		return false, "游戏窗口不在前台"
 	}
-	if currentShotKey().Name == "" {
+	if CurrentShotKey().Name == "" {
 		return false, "读不到游戏截图键设置"
 	}
 	// 按键前拍个文件名快照：按完之后只有「快照里没有的名字」才可能是这次产生的。
@@ -372,8 +437,8 @@ func tryAutoShot() (bool, string) {
 	if err != nil {
 		before = nil // 取不到快照就别猜，时间戳照记，清理时 fail-closed 会保住它
 	}
-	pressShotKey()
-	markAutoShot(time.Now())
+	PressShotKey()
+	MarkAutoShot(time.Now())
 	observeNewShotFile(shotFolder, before)
 	shotState.Lock()
 	shotState.Shots++
@@ -383,21 +448,21 @@ func tryAutoShot() (bool, string) {
 	return true, ""
 }
 
-// inRaidNow 用日志缓存判断是否在局内。detectRaid 只解析新追加的行，轮询很便宜。
+// inRaidNow 用日志缓存判断是否在局内。DetectRaid 只解析新追加的行，轮询很便宜。
 func inRaidNow() bool {
 	if shotLogs == "" {
 		return false
 	}
-	active, err := detectRaid(shotLogs)
+	active, err := mapstate.DetectRaid(shotLogs)
 	if err != nil || active.ID == "" {
 		return false
 	}
 	// 日志能明确读到阶段时以阶段为准：回到菜单（PrepareSelectedProfileLocally）就停，
 	// 不用再等 70 分钟兜底。读不到阶段（老版本日志）仍旧按时间猜。
 	switch active.Phase {
-	case phaseRaid:
+	case mapstate.PhaseRaid:
 		return true
-	case phaseMenu:
+	case mapstate.PhaseMenu:
 		return false
 	}
 	// 没有可靠的「退出战局」日志信号，用地图时长兜底：超过 70 分钟就不再自动发，
@@ -421,14 +486,15 @@ const (
 // 用户点「开启自动截图」不该还要等满这 2 秒才生效。
 var shotWake = make(chan struct{}, 1)
 
-func pokeAutoShot() {
+// PokeAutoShot 提前叫醒后台循环（页面点「开启自动截图」后立刻认新配置）。
+func PokeAutoShot() {
 	select {
 	case shotWake <- struct{}{}:
 	default:
 	}
 }
 
-// shotWait 等一拍，期间被 pokeAutoShot 叫醒就立刻返回。
+// shotWait 等一拍，期间被 PokeAutoShot 叫醒就立刻返回。
 func shotWait(d time.Duration) {
 	t := time.NewTimer(d)
 	defer t.Stop()
@@ -438,14 +504,16 @@ func shotWait(d time.Duration) {
 	}
 }
 
-func startAutoShot(folder, logs string) {
+// StartAutoShot 启动自动截图后台循环（folder 是截图目录，logs 是游戏日志目录）。
+func StartAutoShot(folder, logs string) {
 	shotFolder, shotLogs = folder, logs
-	refreshShotKey()
-	cfg := loadAutoShotConfig()
+	RefreshShotKey()
+	cfg := LoadAutoShotConfig()
 	shotState.Lock()
 	shotState.Enabled, shotState.Seconds, shotState.Follow = cfg.Enabled, cfg.Seconds, cfg.Follow
 	shotState.Unlock()
-	follow.reset()
+	follow := &mapstate.DefaultFollow
+	follow.Reset()
 
 	go func() {
 		next := time.Now()
@@ -457,7 +525,7 @@ func startAutoShot(folder, logs string) {
 			shotState.Unlock()
 			if !enabled {
 				idle = autoShotIdleOff
-				follow.reset()
+				follow.Reset()
 				next = time.Now()
 				shotState.Lock()
 				shotState.Skipped = ""
@@ -470,13 +538,13 @@ func startAutoShot(folder, logs string) {
 			if followMode {
 				// 跟随模式：等玩家自己截一张（带坐标），之后按间隔接管；
 				// 连续三张没有坐标（已经回藏身处/菜单）就停。
-				files, err := listShotFiles(shotFolder)
+				files, err := ListShotFiles(shotFolder)
 				if err != nil {
 					continue
 				}
-				switch follow.observe(files, time.Now(), interval, foregroundTarkov()) {
-				case followPress:
-					ok, reason := tryAutoShot()
+				switch follow.Observe(files, time.Now(), interval, ForegroundTarkov()) {
+				case mapstate.FollowPress:
+					ok, reason := TryAutoShot()
 					shotState.Lock()
 					if !ok {
 						shotState.Skipped = reason
@@ -484,8 +552,8 @@ func startAutoShot(folder, logs string) {
 						shotState.Skipped = ""
 					}
 					shotState.Unlock()
-				case followDisarm:
-					_, _, note := follow.snapshot()
+				case mapstate.FollowDisarm:
+					_, _, note := follow.Snapshot()
 					shotState.Lock()
 					shotState.Skipped = note
 					shotState.Unlock()
@@ -504,7 +572,7 @@ func startAutoShot(folder, logs string) {
 				shotState.Unlock()
 				continue
 			}
-			ok, reason := tryAutoShot()
+			ok, reason := TryAutoShot()
 			shotState.Lock()
 			if !ok {
 				shotState.Skipped = reason
@@ -516,8 +584,8 @@ func startAutoShot(folder, logs string) {
 	}()
 }
 
-// autoShotView 是 /autoshot 的响应。
-type autoShotView struct {
+// AutoShotView 是 /autoshot 的响应。
+type AutoShotView struct {
 	Enabled  bool   `json:"enabled"`
 	Seconds  int    `json:"seconds"`
 	Shots    int    `json:"shots"`
@@ -534,10 +602,10 @@ type autoShotView struct {
 	Note     string `json:"note"`
 }
 
-// autoShotSnapshot 汇总状态给页面轮询：是否在局内、游戏是否在前台。
-func autoShotSnapshot() autoShotView {
+// AutoShotSnapshot 汇总状态给页面轮询：是否在局内、游戏是否在前台。
+func AutoShotSnapshot() AutoShotView {
 	shotState.Lock()
-	view := autoShotView{
+	view := AutoShotView{
 		Enabled:  shotState.Enabled,
 		Seconds:  shotState.Seconds,
 		Shots:    shotState.Shots,
@@ -545,29 +613,95 @@ func autoShotSnapshot() autoShotView {
 		LastFile: shotState.LastFile,
 		Skipped:  shotState.Skipped,
 		Error:    shotState.Error,
-		Key:      currentShotKey().Name,
+		Key:      CurrentShotKey().Name,
 		Follow:   shotState.Follow,
 	}
 	followMode := shotState.Follow
 	shotState.Unlock()
 	view.InRaid = inRaidNow()
-	view.Game = foregroundTarkov()
+	view.Game = ForegroundTarkov()
 	if followMode {
-		view.Armed, view.Misses, view.Note = follow.snapshot()
+		view.Armed, view.Misses, view.Note = mapstate.DefaultFollow.Snapshot()
 	}
 	return view
 }
 
-// autoShotTestResult 是 /autoshot/test 的响应。
-type autoShotTestResult struct {
+// AutoShotTestResult 是 /autoshot/test 的响应。
+type AutoShotTestResult struct {
 	OK     bool   `json:"ok"`
 	Reason string `json:"reason"`
 	Shots  int    `json:"shots"`
 }
 
-// updateLatestShot 记录最近一张截图，只用于状态显示。
-func updateLatestShot(name string) {
+// AutoShotShots 是「已经发了多少张」的计数（/autoshot/test 回包用）。
+func AutoShotShots() int {
+	shotState.Lock()
+	defer shotState.Unlock()
+	return shotState.Shots
+}
+
+// ApplyAutoShotConfig 把新配置写进内存状态：Reset 跟随状态机、刷新快捷键并叫醒后台循环。
+//
+// 这是 /autoshot 的 POST 分支原来那一段持锁动作的收口 —— 路由不再直接摸 shotState。
+func ApplyAutoShotConfig(cfg AutoShotConfig) {
+	shotState.Lock()
+	shotState.Enabled, shotState.Seconds, shotState.Follow = cfg.Enabled, cfg.Seconds, cfg.Follow
+	shotState.Skipped, shotState.Error = "", ""
+	shotState.Unlock()
+	mapstate.DefaultFollow.Reset()
+	RefreshShotKey()
+	// 关掉自动截图时后台循环是 2 秒一拍，这里捅一下让它立刻认新配置。
+	PokeAutoShot()
+}
+
+// UpdateLatestShot 记录最近一张截图，只用于状态显示。
+func UpdateLatestShot(name string) {
 	shotState.Lock()
 	shotState.LastFile = name
 	shotState.Unlock()
 }
+
+// ---- 下面的导出只为根目录的迁移期适配（p2_ux_test.go / p2_ux_test.go 里的内部状态断言）----
+//
+// 这些名字原本是 cleaner.go 的包内函数与匿名全局状态。截图清理的状态机进了子包之后，
+// 根目录那份「退出前落盘」「时钟回拨下不丢新图」的回归用例仍然只该有一条实现路径，
+// 所以把最小的一组观测/复位入口导出，而不是在根目录复制第二份 shotMarks。
+
+// ShotMarksPath 是 shotmarks.json 的落点（程序目录）。
+func ShotMarksPath() string { return shotMarksPath() }
+
+// ResetShotMarksForTest 清掉内存里的标记（含已精确登记的文件名与 dirty 标志）。
+func ResetShotMarksForTest() {
+	shotMarks.Lock()
+	shotMarks.times = nil
+	shotMarks.files = nil
+	shotMarks.loaded = false
+	shotMarks.dirty = false
+	shotMarks.lastSave = time.Time{}
+	shotMarks.Unlock()
+}
+
+// SetShotMarksLoadedForTest 直接把「已经读过磁盘」置位（用例要跳过懒加载时用）。
+func SetShotMarksLoadedForTest(loaded bool) {
+	shotMarks.Lock()
+	shotMarks.loaded = loaded
+	shotMarks.Unlock()
+}
+
+// IsAutoShot 判断某个文件的修改时间是否落在某次自动按键附近（单点查询用）。
+//
+// 注意：这只是「落窗」这一层的判据，单独用它判定归属会被相邻按键的重叠窗口骗到
+// （3 秒/5 秒间隔时窗口首尾相连，整段时间里任何 PNG 都落窗）。真正决定删不删的是
+// shotAutoNames 的碰撞检测。
+func IsAutoShot(mod time.Time) bool { return isAutoShot(mod) }
+
+// AppendShotMark 把 sec 放进已按升序排好的标记列表并保持升序（时钟回拨时做一次插入）。
+func AppendShotMark(times []int64, sec int64, maxLen int) []int64 {
+	return appendShotMark(times, sec, maxLen)
+}
+
+// SortShots 把截图按「旧 → 新」排好（主键是文件名里的游戏时间，不是 mtime）。
+func SortShots(files []mapstate.ShotFile) { sortShots(files) }
+
+// itoa 在子包里只服务 cleaner.go 的「删了 N 张」文案；根目录那份仍是历史实现。
+func itoa(n int) string { return strconv.Itoa(n) }
