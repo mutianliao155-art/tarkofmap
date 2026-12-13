@@ -69,7 +69,7 @@ $env:GOPROXY="https://goproxy.cn,direct"
 | 根目录 `*.json` | 图层与数据：`loot/doors/caches/spawns/switches/transits/weapons/mapinfo/extracts/task-guides/quest-locale/yx-*.json`、`items/keys/tasks/task-points/task-fir/task-unlock/extract-switchneed.json`。多为**磁盘优先、embed 兜底**的可热替换覆盖层，删了会静默退回二进制里的旧数据 |
 | `third_party/go-webview2/` | 本地补丁版 WebView2 绑定（`go.mod` 的 `replace` 指过来，缺了编译不过）；小地图逐像素透明需要它 |
 | `tools/` | Python 数据生成器（点位合并、坐标转换、语音包、攻略图抓取等）与前端契约门禁脚本 `tools/contract_check.py`（`python tools/contract_check.py`，全 PASS 退出 0；改前端后先跑它再出包） |
-| `docs/` | 交接文档（`HANDOFF-项目总览.md`）、按主题的历史根因（`history-*.md`）、每版摘要（`releases/v*.md`）、用户手册（`README.txt`） |
+| `docs/` | 分层交接文档：顶层只留 `HANDOFF-项目总览.md`、`HANDOFF-任务步骤连线.md`、`git-历史断层.md`；`history/` 放按主题的根因与单版踩坑笔记；`reports/` 放一次性清理/调研/验收报告；`releases/v1.x/` 放每版摘要（旧纯文本手册已移到本地归档 `.gitignore` 忽略的 `docs/archive/`，不进仓库） |
 | `.build/` | 本地工具链与缓存（go、git、gocache 等），不进仓库；`.build\gocache` 会长到 GB 级 |
 | `_probe/`、`dev/`、`docs/shots/`、`docs/archive/`、`maps-official/` | 现场排查探针、历史开发草稿、验证截图、历史原件、官方参考底图。**保留在本地磁盘，不入 Git**（见 `.gitignore` 末段） |
 
@@ -77,7 +77,7 @@ $env:GOPROXY="https://goproxy.cn,direct"
 
 `version.go` 的 `appVersion` 是版本的唯一来源（当前 **1.3.13**），由 `build.ps1` 统一同步到
 `versioninfo.json` 与 `rsrc_windows_amd64.syso` 三个落点，**不要手改单个文件**。
-每版改动说明见 `CHANGELOG.md` 索引与 `docs/releases/v*.md`。
+每版改动说明见 `CHANGELOG.md` 索引与 `docs/releases/v1.x/v*.md`。
 
 ## 深入阅读
 

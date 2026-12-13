@@ -22,8 +22,8 @@ maps-official/
 # ── 3. 历史归档 ────────────────────────────────────────────────
 docs/releases/
 docs/archive/
-docs/history-*.md
-docs/v1.*.md
+docs/history/
+docs/reports/
 
 # ── 4. 运行态目录（程序自己读写 / 构建缓存 / 临时工具）────────────
 voice/

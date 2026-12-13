@@ -1,7 +1,7 @@
 # 塔科夫本地地图 · 项目笔记
 
 工作区：`C:\Users\XOS\Desktop\自定义\塔科夫地图`（Go + WebView2 + 静态页面）
-当前版本：**v1.3.12**（`version.go` appVersion / `versioninfo.json` / `rsrc_windows_amd64.syso` 由 `build.ps1` 统一维护，不要手改单个文件）
+当前版本：**v1.3.13**（`version.go` appVersion / `versioninfo.json` / `rsrc_windows_amd64.syso` 由 `build.ps1` 统一维护，不要手改单个文件）
 
 ## 目录（找东西从这里进）
 
@@ -10,23 +10,23 @@
 | 我想找… | 去哪个文件 |
 | --- | --- |
 | **第一次接手 / 给别的 agent 看全局** | `docs/HANDOFF-项目总览.md`（跑起来、代码地图、六个静默坏区、当前状态与欠账） |
-| 小地图窗口/透明/拖动/攻略图卡片的历次改动 | `docs/history-mini-window.md` |
-| 更早的小地图透明化（v1.1.54~v1.1.61） | `docs/v1.1.54-61-mini-history.md` |
-| 任务识别、点位合并、悬停显示、日志交任务 | `docs/history-tasks.md` |
-| 日志增量解析、水线语义、六处静默失败 | `docs/questlog-history.md` |
-| 物品需求、藏身处、FIR 标记 | `docs/history-items.md` |
-| 语音导航 | `docs/voice-nav-history.md` |
-| 手机行动面板（本局 / 任务 / 拿到、抓图 OCR、adb 推面板） | `docs/history-phone-panel.md` |
-| 工作区瘦身、目录清理、黑框干扰 | `docs/history-workspace.md` |
-| 闪窗（cmd 黑框）定位与消除 | `docs/v1.0.9-console-black-frame.md` |
+| 小地图窗口/透明/拖动/攻略图卡片的历次改动 | `docs/history/history-mini-window.md` |
+| 更早的小地图透明化（v1.1.54~v1.1.61） | `docs/history/v1.1.54-61-mini-history.md` |
+| 任务识别、点位合并、悬停显示、日志交任务 | `docs/history/history-tasks.md` |
+| 日志增量解析、水线语义、六处静默失败 | `docs/history/questlog-history.md` |
+| 物品需求、藏身处、FIR 标记 | `docs/history/history-items.md` |
+| 语音导航 | `docs/history/voice-nav-history.md` |
+| 手机行动面板（本局 / 任务 / 拿到、抓图 OCR、adb 推面板） | `docs/history/history-phone-panel.md` |
+| 工作区瘦身、目录清理、黑框干扰 | `docs/history/history-workspace.md` |
+| 闪窗（cmd 黑框）定位与消除 | `docs/history/v1.0.9-console-black-frame.md` |
 | 任务步骤连线交接单（**已全部实现，仅作历史**） | `docs/HANDOFF-任务步骤连线.md` |
-| 底图留白为什么不动它（试过按轴拉满，实测证伪） | `docs/v1.2.62-svg-normalize-abandoned.md` |
-| 官方底图按楼层拆组，为什么要切层、后缀怎么写、覆盖率判据 | `docs/history-maps-official.md` |
+| 底图留白为什么不动它（试过按轴拉满，实测证伪） | `docs/history/v1.2.62-svg-normalize-abandoned.md` |
+| 官方底图按楼层拆组，为什么要切层、后缀怎么写、覆盖率判据 | `docs/history/history-maps-official.md` |
 | 用户可见的版本说明 | `CHANGELOG.md` |
 | **git 历史为什么是断的、能不能补** | `docs/git-历史断层.md`（v1.1.0→v1.2.84 无提交、无源码快照；一版一提交的规矩） |
 | 本次拆分前的完整原件 | `docs/archive/AGENTS-20261203-v1.1.83.md` |
 
-**新版本迭代时**：功能细节写进对应主题的 `docs/history-*.md`（在文件顶部追加一节），
+**新版本迭代时**：功能细节写进 `docs/history/` 下对应的主题文件（在文件顶部追加一节），
 `AGENTS.md` 只在「当前规则真的变了」时才改，且只改规则、不记过程。
 
 ## 构建与部署（唯一正解）
@@ -109,7 +109,7 @@ v1.0.4 修掉的三条**静默丢行**：
   于是同一句话在图上留下**两个圈、两个框**（用户报的「徒步旅行为什么有两个框两个点位」）。
   别改成「同任务只留一份」：幽闭恐惧症我们 4 个点她 1 个、这是什么梗？我们 14 个她 7 个，
   整任务取一份是丢信息。全库实测这类「一方点落进另一方框」的只有 3 处，改完 684 → 682 点。
-- **底图四周的留白不许「拉满」**（v1.2.62 试过、v1.2.63 回滚，详见 `docs/v1.2.62-svg-normalize-abandoned.md`）：
+- **底图四周的留白不许「拉满」**（v1.2.62 试过、v1.2.63 回滚，详见 `docs/history/v1.2.62-svg-normalize-abandoned.md`）：
   底图内容确实没铺满自己的 viewBox（森林 94.29%×98.64%、海关 95.58%×93.06%、储备站 98.25%×90.93%），
   看着像「地形被缩小、点位因此偏移」，但把内容按轴 scale 到铺满之后，**任务区块压在地形上的比例反而下降**
   （海关 98.17%→96.63%、森林 99.94%→98.51%、储备站 100%→98.71%）。区块来自游戏 zone 数据、与底图是两个
@@ -312,8 +312,10 @@ Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
 
 | 东西 | 放哪 | 说明 |
 |---|---|---|
-| 交付/说明文档 | `docs/` | README.txt、交接单、数据核对报告 |
-| 版本摘要 | `docs/releases/v*.md` | 一版一个文件；索引在根目录 `CHANGELOG.md` |
+| 交接入口 | `docs/` 顶层 | 只放 `HANDOFF-项目总览.md`、`HANDOFF-任务步骤连线.md`、`git-历史断层.md` 三份 |
+| 主题历史 / 单版踩坑笔记 | `docs/history/` | `history-*.md`、`questlog-history.md`、`voice-nav-history.md`、`v*.md`（旧手册在本地归档 `docs/archive/README-legacy.txt`，已不进 Git） |
+| 一次性清理/调研/验收报告 | `docs/reports/` | 只读不改 |
+| 版本摘要 | `docs/releases/v1.x/v*.md` | 一版一个文件；索引在根目录 `CHANGELOG.md` |
 | 历史原件 | `docs/archive/` | 拆分前/重写前的完整备份，只读不改 |
 | 现场排查探针 | `_probe/` | 进程快照、闪窗日志、稳定性轮询；已 ignore |
 | 一次性实验脚本 | 别留项目里 | `pt*.py` / `tmp_patch*.py` 这类用完就删 |

@@ -53,7 +53,7 @@ f7a6ed2  2026-11-28 17:18  refactor: 拆 handler 与前端单文件，补 UTF-8 
 
 ### 3. 唯一的「内容级」记录是文档，不是代码
 
-项目自己的三层体系（`CHANGELOG.md` → `docs/releases/v*.md` → `docs/history-*.md`）
+项目自己的三层体系（`CHANGELOG.md` → `docs/releases/v1.x/v*.md` → `docs/history/`）
 记的是**用户诉求、根因、修法、踩坑**，不是 diff。这已经是最有价值的那部分了 ——
 代码可以从当前状态读，而「为什么这么改」只在文档里。
 
@@ -66,7 +66,7 @@ f7a6ed2  2026-11-28 17:18  refactor: 拆 handler 与前端单文件，补 UTF-8 
 | v1.1.0→v1.2.84 的逐版本 diff | **不能** | 无源码快照 |
 | v1.1.0→v1.2.84 的逐版本提交 | **不能** | 同上；伪造提交只会制造假历史 |
 | 版本清单与每版改了什么（文档级） | **已经补完** | `CHANGELOG.md` 索引 55 行覆盖 v1.0.0→v1.2.84（版本号合并成段，如 `v1.2.78-1.2.82`），链接全部有效 |
-| 每版的根因与踩坑 | **已经补完** | `docs/history-*.md` 共 9 个主题文件 |
+| 每版的根因与踩坑 | **已经补完** | `docs/history/` 共 9 个主题文件 |
 | v1.2.85 及以后的分版本历史 | **可以，且已开始** | 从 `5826d3b` 起，每版一个提交 |
 
 ---
@@ -76,7 +76,7 @@ f7a6ed2  2026-11-28 17:18  refactor: 拆 handler 与前端单文件，补 UTF-8 
 **一版一提交**，顺序固定：
 
 1. 改代码 → `build.ps1 -Bump patch` 出包（它自己改 `version.go` / `versioninfo.json` / `.syso`）
-2. 写 `docs/releases/vX.Y.Z.md` + `CHANGELOG.md` 索引加一行（最上面）
+2. 写 `docs/releases/v1.x/vX.Y.Z.md` + `CHANGELOG.md` 索引加一行（最上面）
 3. **同一个提交**里包含：源码 + 版本三件套 + 版本摘要 + 索引行
 4. 提交信息格式：`vX.Y.Z: <一句话>`，正文列关键改动
 
@@ -92,7 +92,7 @@ f7a6ed2  2026-11-28 17:18  refactor: 拆 handler 与前端单文件，补 UTF-8 
 
 只有一种做法是诚实的：**基于文档逐版重放，并明确标注这是重建**。
 
-- 输入：`CHANGELOG.md` 索引 + `docs/releases/v*.md` + `docs/history-*.md` 里每版的「改了什么」
+- 输入：`CHANGELOG.md` 索引 + `docs/releases/v1.x/v*.md` + `docs/history/` 里每版的「改了什么」
 - 输出：一串标注 `[reconstructed]` 的提交
 - **代价**：84 个版本 × 每个版本要重写当时的代码状态，工作量远大于收益，
   且结果一定与真实历史有偏差（文档不会记每一行）
@@ -103,6 +103,6 @@ f7a6ed2  2026-11-28 17:18  refactor: 拆 handler 与前端单文件，补 UTF-8 
 
 ## 六、一句话给后来的 agent
 
-**别花时间找历史。** 想看某版改了什么，去 `docs/releases/` 和 `docs/history-*.md`；
+**别花时间找历史。** 想看某版改了什么，去 `docs/releases/` 和 `docs/history/`；
 想看当前代码怎么工作，读 `AGENTS.md` 和 `docs/HANDOFF-项目总览.md`。
 从 v1.2.85 起，`git log` 是可信的。

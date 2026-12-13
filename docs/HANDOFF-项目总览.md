@@ -1,7 +1,7 @@
 # 交接说明 · 塔科夫本地地图（给接手的 agent）
 
 > 这份是**入口文件**：读完你就能跑起来、知道东西在哪、知道哪些地方一碰就坏。
-> 深一点的规则在 `AGENTS.md`（每轮自动加载），历史根因在 `docs/history-*.md`。
+> 深一点的规则在 `AGENTS.md`（每轮自动加载），历史根因在 `docs/history/`。
 > 事实基线：**2026-12-14 01:34** 出包实测（`.\.build\go\bin\go.exe vet ./...` 无输出、`go test -count=1 ./...` 14 个包全 `ok`、`python tools/contract_check.py` 23 项全 PASS、exe FileVersion 1.3.13、产物 24,360,448 字节、pid 193812、`/app-version` = `{"build":"2026-12-14T01:34","line":"v1.3.13 (2026-12-14T01:34)","name":"塔科夫本地地图","version":"1.3.13"}`）。**当前已出包版本 v1.3.13** —— 本文件写的版本号以已部署的 exe 为准。
 
 ---
@@ -138,13 +138,13 @@ Select-String -Path main.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*
 | L0 | `security` | 1 / 1 | 桌面写操作只许回环（`DesktopOnly*`）、`SafeExternalURL` 只放行 http/https | — |
 | L0 | `assets` | 2 / 1 | 磁盘 JSON 字节/指纹缓存（`Store`）+ 强 ETag/304（`ServeJSONWithETag` / `ETagMatches`） | — |
 | L0 | `ocr` | 1 / 1 | `ocr.ps1` 执行引擎、行/词解析、1.0+2.0 双档合并（`RowsMulti`） | `AGENTS.md` §验证手段 |
-| L1 | `catalog` | 2 / 1 | 物品索引（`ItemInfo` / `ItemIndex` / `BuildItems`）+ 名称·槽位匹配引擎 | `docs/history-phone-panel.md` |
+| L1 | `catalog` | 2 / 1 | 物品索引（`ItemInfo` / `ItemIndex` / `BuildItems`）+ 名称·槽位匹配引擎 | `docs/history/history-phone-panel.md` |
 | L1 | `mapstate` | 7 / 5 | 地图投影、三维判层（`FloorAt` / `FloorSamples`）、战局日志解析、截图坐标解析、跟随状态机、手动选图/选层状态 | `AGENTS.md` §点位渲染契约 |
 | L2 | `peek` | 6 / 2 | 光标取价：截屏 → OCR → 选件 → 结果浮层（`AtCursor` / `Interactive`） | — |
 | L2 | `updater` | 1 / 1 | 从 `json.tarkov.dev` 拉数据重生成 10 个图层 JSON；`PickFloor*` 跳过 `Low==0&&High==0` 占位层 | — |
 | L2 | `automation` | 3 / 2 | 自动截图（键位从 `Control.ini` 读）+ 截图清理（被 HIPS 拦时写 `清理截图.bat`） | `AGENTS.md` §截图清理 |
 | L2 | `quest` | 16 / 15 | 任务域全部：状态持久化、代次/来源账本、日志增量解析、任务界面 OCR 匹配、全扫状态机、截图同步、前置/解锁/FIR/物品需求/藏身处/点位库 | `AGENTS.md` §扫任务链路、§日志交任务、§任务物品 |
-| L3 | `phone` | 11 / 8 | 手机面板判定引擎（`Judge` 是唯一判定源，前端只画）、战利品清单、抓图编排、可捡清单、adb 推送、局域网令牌网关 | `docs/history-phone-panel.md` |
+| L3 | `phone` | 11 / 8 | 手机面板判定引擎（`Judge` 是唯一判定源，前端只画）、战利品清单、抓图编排、可捡清单、adb 推送、局域网令牌网关 | `docs/history/history-phone-panel.md` |
 | L3 | `winos` | 8 / 3 | 主窗口 WebView2、单实例/激活、托盘、小地图窗口、显示器伽马、全局快捷键、心跳指纹、远程串流检测 | `AGENTS.md` §小地图窗口 |
 | L4 | `server` | 8 / 6 | 路由装配层，见上表 | 本节 |
 
@@ -233,7 +233,7 @@ Select-String -Path main.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*
 - **不许跨任务合并**：不同任务挨着是真实地形重叠。
 - **数据图名不能折叠**：`gen_point_merge.py` 的 `MAP_ALIAS` 在生成期把 `factory4_day/night`、`sandbox_high` 折成 `factory/sandbox`，**输出必须用 `OUT_ALIAS` 展开回真实 map id**。否则那三张图一个圆圈都不画（v1.2.41 前静默了整整一版）。
 - **坐标系不许直接 `u = x / floor.width`**：必须走 world 中转（`convert-yx-taskpoints.py` 用 locator 反解 → `maps.json` 标定）。`AGENTS.md` 记录当时 12 张图里 11 张会偏 3%~10%，只有森林碰巧对（两张底图都是 2800×2800）；现在底图已增到 15 张，规则不变。
-- **底图留白不许"拉满"**：v1.2.62 试过、v1.2.63 全量回滚。判据是任务区块压在地形上的覆盖率，拉满后反而下降（海关 98.2%→96.6%）。`docs/v1.2.62-svg-normalize-abandoned.md` 有完整实测。
+- **底图留白不许"拉满"**：v1.2.62 试过、v1.2.63 全量回滚。判据是任务区块压在地形上的覆盖率，拉满后反而下降（海关 98.2%→96.6%）。`docs/history/v1.2.62-svg-normalize-abandoned.md` 有完整实测。
 
 ### 2) 日志语义（改一个字段名就丢一类事件）
 
@@ -310,7 +310,7 @@ Select-String -Path main.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*
 - **⚠️ 历史断层**：v1.1.0 → v1.2.84 的全部工作**只在 `5826d3b` 这一个提交里**，逐版本 diff 不存在、也补不出来
   （`backup/` 只有剥了符号的 exe，磁盘无源码归档，`git fsck` 无悬空 commit）。
   详见 `docs/git-历史断层.md`。**从 v1.2.85 起按「一版一提交」走**，别再攒。
-- 接手第一件事：`git log --oneline` 确认当前基线；改完按 `AGENTS.md` 的三层文档规矩写 `docs/releases/vX.Y.Z.md` + `CHANGELOG.md` 索引，**和代码同一个提交**。
+- 接手第一件事：`git log --oneline` 确认当前基线；改完按 `AGENTS.md` 的三层文档规矩写 `docs/releases/v1.x/vX.Y.Z.md` + `CHANGELOG.md` 索引，**和代码同一个提交**。
 
 ### 已知欠账（不是 bug，是没做完的事）
 
@@ -325,17 +325,18 @@ Select-String -Path main.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*
 | 想看什么 | 去哪 |
 | --- | --- |
 | 当前有效规则（每轮自动加载） | `AGENTS.md`（约 32 KB，顶部有目录表） |
-| 一版改了什么 | `CHANGELOG.md`（索引，覆盖 v1.0.0→v1.3.13）→ `docs/releases/v*.md`（60 个） |
+| 一版改了什么 | `CHANGELOG.md`（索引，覆盖 v1.0.0→v1.3.13）→ `docs/releases/v1.x/v*.md`（60 个） |
 | 前端契约怎么快速核对 | `tools/contract_check.py`（`python tools/contract_check.py`，全 PASS 退出 0） |
 | **git 历史为什么是断的** | `docs/git-历史断层.md`（v1.1.0→v1.2.84 无提交、无源码快照、补不出来；一版一提交的规矩） |
-| 为什么这样改（根因/踩坑） | `docs/history-tasks.md`(58K)、`questlog-history.md`(14K)、`history-mini-window.md`(22K)、`history-phone-panel.md`(32K)、`history-items.md`、`history-maps-official.md`、`voice-nav-history.md`、`v1.1.54-61-mini-history.md` |
-| 证伪过的方案（别再试） | `docs/v1.2.62-svg-normalize-abandoned.md`（底图留白拉满） |
-| 用户可见说明 | `docs/README.txt`（103 KB，1246 行，是**用户手册**不是开发文档） |
+| 为什么这样改（根因/踩坑） | `docs/history/` 下：`history-tasks.md`(58K)、`questlog-history.md`(14K)、`history-mini-window.md`(22K)、`history-phone-panel.md`(32K)、`history-items.md`、`history-maps-official.md`、`voice-nav-history.md`、`v1.1.54-61-mini-history.md` |
+| 证伪过的方案（别再试） | `docs/history/v1.2.62-svg-normalize-abandoned.md`（底图留白拉满） |
+| 一次性清理/调研/验收报告 | `docs/reports/`（只读不改） |
+| 旧用户手册（103 KB，1246 行，已从 Git 移除） | 本地归档 `docs/archive/README-legacy.txt`（`.gitignore` 忽略，不进仓库） |
 | 拆分前的完整原件 | `docs/archive/AGENTS-20261203-v1.1.83.md` |
 
 > **`docs/HANDOFF-任务步骤连线.md` 已过期**：它列的「没做完的三件」（圆圈内改任务首字、连线默认隐藏、连线加箭头）**现在都已实现** ——
 > `web/app.js` 的 `stepNode()` 有 `heads`/`stepLabels` 首字逻辑（撞名升两字再退单字）；`web/app.css` 里 `.s-route`/`.s-arrow` 默认 `opacity:0`，`.lit … .hi` 才亮；
-> `renderDots()` 生成 `polygon.s-arrow`、`placeArrow()` 按 `poiPer()/view.z` 缩放。`docs/releases/v1.0.0.md:30-31` 也把这三条写成了已完成能力。
+> `renderDots()` 生成 `polygon.s-arrow`、`placeArrow()` 按 `poiPer()/view.z` 缩放。`docs/releases/v1.0/v1.0.0.md:30-31` 也把这三条写成了已完成能力。
 
 ---
 
@@ -344,10 +345,10 @@ Select-String -Path main.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*
 1. **改前端必须重新出包**。`web/app.js`/`web/app.css`/`web/index.html`/`web/mini.html`/`web/phone.html` 全是 `//go:embed web/*`，服务端只读 embed。改完不 `.build.ps1` 就等于没改。
 2. **长文件定点 `edit`，禁止 `read → write` 全量回写**。`web/app.js` 4748 行、`web/app-route.js` 1348 行、`mini_window.go` 835 行、`questlog.go` 1161 行、`phone_board.go` 1005 行（`phone.go` 已拆成 7 个文件）——全量回写会截断（历史上把 850 行 md 写成 367 行且无备份）。
 3. **改 `tasks-selected.json` 前先 `Stop-Process TarkovLocalMap`**。常驻进程内存里拿着旧状态，下一拍会覆盖回去。
-4. **别整目录 `gofmt`**。根目录 `.go` 不是全量格式化后的状态，这是既有状态，整目录格式化会造出巨大 diff（`docs/releases/v1.0.0.md` 明写）。
+4. **别整目录 `gofmt`**。根目录 `.go` 不是全量格式化后的状态，这是既有状态，整目录格式化会造出巨大 diff（`docs/releases/v1.0/v1.0.0.md` 明写）。
 5. **新增 embed 文件要同步改 `main.go` 顶部 `//go:embed` 行**，否则编译报错。
 6. **数据文件两种键名**：`yx-markers.json` 里是 `factory`/`sandbox`，程序 id 是 `factory4_day`/`factory4_night`/`sandbox_high`。查表必须走 `poiRowsOf(name, mid)`（带 fallback）——**只在精确键取不到时才回落**，`loot.json` 两种键都有，无条件回落会叠着画两遍。
-7. **写交付物**：功能细节进对应 `docs/history-*.md`（顶部追加一节），`AGENTS.md` 只在「当前规则真的变了」时改，`CHANGELOG.md` 加索引行 + `docs/releases/` 加摘要。
+7. **写交付物**：功能细节进对应 `docs/history/`（顶部追加一节），`AGENTS.md` 只在「当前规则真的变了」时改，`CHANGELOG.md` 加索引行 + `docs/releases/v1.x/` 加摘要。
 
 ---
 
@@ -431,5 +432,5 @@ Select-String -Path main.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*
 ## 十一、这份文档怎么维护
 
 - 事实基线（§七）会过期：**每次接手先重跑一遍验证命令**，把实测值改掉，别把旧数字当结论传下去。
-- 规则变化（不是过程）写进 `AGENTS.md`；过程与根因写进 `docs/history-*.md`；一版一句写进 `CHANGELOG.md` + `docs/releases/v*.md`。
+- 规则变化（不是过程）写进 `AGENTS.md`；过程与根因写进 `docs/history/`；一版一句写进 `CHANGELOG.md` + `docs/releases/v1.x/v*.md`。
 - 本文只写「接手需要知道什么」，不写「这次改了哪几行」——那是 release 摘要的活。
