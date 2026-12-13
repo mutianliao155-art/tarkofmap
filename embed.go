@@ -63,6 +63,16 @@ var layerAssets embed.FS
 //go:embed voice/*.ogg voice/pack.json
 var voiceAssets embed.FS
 
+// ocrScript 是 ocr.ps1 的内容，编译时嵌进 exe（改脚本不用再动 Go 字符串）。
+// 脚本读两个环境变量：OCR_IMAGE 要识别的图片路径、OCR_SCALE 放大倍数。
+//
+// 为什么这条指令在根包而不是 internal/ocr：ocr.ps1 **必须留在仓库根目录**
+// （文档和手工复核命令都写 `.\ocr.ps1`），Go 的 embed 只能嵌自己目录及子目录，
+// 子包 embed 不到父目录。所以正文留在这里，由 ocr_bridge.go 的 init() 注入 internal/ocr。
+//
+//go:embed ocr.ps1
+var ocrScript string
+
 // voiceFSFolder：导航语音片段（tools/gen_voice_pack.py 用本机大肥鱼音色离线合成）。
 // 和图层 JSON 一个思路——程序目录下的 voice/ 优先，改完重生成不用重编译；没有就用内置的。
 //

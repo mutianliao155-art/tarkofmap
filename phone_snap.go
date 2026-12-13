@@ -890,69 +890,9 @@ func phoneSnapCtx(ctx context.Context, folder string) (string, []ocrRow, error) 
 	return newest, rows, nil
 }
 
-// ocrRowsMulti 跑两档缩放并合并。1.0 是主力（2.0 反而会把长行切碎），
-// 但 1.0 会整个吞掉一些格子里的小字（「绳索」），那部分只有 2.0 读得到。
-// 两档都跑再按位置合并，比只跑一档稳。
-//
-// timeout 是**整次抓图的总预算**，两档共享剩余时间：以前两档各自拿满 timeout，
-// 抓一张最坏 2×25s = 50s，手机上就是一直转圈直到自己放弃（抓图失败还找不到原因）。
-// 第二档只有在剩余预算 ≥ ocrMultiMinBudget 时才跑；不够就直接用第一档的结果，
-// 而不是拿一个「反正会超时」的预算再硬跑一遍。
-const ocrMultiMinBudget = 3 * time.Second
-
-func ocrRowsMulti(path string, timeout time.Duration) ([]ocrRow, error) {
-	deadline := time.Now().Add(timeout)
-	rows, err := ocrRows(path, timeout, 1)
-	if err != nil {
-		// 1.0 整个失败（脚本报错 / 图打不开）才值得换 2.0 再试一次。
-		if left := time.Until(deadline); left >= ocrMultiMinBudget {
-			return ocrRows(path, left, 2)
-		}
-		return nil, err
-	}
-	if left := time.Until(deadline); left >= ocrMultiMinBudget {
-		if rows2, err2 := ocrRows(path, left, 2); err2 == nil && len(rows2) > 0 {
-			return mergeOCRRowScales(rows, rows2), nil
-		}
-	}
-	return rows, nil
-}
-
 type errPhoneSnap string
 
 func (e errPhoneSnap) Error() string { return string(e) }
-
-// mergeOCRRowScales 合并两个缩放档位的 OCR 结果。
-// 同一位置（±24px）认出的文本，取字数多的那一条 —— 「6L2ø」和「6L23」同时存在时保留后者；
-// 位置不同的全留，因为 2.0 档确实能读到 1.0 档漏掉的格子（「绳索」只在 2.0 出现）。
-func mergeOCRRowScales(a, b []ocrRow) []ocrRow {
-	out := make([]ocrRow, 0, len(a)+len(b))
-	out = append(out, a...)
-	for _, r := range b {
-		dup := -1
-		for i, o := range out {
-			dx, dy := o.X-r.X, o.Y-r.Y
-			if dx < 0 {
-				dx = -dx
-			}
-			if dy < 0 {
-				dy = -dy
-			}
-			if dx <= 24 && dy <= 24 {
-				dup = i
-				break
-			}
-		}
-		if dup < 0 {
-			out = append(out, r)
-			continue
-		}
-		if runeLen(normPhoneName(r.Text)) > runeLen(normPhoneName(out[dup].Text)) {
-			out[dup] = r
-		}
-	}
-	return out
-}
 
 // phoneSeen 记「这一局已经记过账的物品键」（ID+Name），与 phone-loot.json 的
 // 400 条滑动窗口解耦。

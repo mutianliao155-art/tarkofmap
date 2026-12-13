@@ -302,8 +302,8 @@ func TestSourceStampReusesFileCache(t *testing.T) {
 	if got := sourceStamp(data); got != want {
 		t.Fatalf("sourceStamp 复用缓存后结果不对：%q vs %q", got, want)
 	}
-	// 只读检查走 assetStore.cachedStamp，不再直接摸匿名全局 fileCache 的字段。
-	if stamp, okEnt := defaultAssetStore.cachedStamp(path); !okEnt || stamp != want {
+	// 只读检查走 assetStore.CachedStamp，不再直接摸匿名全局 fileCache 的字段。
+	if stamp, okEnt := defaultAssetStore.CachedStamp(path); !okEnt || stamp != want {
 		t.Fatalf("assetStore 没存下指纹：ok=%v stamp=%q want=%q", okEnt, stamp, want)
 	}
 
