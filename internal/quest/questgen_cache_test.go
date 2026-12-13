@@ -1,4 +1,4 @@
-package main
+package quest
 
 // questGenCheck 的登录记录缓存（P1-A2）：它每 3 秒被 /quest-events 轮询踩一次，
 // 以前每次都 os.ReadFile 最近两个会话目录的 output 日志（实测常驻 6.7 MB/s 读盘）。
@@ -24,11 +24,11 @@ func profileLoginLine(at, profile string) string {
 		profile + " AccountId:7492594\n"
 }
 
+// resetProfileLoginCacheForTest 清缓存：走本包的导出入口 ResetQuestGenCache，
+// 不在测试里另写一份「直接摸包级变量」的复位逻辑。
 func resetProfileLoginCacheForTest(t *testing.T) {
 	t.Helper()
-	profileLoginCache.Lock()
-	profileLoginCache.stamp, profileLoginCache.at, profileLoginCache.samples = "", time.Time{}, nil
-	profileLoginCache.Unlock()
+	ResetQuestGenCache()
 }
 
 // writeLoginLog 造一个会话目录 + 一份 output 日志，返回日志路径。

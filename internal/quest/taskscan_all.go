@@ -1,43 +1,40 @@
-package main
-
-import (
-	"fmt"
-	"path/filepath"
-	"sort"
-	"sync"
-	"time"
-)
+package quest
 
 // 全扫任务：让程序自己「截图 → 滚轮下翻 → 再截图」，把任务列表一页一页扫完。
 // 起因：任务列表一屏只放得下 6-7 条，几十个任务要手动截十几张图，太累。
 // 前提：游戏窗口在前台，鼠标停要任务列表上（滚轮事件发给光标下面的窗口）；
 // 点按钮后有几秒时间切回游戏，中途窗口跑到后台会先等它回来，等不到才中断。
+//
+// 迁移说明（T09b）：本文件原在根目录 taskscan_all.go。滚轮事件不再借根目录 winui.go 的
+// user32 包级变量，改为平台文件 wheel_windows.go / wheel_other.go 自己声明
+// （子包对根目录零依赖）；截图与前台检测直接调 internal/automation 的导出函数。
 
-const (
-	mouseeventfWheel = 0x0800
-	wheelNotch       = 120
-	allScanMaxPages  = 40
+import (
+	"fmt"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"sync"
+	"time"
+
+	"tarkovmap/internal/automation"
+	"tarkovmap/internal/mapstate"
 )
 
-var procMouseEvent = user32.NewProc("mouse_event")
+const (
+	wheelNotch      = 120
+	allScanMaxPages = 40
+)
 
-// scrollWheel 滚动滚轮：正数向上、负数向下，一格 = 120。
-func scrollWheel(notches int) {
-	if notches == 0 {
-		return
-	}
-	delta := int32(notches * wheelNotch)
-	procMouseEvent.Call(mouseeventfWheel, 0, 0, uintptr(uint32(delta)), 0)
-}
-
-type allScanState struct {
+// AllScanState 是一次全扫的进度状态（防重入 + 给前端轮询的快照）。
+type AllScanState struct {
 	mu      sync.Mutex
 	running bool
 	phase   string
 	page    int
 	shots   int
 	files   []string
-	matches map[string]scanMatch
+	matches map[string]ScanMatch
 	unknown int
 	// unknowns 留下没对上的原始行（最多 unknownKeep 条）。只报个数的话，
 	// 「丢了一条真任务」和「一堆筛选标签噪声」在界面上长得一模一样，没法判断。
@@ -48,22 +45,24 @@ type allScanState struct {
 // unknownKeep 是保留的原始没对上行的上限，防止整屏噪声把响应撑大。
 const unknownKeep = 120
 
-type allScanReply struct {
+// AllScanReply 是 /scan-tasks-all 的响应形状（字段名与迁移前逐字一致）。
+type AllScanReply struct {
 	Running  bool        `json:"running"`
 	Phase    string      `json:"phase"`
 	Page     int         `json:"page"`
 	Shots    int         `json:"shots"`
 	Files    []string    `json:"files"`
-	Matches  []scanMatch `json:"matches"`
+	Matches  []ScanMatch `json:"matches"`
 	Unknown  int         `json:"unknown"`
 	Unknowns []string    `json:"unknowns"`
 	Error    string      `json:"error"`
 }
 
-var allScan = &allScanState{matches: map[string]scanMatch{}}
+// AllScan 是包级单例（原根目录的 allScan）。
+var AllScan = &AllScanState{matches: map[string]ScanMatch{}}
 
-// start 抢占一次全扫；已经在跑就返回 false。
-func (s *allScanState) start(phase string) bool {
+// Start 抢占一次全扫；已经在跑就返回 false。
+func (s *AllScanState) Start(phase string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.running {
@@ -74,26 +73,27 @@ func (s *allScanState) start(phase string) bool {
 	s.page = 0
 	s.shots = 0
 	s.files = nil
-	s.matches = map[string]scanMatch{}
+	s.matches = map[string]ScanMatch{}
 	s.unknown = 0
 	s.unknowns = nil
 	s.err = ""
 	return true
 }
 
-func (s *allScanState) isRunning() bool {
+// IsRunning 报告全扫是否在跑（/scan-tasks 的 409 与 automation 的自动截图闸门都读它）。
+func (s *AllScanState) IsRunning() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.running
 }
 
-func (s *allScanState) setPhase(phase string) {
+func (s *AllScanState) setPhase(phase string) {
 	s.mu.Lock()
 	s.phase = phase
 	s.mu.Unlock()
 }
 
-func (s *allScanState) addShot(name string, page int) {
+func (s *AllScanState) addShot(name string, page int) {
 	s.mu.Lock()
 	s.shots++
 	s.page = page
@@ -102,7 +102,7 @@ func (s *allScanState) addShot(name string, page int) {
 }
 
 // addMatch 合并一条命中，返回是不是第一次见到这个任务。
-func (s *allScanState) addMatch(m scanMatch) bool {
+func (s *AllScanState) addMatch(m ScanMatch) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if old, ok := s.matches[m.Name]; ok {
@@ -119,14 +119,14 @@ func (s *allScanState) addMatch(m scanMatch) bool {
 	return true
 }
 
-func (s *allScanState) addUnknown(n int) {
+func (s *AllScanState) addUnknown(n int) {
 	s.mu.Lock()
 	s.unknown += n
 	s.mu.Unlock()
 }
 
 // addUnknownRows 记下没对上的原始行（去重、封顶 unknownKeep）。
-func (s *allScanState) addUnknownRows(rows []string) {
+func (s *AllScanState) addUnknownRows(rows []string) {
 	if len(rows) == 0 {
 		return
 	}
@@ -145,7 +145,7 @@ func (s *allScanState) addUnknownRows(rows []string) {
 	}
 }
 
-func (s *allScanState) finish(errText string) {
+func (s *AllScanState) finish(errText string) {
 	s.mu.Lock()
 	s.running = false
 	s.err = errText
@@ -155,7 +155,8 @@ func (s *allScanState) finish(errText string) {
 	s.mu.Unlock()
 }
 
-func (s *allScanState) snapshot() allScanReply {
+// Snapshot 取一份当前进度快照（深拷贝，调用方拿到后不会再被写者改）。
+func (s *AllScanState) Snapshot() AllScanReply {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	names := make([]string, 0, len(s.matches))
@@ -163,12 +164,12 @@ func (s *allScanState) snapshot() allScanReply {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	out := make([]scanMatch, 0, len(names))
+	out := make([]ScanMatch, 0, len(names))
 	for _, name := range names {
 		out = append(out, s.matches[name])
 	}
 	files := append([]string(nil), s.files...)
-	return allScanReply{
+	return AllScanReply{
 		Running:  s.running,
 		Phase:    s.phase,
 		Page:     s.page,
@@ -197,19 +198,32 @@ func waitNewShot(folder string, seen map[string]bool, d time.Duration) string {
 func waitForeground(d time.Duration) bool {
 	deadline := time.Now().Add(d)
 	for time.Now().Before(deadline) {
-		if foregroundTarkov() {
+		if automation.ForegroundTarkov() {
 			return true
 		}
 		time.Sleep(300 * time.Millisecond)
 	}
-	return foregroundTarkov()
+	return automation.ForegroundTarkov()
 }
 
-// runAllTaskScan 是全扫的后台循环。
-func runAllTaskScan(folder, dir string) {
-	names := taskNames(dir)
+// itoa 是包内十进制整数拼接（分层铁律：不能借根目录的 itoa，统一走标准库）。
+func itoa(n int) string { return strconv.Itoa(n) }
+
+// newestShotFile 取截图目录里最新的一张 PNG（按「旧 → 新」排序后取最后一个）。
+// 原实现走根目录 mapstate_bridge.go 的薄转发（内部就是 automation.ListShotFiles）。
+func newestShotFile(dir string) (mapstate.ShotFile, bool) {
+	files, err := automation.ListShotFiles(dir)
+	if err != nil || len(files) == 0 {
+		return mapstate.ShotFile{}, false
+	}
+	return files[len(files)-1], true
+}
+
+// RunAllTaskScan 是全扫的后台循环。
+func RunAllTaskScan(folder, dir string) {
+	names := TaskNames(dir)
 	seen := map[string]bool{}
-	if files, err := listShotFiles(folder); err == nil {
+	if files, err := automation.ListShotFiles(folder); err == nil {
 		for _, f := range files {
 			seen[f.Name] = true
 		}
@@ -217,9 +231,9 @@ func runAllTaskScan(folder, dir string) {
 
 	// 给玩家时间点完按钮切回游戏。
 	time.Sleep(4 * time.Second)
-	allScan.setPhase("等游戏窗口到前台")
+	AllScan.setPhase("等游戏窗口到前台")
 	if !waitForeground(35 * time.Second) {
-		allScan.finish("游戏窗口不在前台：点完按钮要把游戏切到前台再等")
+		AllScan.finish("游戏窗口不在前台：点完按钮要把游戏切到前台再等")
 		return
 	}
 
@@ -230,34 +244,34 @@ func runAllTaskScan(folder, dir string) {
 	prevSet := map[string]bool{}
 	noMove := 0
 	for page := 1; page <= allScanMaxPages; page++ {
-		allScan.setPhase(fmt.Sprintf("第 %d 页：截图", page))
-		pressShotKey()
-		markAutoShot(time.Now()) // 记成程序自己拍的，清理时按保留策略删，不占满硬盘
+		AllScan.setPhase(fmt.Sprintf("第 %d 页：截图", page))
+		automation.PressShotKey()
+		automation.MarkAutoShot(time.Now()) // 记成程序自己拍的，清理时按保留策略删，不占满硬盘
 		name := waitNewShot(folder, seen, 8*time.Second)
 		if name == "" {
-			allScan.finish("按了截图键但没等到新截图：游戏里的截图键是不是改了？")
+			AllScan.finish("按了截图键但没等到新截图：游戏里的截图键是不是改了？")
 			return
 		}
 		// 已经拿到确认的新文件名，精确登记归属：清理时不必再靠时间窗盲猜。
-		// 时间戳标记 markAutoShot 只作为历史兼容的兜底，不再承担判定职责。
-		markAutoShotFile(name)
+		// 时间戳标记 MarkAutoShot 只作为历史兼容的兜底，不再承担判定职责。
+		automation.MarkAutoShotFile(name)
 		seen[name] = true
-		allScan.addShot(name, page)
+		AllScan.addShot(name, page)
 
-		allScan.setPhase(fmt.Sprintf("第 %d 页：识别中", page))
-		matches, unknown, _, err := scanShot(filepath.Join(folder, name), names, 25*time.Second)
+		AllScan.setPhase(fmt.Sprintf("第 %d 页：识别中", page))
+		matches, unknown, _, err := ScanShot(filepath.Join(folder, name), names, 25*time.Second)
 		if err != nil {
-			allScan.finish("第 " + itoa(page) + " 页识别失败：" + err.Error())
+			AllScan.finish("第 " + itoa(page) + " 页识别失败：" + err.Error())
 			return
 		}
 		added := 0
 		for _, m := range matches {
-			if allScan.addMatch(m) {
+			if AllScan.addMatch(m) {
 				added++
 			}
 		}
-		allScan.addUnknown(len(unknown))
-		allScan.addUnknownRows(unknown)
+		AllScan.addUnknown(len(unknown))
+		AllScan.addUnknownRows(unknown)
 
 		cur := map[string]bool{}
 		for _, m := range matches {
@@ -269,10 +283,10 @@ func runAllTaskScan(folder, dir string) {
 		if page > 1 && len(cur) > 0 && sameNameSet(cur, prevSet) {
 			noMove++
 			if noMove >= 2 {
-				allScan.finish("翻页没反应：把鼠标停到游戏里任务列表那一列上再点「全扫」")
+				AllScan.finish("翻页没反应：把鼠标停到游戏里任务列表那一列上再点「全扫」")
 				return
 			}
-			allScan.setPhase(fmt.Sprintf("第 %d 页没翻动，重试", page))
+			AllScan.setPhase(fmt.Sprintf("第 %d 页没翻动，重试", page))
 			scrollWheel(-step)
 			down += step
 			time.Sleep(700 * time.Millisecond)
@@ -295,18 +309,18 @@ func runAllTaskScan(folder, dir string) {
 		scrollWheel(-step)
 		down += step
 		time.Sleep(700 * time.Millisecond)
-		allScan.setPhase(fmt.Sprintf("第 %d 页：往下翻", page))
-		if !foregroundTarkov() && !waitForeground(30*time.Second) {
-			allScan.finish("扫到一半游戏窗口跑到后台了，先停下")
+		AllScan.setPhase(fmt.Sprintf("第 %d 页：往下翻", page))
+		if !automation.ForegroundTarkov() && !waitForeground(30*time.Second) {
+			AllScan.finish("扫到一半游戏窗口跑到后台了，先停下")
 			return
 		}
 	}
 
 	// 把列表滚回顶部，别把玩家停在中间。
-	if down > 0 && foregroundTarkov() {
+	if down > 0 && automation.ForegroundTarkov() {
 		scrollWheel(down)
 	}
-	allScan.finish("")
+	AllScan.finish("")
 }
 
 // sameNameSet 两页认出的是不是同一批任务：用来判断滚轮到底把这页翻动了没有。

@@ -1,6 +1,9 @@
-package main
+package quest
 
-// 任务进度的「代次」（prestige）与「来源」（source）。
+// questgen.go —— 任务进度的「代次」（prestige）与「来源」（source）账本。
+//
+// 迁移说明（T09b）：本文件原在根目录 questgen.go，语义一字未改，只把标识符导出、
+// 目录来源换成 AppDir()。
 //
 // 为什么要有这层：日志里记的是「历史上这一刻交过这个任务」，但它不告诉你是第几代交的。
 // 玩家一转生，同一份日志里 0 转时代交掉的几百个任务，会被下一次补历史原样带进新的进度里，
@@ -29,23 +32,23 @@ import (
 	"time"
 )
 
-// 来源常量。文件里存短串，屏幕上另有一份中文说法（sourceLabel）。
+// 来源常量。文件里存短串，屏幕上另有一份中文说法（SourceLabel）。
 const (
-	srcManual = "manual" // 用户在网页/手机上手点
-	srcShot   = "shot"   // 截图 OCR 认出来的
-	srcLog    = "log"    // 游戏日志里的交任务记录同步进来的
-	srcPrereq = "prereq" // 前置链推理出来的（做了后面的，前面的必然已做）
+	SrcManual = "manual" // 用户在网页/手机上手点
+	SrcShot   = "shot"   // 截图 OCR 认出来的
+	SrcLog    = "log"    // 游戏日志里的交任务记录同步进来的
+	SrcPrereq = "prereq" // 前置链推理出来的（做了后面的，前面的必然已做）
 )
 
-// genUnknown 表示「这个 id 是哪一代的说不清」：启用代次之前写进文件的数据都归这里。
+// GenUnknown 表示「这个 id 是哪一代的说不清」：启用代次之前写进文件的数据都归这里。
 // 清理旧代时不碰它 —— 拿不准就不删，宁可多留一条，也不能把真实进度抹掉。
-const genUnknown = -1
+const GenUnknown = -1
 
-// genTimeLayout 是 cutoff 的格式，和日志里的时间前缀一致，可以直接字符串比大小。
-const genTimeLayout = "2006-01-02 15:04:05"
+// GenTimeLayout 是 cutoff 的格式，和日志里的时间前缀一致，可以直接字符串比大小。
+const GenTimeLayout = "2006-01-02 15:04:05"
 
-// questGenState 存 tasks-selected.json 同级的小文件里的代次信息。
-type questGenState struct {
+// QuestGenState 存 tasks-selected.json 同级的小文件里的代次信息。
+type QuestGenState struct {
 	Profile string `json:"profile,omitempty"` // 当前档案 id（日志里 PrepareSelectedProfileLocally 的 ProfileId）
 	Gen     int    `json:"gen"`               // 当前第几代，0 = 还没转生
 	Cutoff  string `json:"cutoff,omitempty"`  // 这个时刻之前的日志结论算旧代
@@ -54,22 +57,24 @@ type questGenState struct {
 const questGenFile = "quest-gen.json"
 
 func questGenStatePath() string {
-	return filepath.Join(exeFolder, questGenFile)
+	return filepath.Join(AppDir(), questGenFile)
 }
 
-func loadQuestGenState() questGenState {
-	st := questGenState{Gen: 0}
+// LoadQuestGenState 读代次账本；读不到/坏文件一律按「0 代、没有截止点」处理。
+func LoadQuestGenState() QuestGenState {
+	st := QuestGenState{Gen: 0}
 	raw, err := os.ReadFile(questGenStatePath())
 	if err != nil {
 		return st
 	}
 	if err := json.Unmarshal(raw, &st); err != nil {
-		return questGenState{Gen: 0}
+		return QuestGenState{Gen: 0}
 	}
 	return st
 }
 
-func saveQuestGenState(st questGenState) error {
+// SaveQuestGenState 原子写代次账本（临时名 + rename）。
+func SaveQuestGenState(st QuestGenState) error {
 	body, err := json.MarshalIndent(st, "", "  ")
 	if err != nil {
 		return err
@@ -86,16 +91,16 @@ func saveQuestGenState(st questGenState) error {
 	return nil
 }
 
-// sourceLabel 把来源短串翻成人话，给网页上的标签用。
-func sourceLabel(src string) string {
+// SourceLabel 把来源短串翻成人话，给网页上的标签用。
+func SourceLabel(src string) string {
 	switch src {
-	case srcManual:
+	case SrcManual:
 		return "手动"
-	case srcShot:
+	case SrcShot:
 		return "截图"
-	case srcLog:
+	case SrcLog:
 		return "日志"
-	case srcPrereq:
+	case SrcPrereq:
 		return "前置推理"
 	}
 	return ""
@@ -202,7 +207,7 @@ func scanProfileLoginsLarge(path string) []profileSample {
 
 // profileLoginCache 缓存 scanProfileLogins 的结果。
 //
-// 为什么必须缓存：questGenCheck 启动时调一次、之后每次 /quest-events 轮询（3 秒一次）都调，
+// 为什么必须缓存：QuestGenCheck 启动时调一次、之后每次 /quest-events 轮询（3 秒一次）都调，
 // 而它一进来就读最近两个会话目录的 output 日志。实测常驻 6.7 MB/s 的读盘，
 // 一局游戏下来几百 MB 白读。登录行只在会话启动那一刻写一次，
 // 所以「文件路径 + 大小 + mtime」没变 = 结论没变，直接复用。
@@ -235,7 +240,7 @@ func profileLoginStamp(paths []string) string {
 	return b.String()
 }
 
-// scanProfileLoginsCached 是 questGenCheck 用的入口：指纹没变、时间窗内就不碰磁盘。
+// scanProfileLoginsCached 是 QuestGenCheck 用的入口：指纹没变、时间窗内就不碰磁盘。
 func scanProfileLoginsCached(paths []string) []profileSample {
 	stamp := profileLoginStamp(paths)
 	profileLoginCache.Lock()
@@ -265,7 +270,7 @@ type questGenPlan struct {
 	Gen     int    // 当前代
 	Cutoff  string // 只把这个时刻之后的日志算成本代（""=不限）
 	Reason  string // 给日志和网页看的一句话
-	State   questGenState
+	State   QuestGenState
 }
 
 // planQuestGen 决定这一轮要不要抬 cutoff（以及抬到哪）。
@@ -275,7 +280,7 @@ type questGenPlan struct {
 //     读不到就打现在。这样老日志（含 0 转时代那批）不会被当成当前代的结论。
 //   - 档案 id 变了 → 换档（reset）：抬到最近一次登录。
 //   - 其它情况什么都不做，返回 Action=""。
-func planQuestGen(st questGenState, samples []profileSample, now time.Time) questGenPlan {
+func planQuestGen(st QuestGenState, samples []profileSample, now time.Time) questGenPlan {
 	plan := questGenPlan{State: st}
 	latestProfile, latestAt := "", ""
 	for _, s := range samples {
@@ -295,7 +300,7 @@ func planQuestGen(st questGenState, samples []profileSample, now time.Time) ques
 	// 但这会把升级前的日志全判成旧代 —— 只有连档案都没记过时才敢这么做。
 	stamp := latestAt
 	if stamp == "" && st.Profile == "" {
-		stamp = now.Format(genTimeLayout)
+		stamp = now.Format(GenTimeLayout)
 	}
 
 	floor := stamp
@@ -304,14 +309,14 @@ func planQuestGen(st questGenState, samples []profileSample, now time.Time) ques
 		plan.Action = "upgrade"
 		plan.Cutoff = floor
 		plan.Reason = "首次启用代次记录"
-		plan.State = questGenState{Profile: plan.Profile, Gen: st.Gen, Cutoff: plan.Cutoff}
+		plan.State = QuestGenState{Profile: plan.Profile, Gen: st.Gen, Cutoff: plan.Cutoff}
 		return plan
 	}
 	if latestProfile != "" && st.Profile != "" && latestProfile != st.Profile {
 		plan.Action = "reset"
 		plan.Cutoff = floor
 		plan.Reason = "换成了另一个档案"
-		plan.State = questGenState{Profile: latestProfile, Gen: st.Gen, Cutoff: plan.Cutoff}
+		plan.State = QuestGenState{Profile: latestProfile, Gen: st.Gen, Cutoff: plan.Cutoff}
 		return plan
 	}
 	if st.Profile == "" && latestProfile != "" {
@@ -319,14 +324,14 @@ func planQuestGen(st questGenState, samples []profileSample, now time.Time) ques
 		plan.Action = "profile"
 		plan.Cutoff = st.Cutoff
 		plan.Reason = "补记当前档案"
-		plan.State = questGenState{Profile: latestProfile, Gen: st.Gen, Cutoff: st.Cutoff}
+		plan.State = QuestGenState{Profile: latestProfile, Gen: st.Gen, Cutoff: st.Cutoff}
 		return plan
 	}
 	// 换过的档案 / 别的代次：只要还挂着 cutoff，就再对一次账。
 	// 这里不能只看 Action —— 上次摘了一半就崩、或者账本里还有没标代的旧条目，
 	// 都得靠每轮重扫补掉；dropStaleGen 是幂等的，没有可摘的就什么都不做。
 	//
-	// 返回值只反映「截止点 / 档案 / 代次」要不要落盘；清理本身由 questGenCheck 每轮做。
+	// 返回值只反映「截止点 / 档案 / 代次」要不要落盘；清理本身由 QuestGenCheck 每轮做。
 	if st.Cutoff != "" && plan.State.Cutoff == st.Cutoff && genChanged == false &&
 		plan.State.Profile == st.Profile {
 		plan.Action = "sweep"
@@ -337,9 +342,9 @@ func planQuestGen(st questGenState, samples []profileSample, now time.Time) ques
 }
 
 // currentGenOf 取「当前代次」的兜底实现：dropStaleGen 是纯函数，不带外部状态，
-// 所以按 questGenState 读一次（读失败就是 0 代）。
-func currentGenOf(*taskState) int {
-	return questCurrentGen()
+// 所以按 QuestGenState 读一次（读失败就是 0 代）。
+func currentGenOf(*TaskState) int {
+	return QuestCurrentGen()
 }
 
 // dropStaleGen 把「由日志/前置推理写进来、且属于旧代」的条目从进度里摘掉。
@@ -347,7 +352,7 @@ func currentGenOf(*taskState) int {
 // gen 缺失（变启用代次之前的数据）也保留：拿不准就不删。
 //
 // 返回被摘掉的 id（已完成 + 进行中），给日志和网页提示用。
-func dropStaleGen(state *taskState, cutoff string) []string {
+func dropStaleGen(state *TaskState, cutoff string) []string {
 	if state == nil || cutoff == "" {
 		return nil
 	}
@@ -355,11 +360,11 @@ func dropStaleGen(state *taskState, cutoff string) []string {
 		// 代次号只用来区分「说不清」（-1）和「明确属于某代」；真正决定新旧的是下面那个
 		// 写入时刻 at —— cutoff 一抬（换档 / 转生）它立刻过期，不需要有人去改代次号。
 		switch state.Sources[id] {
-		case srcLog, srcPrereq:
+		case SrcLog, SrcPrereq:
 		default:
 			return false
 		}
-		if g, ok := state.Gens[id]; ok && g != genUnknown {
+		if g, ok := state.Gens[id]; ok && g != GenUnknown {
 			// 有明确代次号：比当前代旧就摘（-1 之外的整数才算数）。
 			// **但 cutoff 已经抬到写入时刻之后时，这条也过期了** —— 换档/转生就是这么工作的，
 			// 而代次号只有玩家手动「升一代」才会变，不能只靠它。
@@ -405,32 +410,32 @@ func dropStaleGen(state *taskState, cutoff string) []string {
 	return dropped
 }
 
-// markSource 记一条「这个 id 是谁写进来的、属于哪一代、什么时候」。
+// MarkSource 记一条「这个 id 是谁写进来的、属于哪一代、什么时候」。
 //
 // 优先级：manual / shot（玩家自己确认的）> log / prereq（自动推的）> 空（老数据，说不清）。
 // 已经在文件里的手动/截图标记永远不会被日志覆盖 —— 玩家点过的就是点过了。
 //
 // 「老数据保持来源不明」这条只管 **zip 起来的回填**（见 backfillSource）：
-// 日志同步这一刻写进去的结论，当前代次是明确的，必须敢标 srcLog，
+// 日志同步这一刻写进去的结论，当前代次是明确的，必须敢标 SrcLog，
 // 否则转生以后它和手动勾的混在一起，永远分不出来。
-func markSource(state *taskState, id, src, gen string) {
+func MarkSource(state *TaskState, id, src, gen string) {
 	markSourceBackfill(state, id, src, gen, false)
 }
 
 // backfillSource 给「来源账本上线之前就存在」的条目补分类：只改说不清的那些。
-func backfillSource(state *taskState, id, src, gen string) {
+func backfillSource(state *TaskState, id, src, gen string) {
 	markSourceBackfill(state, id, src, gen, true)
 }
 
 // markSourceForce 是日志同步专用的：它读到的是「此刻这一条」，来源不容置疑，
-// 所以直接覆盖成 srcLog（只保留 manual：玩家自己的勾永不降级）。
-// 用 markSource 的话，老数据（sources 里还是空）会被当成「来源不明」跳过，
+// 所以直接覆盖成 SrcLog（只保留 manual：玩家自己的勾永不降级）。
+// 用 MarkSource 的话，老数据（sources 里还是空）会被当成「来源不明」跳过，
 // 结果每交一个老任务都留不下账，转生后清不干净。
-func markSourceForce(state *taskState, id, src, gen string) {
+func markSourceForce(state *TaskState, id, src, gen string) {
 	if state == nil || id == "" {
 		return
 	}
-	if state.Sources[id] == srcManual || state.Sources[id] == srcShot {
+	if state.Sources[id] == SrcManual || state.Sources[id] == SrcShot {
 		return
 	}
 	if state.Sources == nil {
@@ -449,7 +454,7 @@ func markSourceForce(state *taskState, id, src, gen string) {
 	}
 }
 
-func markSourceBackfill(state *taskState, id, src, gen string, backfill bool) {
+func markSourceBackfill(state *TaskState, id, src, gen string, backfill bool) {
 	if state == nil || id == "" {
 		return
 	}
@@ -464,7 +469,7 @@ func markSourceBackfill(state *taskState, id, src, gen string, backfill bool) {
 	}
 	prev := state.Sources[id]
 	switch {
-	case prev == srcManual || prev == srcShot:
+	case prev == SrcManual || prev == SrcShot:
 		// 玩家自己确认过的来源更权威，不降级。
 		return
 	case prev == src && !backfill:
@@ -473,17 +478,17 @@ func markSourceBackfill(state *taskState, id, src, gen string, backfill bool) {
 	case backfill && prev != "":
 		// 回填只补「还空着」的，已经有来源的（比如日志写进来的）不动。
 		return
-	case prev == "" && (src == srcLog || src == srcPrereq):
+	case prev == "" && (src == SrcLog || src == SrcPrereq):
 		if backfill && prev == "" && state.Sources[id] != "" {
 			return
 		}
 	}
 	state.Sources[id] = src
 	g, ok := state.Gens[id]
-	if !ok || g == genUnknown {
+	if !ok || g == GenUnknown {
 		state.Gens[id] = parseGen(gen)
 	}
-	if state.At[id] == "" || !backfill && state.Sources[id] == src && g == genUnknown {
+	if state.At[id] == "" || !backfill && state.Sources[id] == src && g == GenUnknown {
 		state.At[id] = gen
 	}
 }
@@ -491,16 +496,16 @@ func markSourceBackfill(state *taskState, id, src, gen string, backfill bool) {
 // parseGen 从 "0" / "1" 这种字符串取代次；取不到按「说不清」处理。
 func parseGen(s string) int {
 	if s == "" {
-		return genUnknown
+		return GenUnknown
 	}
 	n := 0
 	for _, r := range s {
 		if r < '0' || r > '9' {
-			return genUnknown
+			return GenUnknown
 		}
 		n = n*10 + int(r-'0')
 		if n > 99 {
-			return genUnknown
+			return GenUnknown
 		}
 	}
 	return n

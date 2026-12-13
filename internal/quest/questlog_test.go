@@ -1,4 +1,4 @@
-package main
+package quest
 
 // 任务日志同步的测试：用真实日志回放，断言「交任务能被认出来、奖励能翻成中文名」。
 // 真实日志不在仓库里，靠 TARKOV_LOGS 指定；没设就跳过（和 taskscan_live_test.go 一个套路）。
@@ -100,7 +100,7 @@ func TestQuestLogFilesFindsOutput(t *testing.T) {
 }
 
 func TestDedupeQuestEvents(t *testing.T) {
-	in := []questEvent{
+	in := []QuestEvent{
 		{ID: "a", Kind: questDone},
 		{ID: "a", Kind: questDone, Time: "later"},
 		{ID: "a", Kind: questFail},
@@ -155,7 +155,7 @@ func TestQuestTailMatchesFullScan(t *testing.T) {
 	files := questLogFiles(root)
 	full := dedupeQuestEvents(scanQuestLogsLimit(root, len(files)))
 	questTail.path, questTail.offset, questTail.rest = "", 0, ""
-	var inc []questEvent
+	var inc []QuestEvent
 	// 只比最新一个会话目录：那是轮询真正盯的文件，更早的会话目录本来就不该被翻出来。
 	for _, path := range files {
 		got, err := tailQuestLog(path)
@@ -183,13 +183,16 @@ func TestQuestTailMatchesFullScan(t *testing.T) {
 // （实测 2026.12.06 13:50 接了 8 个任务，旧版把 description 全丢了，重启后靠这条路补回）。
 func TestQuestStartupScanDoesNotApply(t *testing.T) {
 	dir := t.TempDir()
+	// 运行态目录也指到临时目录：QuestStartupScan 会先对一次代次账（QuestGenCheck），
+	// 首次启用会在 AppDir() 下写 quest-gen.json —— 绝不能落到仓库根目录。
+	withQuestExeFolder(t, "")
 	writeFakeLog(t, dir, "output_000.log", sampleOutput)
 	questApplied.Lock()
 	questApplied.seen = map[string]bool{}
 	questApplied.Unlock()
 	questTail.path, questTail.offset, questTail.rest = "", 0, ""
 
-	questStartupScan(dir)
+	QuestStartupScan(dir)
 	questApplied.Lock()
 	seen := len(questApplied.seen)
 	questApplied.Unlock()
@@ -197,7 +200,7 @@ func TestQuestStartupScanDoesNotApply(t *testing.T) {
 		t.Fatalf("预热应把「完成 + 失败」2 条记成已应用（接取不标 seen），实际 %d", seen)
 	}
 	var fresh []string
-	for _, ev := range questEvents(dir) {
+	for _, ev := range QuestEvents(dir) {
 		if !questAppliedSnapshot(ev.ID + "|" + ev.Kind) {
 			fresh = append(fresh, ev.ID+"|"+ev.Kind)
 		}

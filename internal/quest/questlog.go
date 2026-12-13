@@ -1,7 +1,13 @@
-package main
+package quest
 
-// 任务日志同步：从游戏日志（output_*.log）里读「交任务 / 任务失败”，
+// 任务日志同步：从游戏日志（output_*.log）里读「交任务 / 任务失败」，
 // 直接把进度写进 tasks-selected.json，不用再截图 OCR。
+//
+// 迁移说明（T09b）：本文件原在根目录 questlog.go。迁移只做三件事：
+//  1. 目录来源换成 AppDir()，会话目录时间戳改走 mapstate.LogDirTime（原根目录 logDirTime）；
+//  2. 改进度后的失效通知改走本包的 notifyStateMutated()（根包用 SetOnStateMutated 注入）；
+//  3. 商人名对照表改由根包注入（updater.TraderNames 不可 import，见 config.go）。
+// 解析规则、去重语义、水线与代次过滤、奖励物品映射一个字节都没改。
 //
 // 日志里的事件长这样（Got notification | ChatMessageReceived 那条 JSON 里的字段）：
 //
@@ -34,6 +40,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"tarkovmap/internal/mapstate"
 )
 
 // questEventRe 抽任务事件：模板 id + 事件名 [+ 商人 id]。
@@ -46,6 +54,7 @@ var rewardTplRe = regexp.MustCompile(`"_tpl"\s*:\s*"([0-9a-f]{24})"`)
 // questLogStampRe 日志行前缀。两种写法都要认：
 //  1. 老格式（2026.11.30 及以前的 output）：  "[2026-11-30 23:41:10.219][INFO] Got notification …"
 //  2. 新格式（1.3.5.1.48982 起实测）：        "2026-12-01 21:43:39.900|1.3.5.1.48982|Info|output|…"
+//
 // 新格式没有方括号，只锚 `[` 会整份日志一个时间戳都取不到 —— 事件 Time 全空 ⇒ eventLogDay 返回 "" ⇒
 // 水线（quest-sync.json）永远抬不上去，每次都把 11.30 以来的会话目录重读一遍。
 // 实测：v1.1.29，2026.12.01_21-18-20 那份 output 里 2 条事件 Time 全是空串。
@@ -57,8 +66,8 @@ const (
 	questAccept = "accept"
 )
 
-// questEvent 是日志里的一条任务事件。
-type questEvent struct {
+// QuestEvent 是日志里的一条任务事件。
+type QuestEvent struct {
 	ID     string   `json:"id"`
 	Kind   string   `json:"kind"` // done | fail | accept
 	Name   string   `json:"name"`
@@ -84,7 +93,7 @@ var questCache struct {
 	sync.Mutex
 	stamp  string // 各日志 文件名|大小|mtime 的指纹
 	files  string // 这轮参与轮询的日志路径（路径变了，尾巴也要重读）
-	events []questEvent
+	events []QuestEvent
 }
 
 // questLogFiles 列出会话目录里所有任务事件可能落的地方（按时间升序）。
@@ -92,7 +101,7 @@ var questCache struct {
 // questPollDirs 是网页轮询要看的会话目录数。
 // 只盯最新一个会话目录：里面按时间顺序追加着「登录 → 进图 → 交任务 → 回菜单」，
 // 交任务那一行写完就一直在，不会因为翻篇而漏；看两个反而会把上一局/上周目的
-// 交任务记录反复翻出来。启动预热才需要往回翻（见 questStartupScan 的 40）。
+// 交任务记录反复翻出来。启动预热才需要往回翻（见 QuestStartupScan 的 40）。
 const questPollDirs = 1
 
 // questStartupDirs 启动预热往回看几个会话目录。只用来「把缓存填满、认一下历史」，
@@ -119,8 +128,8 @@ func questLogFilesLimit(root string, maxDirs int) []string {
 		}
 	}
 	sort.SliceStable(dirs, func(i, j int) bool {
-		ti, oki := logDirTime(dirs[i])
-		tj, okj := logDirTime(dirs[j])
+		ti, oki := mapstate.LogDirTime(dirs[i])
+		tj, okj := mapstate.LogDirTime(dirs[j])
 		if oki && okj && !ti.Equal(tj) {
 			return ti.Before(tj)
 		}
@@ -239,7 +248,7 @@ func logDirDay(dir string) string {
 // 进度一条都没动，用户看到的就是「接的任务没有自动读取」。
 // 注意 "text" 字段区分不了三类（successMessageText 那边也是 "quest started"），
 // 唯一可靠的判据是 templateId 后面那个 l10n 字段名。
-func parseQuestLines(state []questEvent, text string) []questEvent {
+func parseQuestLines(state []QuestEvent, text string) []QuestEvent {
 	return parseQuestLinesRange(state, text, 0, len(text))
 }
 
@@ -247,13 +256,13 @@ func parseQuestLines(state []questEvent, text string) []questEvent {
 // 给分块流式解析用：一块的 text 前面要带上一块的尾巴（给第一条事件回看时间戳）、
 // 后面要带 1200 字节（给最后一条完成事件回看奖励快照），这两段都不能再产出事件，
 // 否则同一件事会被解析两遍 —— 靠后的那次没有上下文，时间戳是空的，还会盖掉正确的那条。
-func parseQuestLinesRange(state []questEvent, text string, minStart, maxStart int) []questEvent {
+func parseQuestLinesRange(state []QuestEvent, text string, minStart, maxStart int) []QuestEvent {
 	for _, m := range questEventRe.FindAllStringSubmatchIndex(text, -1) {
 		if m[0] < minStart || m[0] >= maxStart {
 			continue
 		}
 		field := text[m[4]:m[5]]
-		ev := questEvent{ID: text[m[2]:m[3]], Kind: questFail}
+		ev := QuestEvent{ID: text[m[2]:m[3]], Kind: questFail}
 		switch field {
 		case "successMessageText":
 			ev.Kind = questDone
@@ -287,15 +296,6 @@ func parseQuestLinesRange(state []questEvent, text string, minStart, maxStart in
 		state = append(state, ev)
 	}
 	return state
-}
-
-func appendUnique(list []string, v string) []string {
-	for _, x := range list {
-		if x == v {
-			return list
-		}
-	}
-	return append(list, v)
 }
 
 func maxInt(a, b int) int {
@@ -351,7 +351,6 @@ const questTailFirstRead = 8 << 20
 // 真要把很久以前的历史补进来走「补历史」那条显式入口（questHistory），不在轮询路径上做。
 const questBackfillDirs = 5
 
-
 // readFrom 读文件 [from, EOF) 这一段；from < 0 按时当 0。
 func readFrom(path string, from int64) ([]byte, error) {
 	file, err := os.Open(path)
@@ -394,7 +393,7 @@ func fileHead(path string) string {
 // 两种情况下 data == nil 都表示「没有新内容」。
 //
 // 为什么把推进动作单独拆出来：首读那条分支要补历史（scanQuestLogsLimit 会读好几个会话目录），
-// 这段以前连同解析一起攥着 questTail 的锁做。拿锁的地方（questEventsSince / questSyncApply）
+// 这段以前连同解析一起攥着 questTail 的锁做。拿锁的地方（questEventsSince / QuestSyncApply）
 // 每 3 秒一次，补历史那几百毫秒里别的轮询全卡在这把锁上，页面表现就是「点了没反应」。
 // 现在锁只包 stat / seek / read，补历史和正则解析都在锁外。
 func questTailAdvance(path string) (data []byte, fresh bool, err error) {
@@ -449,7 +448,7 @@ func questTailAdvance(path string) (data []byte, fresh bool, err error) {
 
 // tailQuestLog 读一份日志新追加的部分，返回新增事件。
 // 文件变短（被重建）时从头读；换文件时前面几 MB 一次性读完，够覆盖最近事件。
-func tailQuestLog(path string) ([]questEvent, error) {
+func tailQuestLog(path string) ([]QuestEvent, error) {
 	data, fresh, err := questTailAdvance(path)
 	if err != nil {
 		return nil, err
@@ -478,7 +477,7 @@ func tailQuestLog(path string) ([]questEvent, error) {
 // scanQuestLogs 全量读一遍（不进增量缓存），给「补历史」和测试用。
 // 默认只看最近两个会话目录；第一次启动（缓存为空）时会先看最近 40 个会话目录，
 // 把之前几天的交任务记录也吃进来 —— 换电脑/清了记录之后能一次补齐。
-func scanQuestLogs(root string) []questEvent {
+func scanQuestLogs(root string) []QuestEvent {
 	return scanQuestLogsLimit(root, 2)
 }
 
@@ -500,8 +499,8 @@ const (
 	questScanLineMax = 32 << 20
 )
 
-func scanQuestLogsLimit(root string, maxDirs int) []questEvent {
-	var out []questEvent
+func scanQuestLogsLimit(root string, maxDirs int) []QuestEvent {
+	var out []QuestEvent
 	for _, path := range questLogFilesLimit(root, maxDirs) {
 		out = scanQuestLogFile(out, path)
 	}
@@ -514,7 +513,7 @@ func scanQuestLogsLimit(root string, maxDirs int) []questEvent {
 // scanQuestLogFile 流式读一份日志：按行攒到 questScanChunk 就交给 parseQuestLines，
 // 解析过的字节立刻丢掉，内存里只留一块 + 一点回看上下文。
 // 结果必须和「整份一次解析」逐条一致（questlog_stream_test.go 钉着这一条）。
-func scanQuestLogFile(out []questEvent, path string) []questEvent {
+func scanQuestLogFile(out []QuestEvent, path string) []QuestEvent {
 	file, err := os.Open(path)
 	if err != nil {
 		return out
@@ -572,8 +571,8 @@ func tailContext(s string, n int) string {
 
 // dedupeQuestEvents 同一任务的同一类事件只留最新一条（日志里会重复刷 description，
 // 也会有同一条 successMessageText 被写两次的版本差异）。
-func dedupeQuestEvents(in []questEvent) []questEvent {
-	latest := map[string]questEvent{}
+func dedupeQuestEvents(in []QuestEvent) []QuestEvent {
+	latest := map[string]QuestEvent{}
 	order := []string{}
 	for _, ev := range in {
 		key := ev.ID + "|" + ev.Kind
@@ -582,15 +581,15 @@ func dedupeQuestEvents(in []questEvent) []questEvent {
 		}
 		latest[key] = ev
 	}
-	out := make([]questEvent, 0, len(order))
+	out := make([]QuestEvent, 0, len(order))
 	for _, key := range order {
 		out = append(out, latest[key])
 	}
 	return out
 }
 
-// questEvents 是网页轮询的入口：文件没变就回缓存，变了才增量读。
-func questEvents(root string) []questEvent {
+// QuestEvents 是网页轮询的入口：文件没变就回缓存，变了才增量读。
+func QuestEvents(root string) []QuestEvent {
 	return questEventsSince(root, "")
 }
 
@@ -598,9 +597,9 @@ func questEvents(root string) []questEvent {
 // 为什么要下限：进度文件里记着「已经补到哪一天」，没有它的话，最近两个会话目录里
 // 那个旧会话的已交任务会在每轮都因为没有新增字节被当成新事件，进度会莫名其妙地涨。
 // seen（内存里的去重表）扛不住这件事：程序一重启它就空了。
-func questEventsSince(root string, since string) []questEvent {
+func questEventsSince(root string, since string) []QuestEvent {
 	// 不管有没有水线，先单独把「轮询要盯的最新那份」读一遍。
-	// 为什么必须在这里做：questSyncApply 里那次预热可能落在另一个 goroutine 里，
+	// 为什么必须在这里做：QuestSyncApply 里那次预热可能落在另一个 goroutine 里，
 	// 而 questEventsSince 一进来就把 questCache.stamp 标成新指纹、读文件失败时又直接 continue，
 	// 于是这一轮缓存没写、尾巴也没动；下一轮指纹没变 → 走缓存 → 永远补不上。
 	// 放在这里就不会被跳过：不管指纹命中不命中，这份文件的尾巴每轮都对齐一次。
@@ -641,7 +640,7 @@ func questEventsSince(root string, since string) []questEvent {
 				files = all
 			} else {
 				questCache.Lock()
-				out := make([]questEvent, len(questCache.events))
+				out := make([]QuestEvent, len(questCache.events))
 				copy(out, questCache.events)
 				questCache.Unlock()
 				return decorateQuestEvents(out)
@@ -668,7 +667,7 @@ func questEventsSince(root string, since string) []questEvent {
 	questCache.stamp = fingerprint
 	questCache.Unlock()
 
-	events := []questEvent{}
+	events := []QuestEvent{}
 	for _, path := range files {
 		// 增量只读「当前盯的那份文件」的尾巴：
 		//   - 换文件（新会话）：从尾巴一段开始读，前面 26 MB 无关行不必解析；
@@ -690,7 +689,7 @@ func questEventsSince(root string, since string) []questEvent {
 	if len(questCache.events) > 300 {
 		questCache.events = questCache.events[len(questCache.events)-300:]
 	}
-	out := make([]questEvent, len(questCache.events))
+	out := make([]QuestEvent, len(questCache.events))
 	copy(out, questCache.events)
 	questCache.Unlock()
 
@@ -699,24 +698,23 @@ func questEventsSince(root string, since string) []questEvent {
 
 // decorateQuestEvents 把 id 翻成任务名、商人名、奖励物品名。缓存里存的是原始 id，
 // 每次出口都按当前任务库/物品库重新翻译 —— 覆盖层 JSON 热替换后名字会立刻跟上。
-func decorateQuestEvents(in []questEvent) []questEvent {
-	out := make([]questEvent, len(in))
+func decorateQuestEvents(in []QuestEvent) []QuestEvent {
+	out := make([]QuestEvent, len(in))
 	copy(out, in)
-	lib := loadQuestLibrary(exeFolder)
+	lib := LoadQuestLibrary(AppDir())
 	items := loadItemNames()
-	questLibraryMu.RLock()
-	defer questLibraryMu.RUnlock()
+	traders := currentTraderNames()
 	for i := range out {
-		if name, ok := lib.name[out[i].ID]; ok && name != "" {
+		if name := lib.NameOf(out[i].ID); name != "" {
 			out[i].Name = name
 			out[i].Known = true
 		}
 		if out[i].Trader != "" {
 			// 先按「id → 商人」查；tasks.json 里没有这个 id 就退到 update.go 的静态表；
 			// 都没有就留原样（日志里本来就是 id，显示出来也不至于空白）。
-			if name, ok := lib.trader[out[i].ID]; ok && name != "" {
+			if name := lib.TraderOf(out[i].ID); name != "" {
 				out[i].Trader = name
-			} else if name, ok := traderNames[out[i].Trader]; ok && name != "" {
+			} else if name := traders[out[i].Trader]; name != "" {
 				out[i].Trader = name
 			}
 		}
@@ -733,7 +731,7 @@ func decorateQuestEvents(in []questEvent) []questEvent {
 	return out
 }
 
-// itemNamesCache 从 items.json 里读「24 位模板 id → 中文名」，只为把奖励物品翻成人话。
+// rewardItemNamesCache 从 items.json 里读「24 位模板 id → 中文名」，只为把奖励物品翻成人话。
 // items.json 是 {updated,source,cats:[类别名],<id>:{n:中文名,…}} 的结构 —— 顶层既有
 // 字符串（updated/source）也有数组（cats），所以先解成 RawMessage 再逐个试。
 //
@@ -741,30 +739,34 @@ func decorateQuestEvents(in []questEvent) []questEvent {
 // 才跟上（和 itemNeedIndex / taskFIR 那批是同一类 bug —— 进程内数据索引必须能热替换）。
 // 现在按 sourceStamp 判重，并且**失败态不写缓存**：启动瞬间正好读到 items.json 的半截中间态，
 // 下一次请求会自己重试，而不是把「一个名字都没有」钉死一整局。
-var itemNamesCache struct {
+//
+// 迁移说明（T09b）：本缓存原在根目录 questlog.go，叫 itemNamesCache；本包里
+// taskneeds.go 已经占用了那个名字（另一套「全部物品名」缓存），所以这里改名，
+// 语义与判重键（items.json 的 sourceStamp）逐字不变。
+var rewardItemNamesCache struct {
 	sync.Mutex
 	stamp string
 	names map[string]string
 }
 
 func loadItemNames() map[string]string {
-	raw := loadLayerFile(exeFolder, "items.json")
+	raw := loadLayerFile(AppDir(), "items.json")
 	gem := sourceStamp(raw)
-	itemNamesCache.Lock()
-	defer itemNamesCache.Unlock()
-	if itemNamesCache.names != nil && itemNamesCache.stamp == gem {
-		return itemNamesCache.names
+	rewardItemNamesCache.Lock()
+	defer rewardItemNamesCache.Unlock()
+	if rewardItemNamesCache.names != nil && rewardItemNamesCache.stamp == gem {
+		return rewardItemNamesCache.names
 	}
 	names := parseItemNames(raw)
 	if names == nil {
 		// 解析失败 / 一件物品都没解出来：不写 stamp（下次请求重试）。
 		// 上一次成功的结果还在就先接着用，免得一次抖动把所有奖励物品名清空。
-		if itemNamesCache.names != nil {
-			return itemNamesCache.names
+		if rewardItemNamesCache.names != nil {
+			return rewardItemNamesCache.names
 		}
 		return map[string]string{}
 	}
-	itemNamesCache.names, itemNamesCache.stamp = names, gem
+	rewardItemNamesCache.names, rewardItemNamesCache.stamp = names, gem
 	return names
 }
 
@@ -784,7 +786,7 @@ func parseItemNames(raw []byte) map[string]string {
 	}
 	names := map[string]string{}
 	for id, body := range table {
-		if !taskIDs.MatchString(id) {
+		if !taskIDPattern.MatchString(id) {
 			continue
 		}
 		var item struct {
@@ -802,15 +804,37 @@ func parseItemNames(raw []byte) map[string]string {
 }
 
 // questLibOnce 只管「先载一次」。
-// 为什么不能只靠一次性的解析：saveTaskState 会重写磁盘上的 tasks.json，
+// 为什么不能只靠一次性的解析：SaveTaskState 会重写磁盘上的 tasks.json，
 // 而这份索引要把 id 翻成任务名，写盘之后必须能拿到最新内容。
 // 但 1 MB JSON 每次请求都解一遍太浪费，所以用「源字节指纹」判重：源变了才重新解析。
 // v1.1.2 实测踩过：解析结果被 sync.Once 钉死，写盘之后 /quest-events 的 name 全空、known 全 false。
 var questLibOnce sync.Once
 
-// loadQuestLibrary 返回「24 位任务 id → 中文名 + 商人」的索引。数据源和 prereq.go 的
-// loadQuestGraph 一样（loadTasks → tasks.json），只是那边只要 id 和前置、这边要名字。
-func loadQuestLibrary(dir string) questLibrary {
+// QuestLibrary 是「24 位任务 id → 中文名 + 商人」的索引。
+//
+// 字段保持未导出：调用方走 NameOf / TraderOf 两个访问器（根目录 routes_task.go 原先
+// 直接读 lib.name[taskID]，迁移后改调 lib.NameOf(taskID)，查询语义一模一样）。
+// 结构体要按值返回（名字表很小，拷贝比指针干净），所以锁不放在结构体里 ——
+// 否则 vet 会判「return copies lock value」。缓存整体替换在 parseIntoQuestLibrary 里做，
+// 替换的是 map 的引用，不做原地修改，所以拿到快照的调用方读它永远安全。
+type QuestLibrary struct {
+	name   map[string]string
+	trader map[string]string
+	stamp  string
+}
+
+// NameOf 取任务名；不认得这个 id 时返回空串。
+func (l QuestLibrary) NameOf(id string) string { return l.name[id] }
+
+// TraderOf 取任务要求/所属的商人中文名；不认得时返回空串。
+func (l QuestLibrary) TraderOf(id string) string { return l.trader[id] }
+
+// LoadQuestLibrary 返回「24 位任务 id → 中文名 + 商人」的索引。数据源和 LoadQuestGraph 一样
+// （loadTasks → tasks.json），只是那边只要 id 和前置、这边要名字。
+//
+// 返回的是**快照的指针**（一份拷贝的地址，不是共享缓存本身）：调用方读它永远安全，
+// 写法与迁移前根目录的 `loadQuestLibrary(dir) questLibrary` 同一条路，只是多了一层指针。
+func LoadQuestLibrary(dir string) *QuestLibrary {
 	raw := loadTasks(dir)
 	gem := sourceStamp(raw)
 	questLibOnce.Do(func() {
@@ -819,7 +843,8 @@ func loadQuestLibrary(dir string) questLibrary {
 	if gem != questLibraryStamp() {
 		parseIntoQuestLibrary(raw, gem)
 	}
-	return questLibraryCache
+	snap := questLibrarySnapshot()
+	return &snap
 }
 
 // parseIntoQuestLibrary 解析并整体换掉缓存（写锁；读的一方拿 RLock 查 map）。
@@ -832,33 +857,29 @@ func parseIntoQuestLibrary(raw []byte, gem string) {
 	questLibraryMu.Unlock()
 }
 
+// questLibrarySnapshot 在锁里拷一份当前缓存（map 引用是只读的，拷贝不贵）。
+func questLibrarySnapshot() QuestLibrary {
+	questLibraryMu.RLock()
+	defer questLibraryMu.RUnlock()
+	return questLibraryCache
+}
+
 func questLibraryStamp() string {
 	questLibraryMu.RLock()
 	defer questLibraryMu.RUnlock()
 	return questLibraryCache.stamp
 }
 
-type questLibrary struct {
-	name   map[string]string
-	trader map[string]string
-	stamp  string
-}
-
 // questLibraryMu 护着 questLibraryCache 的字段：读方查 map、写方整体换掉，必须串行。
-// 锁放这里而不是结构体里 —— 结构体要按值返回（名字表很小，拷贝比指针干净），
-// 结构体里带 RWMutex 再按值返回会被 vet 判成「return copies lock value」。
 var questLibraryMu sync.RWMutex
 
-var questLibraryCache questLibrary
-
-// sourceStamp / rawSourceStamp 已搬到 assetstore.go（assetStore 的方法 + 包级薄转发），
-// 原来的匿名包级 fileCache 一并收口成 defaultAssetStore。
+var questLibraryCache QuestLibrary
 
 // parseQuestLibrary 解析 tasks.json：{updated, tasks:[{id,name,trader:<商人中文名字符串>,…}]}。
 // trader 在这一版数据里就是字符串（"治疗师"/"BTR 司机"），别按对象解 —— 早期我用结构体解过一次，
 // json 直接整份报错，任务名一条都出不来。
-func parseQuestLibrary(raw []byte) questLibrary {
-	lib := questLibrary{name: map[string]string{}, trader: map[string]string{}}
+func parseQuestLibrary(raw []byte) QuestLibrary {
+	lib := QuestLibrary{name: map[string]string{}, trader: map[string]string{}}
 	var payload struct {
 		Tasks []struct {
 			ID     string `json:"id"`
@@ -913,13 +934,12 @@ func decodeObjectLenient(raw []byte) map[string]json.RawMessage {
 	return obj
 }
 
-// questSyncApply 把日志里的事件落到 tasks-selected.json：完成 → done，失败 → 从进行中拿掉。
-// 返回这次真的改了什么，网页拿它弹提示。
-type questSyncResult struct {
-	Added    []questEvent `json:"added"`             // 新变成已完成
-	Failed   []questEvent `json:"failed"`            // 新标记失败
-	Accepted []questEvent `json:"accepted,omitempty"` // 新接到的任务（进了「进行中」，没碰 done）
-	Unlocks  []questUnlock `json:"unlocks,omitempty"` // 这次交任务顺带解锁的后续任务
+// QuestSyncResult 是「这次真的改了什么」的汇总，网页拿它弹提示。
+type QuestSyncResult struct {
+	Added    []QuestEvent `json:"added"`              // 新变成已完成
+	Failed   []QuestEvent `json:"failed"`             // 新标记失败
+	Accepted []QuestEvent `json:"accepted,omitempty"` // 新接到的任务（进了「进行中」，没碰 done）
+	Unlocks  []Unlock     `json:"unlocks,omitempty"`  // 这次交任务顺带解锁的后续任务
 	// SkippedOld > 0 表示「日志里看到的结论属于旧代，没写进进度」。
 	// 换档/转生以后玩家会觉得「我交了任务为什么没勾」，靠这个数在页面上解释一句。
 	SkippedOld int    `json:"skippedOld,omitempty"`
@@ -928,18 +948,14 @@ type questSyncResult struct {
 	Count      int    `json:"count"`
 }
 
-// questUnlock 已迁到 internal/quest/unlock.go（现名 quest.Unlock），根目录保留类型别名
-// questUnlock = quest.Unlock（见 quest_data_bridge.go），JSON tag 与这里原来那份逐字一致，
-// 所以 questSyncResult.Unlocks 的回包形状不变。
-
-// questNowStamp 取当前时刻的日志格式（"2006-01-02 15:04:05"），用来标记来源与代次。
-func questNowStamp() string {
-	return time.Now().Format(genTimeLayout)
+// QuestNowStamp 取当前时刻的日志格式（"2006-01-02 15:04:05"），用来标记来源与代次。
+func QuestNowStamp() string {
+	return time.Now().Format(GenTimeLayout)
 }
 
-// questCurrentGen 取当前代次；读不到就是 0（还没转生过）。
-func questCurrentGen() int {
-	st := loadQuestGenState()
+// QuestCurrentGen 取当前代次；读不到就是 0（还没转生过）。
+func QuestCurrentGen() int {
+	st := LoadQuestGenState()
 	if st.Gen < 0 {
 		return 0
 	}
@@ -949,17 +965,17 @@ func questCurrentGen() int {
 // questCutoff 取「当前代的起点时刻」：这之前的日志结论算旧代，不再往进度里写。
 // 没有记录时返回空串（不过滤）—— 老用户第一次升级不该被凭空截断。
 func questCutoff() string {
-	return loadQuestGenState().Cutoff
+	return LoadQuestGenState().Cutoff
 }
 
-// questGenCheck 在启动和每次轮询时对一次账：
+// QuestGenCheck 在启动和每次轮询时对一次账：
 //   - 文件里还没有代次记录 → 记下「从这一刻起算本代」，并把老日志里那批未经确认的
 //     日志来源结论摘掉（保留手动的、截图的、以及本来就说不清来源的）。
 //   - 日志里出现了别的档案 id → 换档，抬 cutoff，摘掉上一个档写进来的日志结论。
 //
 // 返回被摘掉的 id 个数，给日志用。
-func questGenCheck(root string) int {
-	st := loadQuestGenState()
+func QuestGenCheck(root string) int {
+	st := LoadQuestGenState()
 	// 只看最近两个会话目录的应用日志：档案 id 就在 PrepareSelectedProfileLocally 那行。
 	// 走带缓存的入口：这里每次 /quest-events 轮询（3 秒一次）都会被踩一次，
 	// 而它一进来就要读两份可能几十 MB 的 output 日志（实测常驻 6.7 MB/s 读盘）。
@@ -972,15 +988,15 @@ func questGenCheck(root string) int {
 	dropped := 0
 	if plan.Action == "upgrade" || plan.Action == "reset" || plan.Cutoff != "" {
 		// 读 → 摘 → 写在 taskStateMu 里一次做完（和网页勾选 / 截图同步是同一份文件）。
-		// 这里**不能**再嵌一层 mutateTaskState：dropStaleGen 是纯函数，只需要拿到当前状态。
+		// 这里**不能**再嵌一层 MutateTaskState：dropStaleGen 是纯函数，只需要拿到当前状态。
 		var gone []string
-		err := mutateTaskState(func(state *taskState) (bool, error) {
+		err := MutateTaskState(func(state *TaskState) (bool, error) {
 			gone = dropStaleGen(state, plan.Cutoff)
 			if len(gone) == 0 {
 				return false, nil
 			}
-			state.Done = keysOf(sliceToSet(state.Done))
-			state.IDs = keysOf(sliceToSet(state.IDs))
+			state.Done = KeysOf(sliceToSet(state.Done))
+			state.IDs = KeysOf(sliceToSet(state.IDs))
 			return true, nil
 		})
 		if err != nil {
@@ -993,7 +1009,7 @@ func questGenCheck(root string) int {
 	}
 	// sweep 是每轮都要做的幂等复核，别每 3 秒刷一行日志。
 	if plan.Action != "sweep" || dropped > 0 {
-		if err := saveQuestGenState(plan.State); err != nil {
+		if err := SaveQuestGenState(plan.State); err != nil {
 			logEvent("quest gen: 写 %s 失败: %v", questGenFile, err)
 			return dropped
 		}
@@ -1001,6 +1017,14 @@ func questGenCheck(root string) int {
 			plan.Reason, shortProfile(plan.State.Profile), plan.State.Gen, plan.State.Cutoff, dropped)
 	}
 	return dropped
+}
+
+// ResetQuestGenCache 清掉「最近登录记录」的缓存，下一次 QuestGenCheck 一定重读日志。
+// 单测每轮都要从零开始（进程里没有第二次启动），靠它代替直接改包级变量。
+func ResetQuestGenCache() {
+	profileLoginCache.Lock()
+	profileLoginCache.stamp, profileLoginCache.at, profileLoginCache.samples = "", time.Time{}, nil
+	profileLoginCache.Unlock()
 }
 
 // shortProfile 只留档案 id 的前 8 位，日志里够认人又不刷屏。
@@ -1019,7 +1043,7 @@ func sliceToSet(list []string) map[string]bool {
 	return m
 }
 
-// questStartupScan 进程启动时先全量读一遍最近的会话目录，把缓存状态建起来；
+// QuestStartupScan 进程启动时先全量读一遍最近的会话目录，把缓存状态建起来；
 // 重启后第一次轮询不会「重新发现」上一局的完成事件，也就不会把已完成的任务再报一次。
 // 只读不写 —— 启动时不动用户的进度文件，写回交给网页轮询时那一轮。
 //
@@ -1028,12 +1052,12 @@ func sliceToSet(list []string) map[string]bool {
 // （Fence / 新赛季那约 10%）一股脑塞进 done，进度条和点位层跟着乱
 // （v1.1.2 实测：done 从 29 涨到 71，ids 被砍到 50）。
 // 真要补历史进度，走「全扫」那条路，不要放在开机自动跑。
-func questStartupScan(root string) {
+func QuestStartupScan(root string) {
 	if root == "" {
 		return
 	}
 	// 先对一次代次账：首次启用会在这里记下 cutoff 并摘掉老日志那批未经确认的结论。
-	questGenCheck(root)
+	QuestGenCheck(root)
 	events := scanQuestLogsLimit(root, questStartupDirs)
 	questApplied.Lock()
 	if questApplied.seen == nil {
@@ -1073,14 +1097,16 @@ var questApplied struct {
 	seen map[string]bool
 }
 
-func questSyncApply(root string) questSyncResult {
+// QuestSyncApply 把日志里的事件落到 tasks-selected.json：完成 → done，失败 → 从进行中拿掉。
+// 返回这次真的改了什么，网页拿它弹提示。
+func QuestSyncApply(root string) QuestSyncResult {
 	// 先把增量尾巴读干净，再取事件列表：页面每 3 秒问一次，如果先取缓存再读尾巴，
 	// 紧跟着追加的那几行会落在两轮之间被跳过（实测：13:47:25 那条 fail 就漏报过）。
 	// 用「轮询真正关心的那份文件」（受 waterline 过滤），不是最近两天里的任意一份：
 	// 否则会跳过新会话、跑去预读一份旧日志，把尾巴指针拽过去，
 	// 之后再看新文件时又因为「路径变了」从中间读，接上来的内容反而丢了。
 	// 每轮顺手对一次账：转生/换档在游戏里刚发生，这里最快发现。
-	questGenCheck(root)
+	QuestGenCheck(root)
 	since := loadStateSyncSince()
 	files := questLogFilesSince(root, since)
 	if len(files) > 0 {
@@ -1105,7 +1131,7 @@ func questSyncApply(root string) questSyncResult {
 				questCache.Unlock()
 			}
 			questCache.Lock()
-			questCache.stamp = "" // 让 questEvents 重新回放缓存
+			questCache.stamp = "" // 让 QuestEvents 重新回放缓存
 			questCache.Unlock()
 		}
 	}
@@ -1122,7 +1148,7 @@ func questSyncApply(root string) questSyncResult {
 		// 新会话刚开、还没交任务时抬到今天，就等于把今天之前的都作废，
 		// 紧接着追加上来的事件会整段落在水线之下被跳过（实测踩过）。
 		day := ""
-		watermarked := append(append(append([]questEvent{}, result.Added...), result.Failed...), result.Accepted...)
+		watermarked := append(append(append([]QuestEvent{}, result.Added...), result.Failed...), result.Accepted...)
 		for _, ev := range watermarked {
 			if stamp := eventLogDay(ev); stamp > day {
 				day = stamp
@@ -1137,7 +1163,7 @@ func questSyncApply(root string) questSyncResult {
 
 // eventLogDay 取事件自己日志里的日期（"2026-12-01 14:11:06" → "2026.12.01"）。
 // 用事件日期而不是「轮询时最新那个目录的日期」当水线，手头这份进度才是可核对的。
-func eventLogDay(ev questEvent) string {
+func eventLogDay(ev QuestEvent) string {
 	if len(ev.Time) < 10 {
 		return ""
 	}
@@ -1150,11 +1176,11 @@ func eventLogDay(ev questEvent) string {
 
 // questFilterByCutoff 丢掉 cutoff 之前的日志事件。
 // cutoff 是「本代起点」，格式和事件时间一样（"2026-12-03 00:31:22"），直接比字符串。
-func questFilterByCutoff(events []questEvent, cutoff string) []questEvent {
+func questFilterByCutoff(events []QuestEvent, cutoff string) []QuestEvent {
 	if cutoff == "" || len(events) == 0 {
 		return events
 	}
-	kept := make([]questEvent, 0, len(events))
+	kept := make([]QuestEvent, 0, len(events))
 	for _, ev := range events {
 		if ev.Time != "" && ev.Time < cutoff {
 			continue
@@ -1169,7 +1195,7 @@ func questFilterByCutoff(events []questEvent, cutoff string) []questEvent {
 const stateFileNoSync = "quest-sync.json"
 
 func loadStateSyncSince() string {
-	raw := loadLayerFile(exeFolder, stateFileNoSync)
+	raw := loadLayerFile(AppDir(), stateFileNoSync)
 	var payload struct {
 		Since string `json:"since"`
 	}
@@ -1184,7 +1210,7 @@ func saveStateSyncSince(day string) {
 	if err != nil {
 		return
 	}
-	if err := os.WriteFile(filepath.Join(exeFolder, stateFileNoSync), body, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(AppDir(), stateFileNoSync), body, 0o644); err != nil {
 		logEvent("quest sync: 写 %s 失败: %v", stateFileNoSync, err)
 		return
 	}
@@ -1192,9 +1218,9 @@ func saveStateSyncSince(day string) {
 }
 
 // parseQuestApply 把事件列表落到进度上，返回这次改了什么。
-// 和 questSyncApply 分开是为了让「取哪些事件」和「怎么落」两件事各自可测。
-func parseQuestApply(root string, events []questEvent) questSyncResult {
-	result := questSyncResult{File: limitedPath(root), Count: len(events)}
+// 和 QuestSyncApply 分开是为了让「取哪些事件」和「怎么落」两件事各自可测。
+func parseQuestApply(root string, events []QuestEvent) QuestSyncResult {
+	result := QuestSyncResult{File: limitedPath(root), Count: len(events)}
 
 	// 「这条日志事件是不是已经被算进进度里」的唯一判据是**进度本身**，不是内存里的 seen 表：
 	// 完成事件按「进度里有这个任务吗」判，失败事件按「它还在进行中吗」判。
@@ -1204,17 +1230,17 @@ func parseQuestApply(root string, events []questEvent) questSyncResult {
 	// 已经有了就什么都不做（既不重复报，也不撤销玩家手动勾的）。
 	//
 	// seen 的提交时机（v1.2.87 修）：以前在遍历事件时就地写 questApplied.seen[key] = true，
-	// 一旦后面 saveTaskState 失败（火绒锁文件、磁盘满），这条失败/接取事件就**永久丢了**：
+	// 一旦后面 SaveTaskState 失败（火绒锁文件、磁盘满），这条失败/接取事件就**永久丢了**：
 	// 内存里已标记「报过」，下一次轮询不会重放，而进度文件里什么都没留下。
 	// 现在先把要提交的 key 收集起来，**写盘成功之后**才批量提交。
 	//
 	// 整段「读 → 改 → 写」在 taskStateMu 里（和网页勾选 / 截图同步串行），
-	// 锁的顺序是 taskStateMu → questApplied；反过来没有（questStartupScan 只拿 questApplied），
-	// 所以不会死锁。注意 parseQuestApply 和 questGenCheck 是**先后**两次短锁段，
-	// 由 questSyncApply 依次调用，不是嵌套。
+	// 锁的顺序是 taskStateMu → questApplied；反过来没有（QuestStartupScan 只拿 questApplied），
+	// 所以不会死锁。注意 parseQuestApply 和 QuestGenCheck 是**先后**两次短锁段，
+	// 由 QuestSyncApply 依次调用，不是嵌套。
 	var pendingSeen []string
-	var unlockIdx *unlockIndex
-	err := mutateTaskState(func(state *taskState) (bool, error) {
+	var unlockIdx *UnlockIndex
+	err := MutateTaskState(func(state *TaskState) (bool, error) {
 		done := map[string]bool{}
 		for _, id := range state.Done {
 			done[id] = true
@@ -1253,7 +1279,7 @@ func parseQuestApply(root string, events []questEvent) questSyncResult {
 				// 接任务：写进「进行中」。两条不做的事：
 				//   - 不碰 done（接了就完成的推论是错的）；
 				//   - 已完成的任务不再加回 ids（同一任务二次接取只在换档后发生，
-				//     那种情况 questGenCheck 会先抬 cutoff 把旧的 done 摘掉）。
+				//     那种情况 QuestGenCheck 会先抬 cutoff 把旧的 done 摘掉）。
 				if done[ev.ID] || active[ev.ID] {
 					continue
 				}
@@ -1283,7 +1309,7 @@ func parseQuestApply(root string, events []questEvent) questSyncResult {
 		// 交完任务，它的前置必然也做完了 —— 和手动勾选走同一套推理。
 		var justDone []string
 		if len(result.Added) > 0 {
-			graph := loadQuestGraph(exeFolder)
+			graph := LoadQuestGraph(AppDir())
 			seeds := map[string]bool{}
 			for _, ev := range result.Added {
 				seeds[ev.ID] = true
@@ -1291,36 +1317,36 @@ func parseQuestApply(root string, events []questEvent) questSyncResult {
 			}
 			// 先按「交任务之前」的 done 算解锁：同一轮交掉两条前置时，
 			// 用写回之后的 done 去看，后续任务永远「前置已齐」，永远漏报。
-			unlockIdx = loadUnlockIndex(exeFolder)
+			unlockIdx = LoadUnlockIndex(AppDir())
 			result.Unlocks = unlockIdx.UnlockedBy(justDone, done, active, 6)
-			closePrereqs(graph, seeds, done, active)
+			ClosePrereqs(graph, seeds, done, active)
 		}
-		state.Done = keysOf(done)
-		state.IDs = keysOf(active)
+		state.Done = KeysOf(done)
+		state.IDs = KeysOf(active)
 		// 日志同步进来的记成 log，并打上「哪一代」。转生后这些会被 dropStaleGen 摘掉，
 		// 手动勾的和截图识别的不会。
-		gen := questCurrentGen()
+		gen := QuestCurrentGen()
 		for _, ev := range result.Added {
 			// forceLog 是给日志同步开的后门：这一条确实是「此刻从日志读到的交任务」，
-			// 和老数据的「来源不明」不是一回事 —— 必须敢标 srcLog，否则转生后
+			// 和老数据的「来源不明」不是一回事 —— 必须敢标 SrcLog，否则转生后
 			// 它和手动勾的混在一起，永远分不出来该清谁。
-			markSourceForce(state, ev.ID, srcLog, ev.Time)
+			markSourceForce(state, ev.ID, SrcLog, ev.Time)
 			state.Gens[ev.ID] = gen
 		}
 		for _, ev := range result.Accepted {
 			// 接任务同样记 log + 代次：换档之后这一代接的也不该继续挂着。
 			// 走 markSourceForce 而不是手写 —— 它已经保证「manual / shot 永不降级成 log」，
 			// 也顺手把 at 填上（dropStaleGen 靠 at 和 cutoff 比大小清旧代）。
-			markSourceForce(state, ev.ID, srcLog, ev.Time)
+			markSourceForce(state, ev.ID, SrcLog, ev.Time)
 			state.Gens[ev.ID] = gen
 		}
 		for _, ev := range result.Failed {
 			// 失败事件也要落账本，但**不能降级**：已经手勾 / 截图确认过的不动。
-			// 以前这里是 `if _, ok := state.Sources[ev.ID]; !ok { state.Sources[...] = srcLog }` ——
-			// 老文件读出来 Sources 是 nil map，这一行直接 panic（现在 loadTaskState 已经
+			// 以前这里是 `if _, ok := state.Sources[ev.ID]; !ok { state.Sources[...] = SrcLog }` ——
+			// 老文件读出来 Sources 是 nil map，这一行直接 panic（现在 LoadTaskState 已经
 			// 保证非 nil，但走 markSourceForce 才是一处收口：nil 保护 + manual/shot 不降级）。
-			markSourceForce(state, ev.ID, srcLog, ev.Time)
-			if _, ok := state.Gens[ev.ID]; !ok || state.Gens[ev.ID] == genUnknown {
+			markSourceForce(state, ev.ID, SrcLog, ev.Time)
+			if _, ok := state.Gens[ev.ID]; !ok || state.Gens[ev.ID] == GenUnknown {
 				state.Gens[ev.ID] = gen
 			}
 		}
@@ -1374,12 +1400,15 @@ func questEventsPath(root string) (string, error) {
 // questHistory 是「补历史」那条路：往回翻 maxDirs 个会话目录，按类型分类列出记录，
 // 让玩家自己决定认哪几条 —— 不在启动时偷偷改进度。
 // 分组：new = 还没动过的、done = 进度里已经勾上的、active = 进度里正在做的、unknown = 任务库没有的。
-func questHistory(root string, maxDirs int) map[string][]questEvent {
+//
+// 迁移说明（T09b）：本函数随 questlog.go 一起搬进本包，导出面里没有它（调用方一直是零），
+// 但保留原样 —— 删掉它属于顺手重构，不在本单范围。
+func questHistory(root string, maxDirs int) map[string][]QuestEvent {
 	if maxDirs <= 0 {
 		maxDirs = 20
 	}
-	out := map[string][]questEvent{}
-	state := loadTaskState()
+	out := map[string][]QuestEvent{}
+	state := LoadTaskState()
 	done, active := map[string]bool{}, map[string]bool{}
 	for _, id := range state.Done {
 		done[id] = true
@@ -1401,9 +1430,14 @@ func questHistory(root string, maxDirs int) map[string][]questEvent {
 	return out
 }
 
+// limitedPath 只留路径的最后一段，日志里够认人又不刷屏。
 func limitedPath(p string) string {
 	if p == "" {
 		return ""
 	}
 	return filepath.Base(p)
 }
+
+// LimitedPath 是 limitedPath 的导出版：根目录 /quest-events 的回包要带「哪一份日志」，
+// 迁移前调的是根目录同名函数，现在由 quest_bridge.go 薄转发到这里。
+func LimitedPath(p string) string { return limitedPath(p) }

@@ -1,4 +1,4 @@
-package main
+package quest
 
 // 验证两处修复：① 日志时间戳的新格式（`2026-12-01 21:43:39.900|1.3.5.1.48982|Info|output|…`）
 // 必须能取到时间；② questSyncApply 预热那次 tailQuestLog 读到的事件不能被丢掉。

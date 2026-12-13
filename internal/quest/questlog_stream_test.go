@@ -1,4 +1,4 @@
-package main
+package quest
 
 // 补历史的流式解析（P1-A2 / P1-B7）：scanQuestLogsLimit 从「整份拼进 strings.Builder」
 // 改成「每 ~512KB 喂一次 parseQuestLines」之后，结果必须和整份一次解析**逐条一致** ——
@@ -55,7 +55,7 @@ func writeBulkLog(t *testing.T, blocks int) (string, map[string]string) {
 }
 
 // fullParseQuestLog 是「整份一次解析」的参照实现（就是改造前的做法）。
-func fullParseQuestLog(raw string) []questEvent {
+func fullParseQuestLog(raw string) []QuestEvent {
 	out := dedupeQuestEvents(parseQuestLines(nil, raw))
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Wall < out[j].Wall })
 	return out

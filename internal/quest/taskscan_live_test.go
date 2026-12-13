@@ -1,4 +1,4 @@
-package main
+package quest
 
 import (
 	"os"
@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"tarkovmap/internal/ocr"
 )
 
 // TestScanRealShots 拿真实截图跑一遍完整识别链路（OCR + 行聚合 + 匹配），
@@ -33,7 +35,7 @@ func TestScanRealShots(t *testing.T) {
 	if len(files) == 0 {
 		t.Skipf("没找到截图（目录不存在或不匹配）：%s", filepath.Join(dir, pattern))
 	}
-	names := taskNames(".")
+	names := TaskNames(".")
 	if len(names) == 0 {
 		t.Fatal("tasks.json 里的任务名读不出来")
 	}
@@ -42,7 +44,7 @@ func TestScanRealShots(t *testing.T) {
 	union := map[string]bool{}
 	found, unknownAll := 0, 0
 	for _, f := range files {
-		matches, unknown, lines, err := scanShot(f, names, 40*time.Second)
+		matches, unknown, lines, err := ScanShot(f, names, 40*time.Second)
 		if err != nil {
 			t.Fatalf("%s 识别失败：%v", filepath.Base(f), err)
 		}
@@ -78,8 +80,8 @@ func TestScanRealShots(t *testing.T) {
 // OCR 再跑一遍是故意的：这里要的是和 scanShot 里同一档（scale=1.0）的坐标，
 // 且只看日志，多跑一次的代价只在显式设了 TARKOV_SHOT_DIR 时才发生。
 func logSplitColumns(t *testing.T, path string) {
-	width := imageWidth(path)
-	rows, err := ocrRows(path, 40*time.Second, 1)
+	width := ocr.ImageWidth(path)
+	rows, err := ocr.Rows(path, 40*time.Second, 1)
 	if err != nil || len(rows) == 0 {
 		t.Logf("    切列：宽=%d 读不到行坐标（%v），走整行回退", width, err)
 		return

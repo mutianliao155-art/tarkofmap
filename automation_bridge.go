@@ -3,12 +3,13 @@ package main
 // automation_bridge.go 是 internal/automation 与根目录之间的唯一接缝。
 //
 // 自动截图与截图清理/HIPS 批处理全部进了子包，但根目录其余文件（routes_system.go /
-// heartbeat_windows.go / phone_board.go / phone_snap.go / taskscan_all.go / hotkeys.go /
+// heartbeat_windows.go / phone_board.go / phone_snap.go / hotkeys.go /
 // main.go / winui.go / ui_windows.go）仍然照旧调 tryAutoShot / pressShotKey / listShotFiles /
-// flushShotMarks / itoa 这些名字。
+// flushShotMarks / itoa 这些名字。（taskscan_all.go 已随 T09b 进 internal/quest，
+// 它现在直接调 automation 的导出函数，不再经这里。）
 //
 // 这里只做三件事：
-//  1. init() 把两个外部依赖注入子包：程序目录（exeFolder）、全扫是否在跑（allScan.isRunning）。
+//  1. init() 把两个外部依赖注入子包：程序目录（exeFolder）、全扫是否在跑（quest.AllScan.IsRunning）。
 //     子包因此对根目录零依赖 —— 它自己声明 user32/kernel32 的过程，不再借 winui.go 的包级变量；
 //  2. 类型别名：autoShotConfig / autoShotView / shotBinding / shotCleanConfig 等，
 //     让调用点与测试里的类型声明一个字都不用改；
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"tarkovmap/internal/automation"
+	"tarkovmap/internal/quest"
 )
 
 // procCloseHandle 关句柄，mini_remote.go 与 ui_windows.go 的进程句柄还在用它。
@@ -30,7 +32,7 @@ var procCloseHandle = kernel32.NewProc("CloseHandle")
 
 func init() {
 	automation.SetAppDirProvider(func() string { return exeFolder })
-	automation.SetScanRunningChecker(func() bool { return allScan.isRunning() })
+	automation.SetScanRunningChecker(func() bool { return quest.AllScan.IsRunning() })
 }
 
 type (
@@ -45,9 +47,10 @@ type (
 	shotCleanView   = automation.ShotCleanView
 )
 
-// itoa 是根目录十余个业务文件（tasksync.go / taskscan_all.go / hideoutlevels.go / prereq.go /
+// itoa 是根目录十余个业务文件（hideoutlevels.go / prereq.go /
 // mobile.go / phone_*.go）一直在用的十进制整数拼接。迁移前它是 cleaner.go 底部那份手写实现，
 // 现在直接走标准库：两者对非负整数的输出逐字节一致，负数在新旧两边都没有调用点。
+// （tasksync.go / taskscan_all.go 已随 T09b 进 internal/quest，那边用自己的 itoa。）
 func itoa(n int) string { return strconv.Itoa(n) }
 
 // ===== 自动截图 =====

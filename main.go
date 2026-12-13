@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -62,127 +61,6 @@ func loadLayers() map[string]bool {
 		}
 	}
 	return out
-}
-
-// 任务勾选保存在 tasks-selected.json：电脑和手机共用同一份，换设备不用重新勾。
-var taskIDs = regexp.MustCompile(`^[0-9a-f]{24}$`)
-
-func selectedTasksPath() string {
-	if exeFolder == "" {
-		return "tasks-selected.json"
-	}
-	return filepath.Join(exeFolder, "tasks-selected.json")
-}
-
-type taskState struct {
-	IDs       []string `json:"ids"`
-	Done      []string `json:"done"`
-	Story     []string `json:"story,omitempty"`
-	StoryDone []string `json:"storyDone,omitempty"`
-
-	// 下面三样是 v1.1.69 起的「来源 / 代次」账本，老文件里没有，读到 nil 就当空。
-	//   Sources：这个 id 是谁写进来的（manual / shot / log / prereq）
-	//   Gens：这个 id 属于第几代（-1 = 说不清，清理旧代时不碰）
-	//   At：写进来那一刻的日志时间，和 quest-gen.json 的 cutoff 直接字符串比大小
-	Sources map[string]string `json:"sources,omitempty"`
-	Gens    map[string]int    `json:"gens,omitempty"`
-	At      map[string]string `json:"at,omitempty"`
-}
-
-func filterTaskIDs(in []string) []string {
-	ids := []string{}
-	for _, id := range in {
-		if taskIDs.MatchString(id) {
-			ids = append(ids, id)
-		}
-	}
-	return ids
-}
-
-// 剧情章节目录：id 是 story.json 里的小写短名，story = 进行中，storyDone = 已完成。
-var storyIDs = regexp.MustCompile(`^[a-z0-9-]{2,40}$`)
-
-func filterStoryIDs(in []string) []string {
-	ids := []string{}
-	for _, id := range in {
-		if storyIDs.MatchString(id) {
-			ids = append(ids, id)
-		}
-	}
-	return ids
-}
-
-// loadTaskState 读任务状态：ids = 进行中，done = 已完成。旧文件只有 ids 也能正常读。
-//
-// 三张账本表（sources / gens / at）在这里就初始化成空 map，**不留 nil**：
-// 老文件里没有这几段，读出来是 nil map，任何一处 `state.Sources[id] = …` 的裸赋值
-// 都会 panic（后台截图同步就在 goroutine 里，panic 直接带走整个进程）。
-// 空 map 不会污染文件：字段都带 omitempty，空 map 序列化时整段省略，
-// 所以「老文件读进来再写出去」的字节形状和以前一样。
-func loadTaskState() taskState {
-	state := taskState{
-		IDs:     []string{},
-		Done:    []string{},
-		Sources: map[string]string{},
-		Gens:    map[string]int{},
-		At:      map[string]string{},
-	}
-	data, err := os.ReadFile(selectedTasksPath())
-	if err != nil || !json.Valid(data) {
-		return state
-	}
-	var stored map[string]json.RawMessage
-	if json.Unmarshal(data, &stored) != nil {
-		return state
-	}
-	for _, key := range []string{"ids", "IDs"} {
-		var raw []string
-		if value, ok := stored[key]; ok && json.Unmarshal(value, &raw) == nil {
-			state.IDs = append(state.IDs, raw...)
-		}
-	}
-	for _, key := range []string{"done", "Done"} {
-		var raw []string
-		if value, ok := stored[key]; ok && json.Unmarshal(value, &raw) == nil {
-			state.Done = append(state.Done, raw...)
-		}
-	}
-	for _, key := range []string{"story", "Story"} {
-		var raw []string
-		if value, ok := stored[key]; ok && json.Unmarshal(value, &raw) == nil {
-			state.Story = append(state.Story, raw...)
-		}
-	}
-	for _, key := range []string{"storyDone", "StoryDone"} {
-		var raw []string
-		if value, ok := stored[key]; ok && json.Unmarshal(value, &raw) == nil {
-			state.StoryDone = append(state.StoryDone, raw...)
-		}
-	}
-	state.IDs = filterTaskIDs(state.IDs)
-	state.Done = filterTaskIDs(state.Done)
-	state.Story = filterStoryIDs(state.Story)
-	state.StoryDone = filterStoryIDs(state.StoryDone)
-	// 账本：老文件里没有这几段，读不到就留上面建好的空 map（表示「来源不明」）。
-	if value, ok := stored["sources"]; ok {
-		var m map[string]string
-		if json.Unmarshal(value, &m) == nil && m != nil {
-			state.Sources = m
-		}
-	}
-	if value, ok := stored["gens"]; ok {
-		var m map[string]int
-		if json.Unmarshal(value, &m) == nil && m != nil {
-			state.Gens = m
-		}
-	}
-	if value, ok := stored["at"]; ok {
-		var m map[string]string
-		if json.Unmarshal(value, &m) == nil && m != nil {
-			state.At = m
-		}
-	}
-	return state
 }
 
 const defaultFolder = `D:\TarkovScreenshots`

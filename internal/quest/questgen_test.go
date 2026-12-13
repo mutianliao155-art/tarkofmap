@@ -1,4 +1,4 @@
-package main
+package quest
 
 // 代次（prestige）与来源账本的单元测试。
 // 这一层的价值全在「该删的删、不该删的不动」，所以每条规则都单独钉一个用例。
@@ -15,7 +15,7 @@ func TestPlanQuestGenUpgrade(t *testing.T) {
 		{At: "2026-12-02 22:00:00", Profile: "aaaaaaaaaaaaaaaaaaaaaaaa"},
 		{At: "2026-12-02 23:00:01", Profile: "aaaaaaaaaaaaaaaaaaaaaaaa"},
 	}
-	plan := planQuestGen(questGenState{}, samples, now)
+	plan := planQuestGen(QuestGenState{}, samples, now)
 	if plan.Action != "upgrade" {
 		t.Fatalf("action = %q, want upgrade", plan.Action)
 	}
@@ -30,7 +30,7 @@ func TestPlanQuestGenUpgrade(t *testing.T) {
 // 没有 ProfileId（老版本日志）时，仍有 ProfileId 的分支不能把 cutoff 丢成空。
 func TestPlanQuestGenUpgradeNoProfile(t *testing.T) {
 	now := time.Date(2026, 12, 3, 1, 0, 0, 0, time.Local)
-	plan := planQuestGen(questGenState{}, nil, now)
+	plan := planQuestGen(QuestGenState{}, nil, now)
 	if plan.Action != "upgrade" || plan.Cutoff != "2026-12-03 01:00:00" {
 		t.Fatalf("plan = %+v", plan)
 	}
@@ -41,7 +41,7 @@ func TestPlanQuestGenUpgradeNoProfile(t *testing.T) {
 
 // 已经启用过、档案没变：什么都不做，cutoff 也不能被覆盖。
 func TestPlanQuestGenSteady(t *testing.T) {
-	st := questGenState{Profile: "aaaaaaaaaaaaaaaaaaaaaaaa", Gen: 0, Cutoff: "2026-12-01 00:00:00"}
+	st := QuestGenState{Profile: "aaaaaaaaaaaaaaaaaaaaaaaa", Gen: 0, Cutoff: "2026-12-01 00:00:00"}
 	samples := []profileSample{{At: "2026-12-02 23:00:01", Profile: "aaaaaaaaaaaaaaaaaaaaaaaa"}}
 	plan := planQuestGen(st, samples, time.Now())
 	if plan.Action != "sweep" {
@@ -55,7 +55,7 @@ func TestPlanQuestGenSteady(t *testing.T) {
 
 // 换了档案：抬 cutoff 到最近一次登录，并要求清理旧代日志结论。
 func TestPlanQuestGenProfileSwitch(t *testing.T) {
-	st := questGenState{Profile: "aaaaaaaaaaaaaaaaaaaaaaaa", Gen: 0, Cutoff: "2026-12-01 00:00:00"}
+	st := QuestGenState{Profile: "aaaaaaaaaaaaaaaaaaaaaaaa", Gen: 0, Cutoff: "2026-12-01 00:00:00"}
 	samples := []profileSample{{At: "2026-12-03 00:30:00", Profile: "bbbbbbbbbbbbbbbbbbbbbbbb"}}
 	plan := planQuestGen(st, samples, time.Now())
 	if plan.Action != "reset" {
@@ -70,23 +70,23 @@ func TestPlanQuestGenProfileSwitch(t *testing.T) {
 // 手动的、截图的、来源不明的、以及 cutoff 之后重新写的，一个都不能动。
 func TestDropStaleGenKeepsManualAndShot(t *testing.T) {
 	cutoff := "2026-12-02 23:00:00"
-	state := taskState{
+	state := TaskState{
 		IDs:  []string{"aaaaaaaaaaaaaaaaaaaaaa01", "aaaaaaaaaaaaaaaaaaaaaa02"},
 		Done: []string{"aaaaaaaaaaaaaaaaaaaaaa03", "aaaaaaaaaaaaaaaaaaaaaa04", "aaaaaaaaaaaaaaaaaaaaaa05", "aaaaaaaaaaaaaaaaaaaaaa06"},
 		Sources: map[string]string{
-			"aaaaaaaaaaaaaaaaaaaaaa01": srcLog,    // 旧代日志 → 摘（进行中）
-			"aaaaaaaaaaaaaaaaaaaaaa02": srcManual, // 手动 → 留
-			"aaaaaaaaaaaaaaaaaaaaaa03": srcLog,    // 旧代日志 → 摘
-			"aaaaaaaaaaaaaaaaaaaaaa04": srcShot,   // 截图 → 留
-			"aaaaaaaaaaaaaaaaaaaaaa05": srcPrereq, // 旧代推理 → 摘
+			"aaaaaaaaaaaaaaaaaaaaaa01": SrcLog,    // 旧代日志 → 摘（进行中）
+			"aaaaaaaaaaaaaaaaaaaaaa02": SrcManual, // 手动 → 留
+			"aaaaaaaaaaaaaaaaaaaaaa03": SrcLog,    // 旧代日志 → 摘
+			"aaaaaaaaaaaaaaaaaaaaaa04": SrcShot,   // 截图 → 留
+			"aaaaaaaaaaaaaaaaaaaaaa05": SrcPrereq, // 旧代推理 → 摘
 			// 06 没有来源记录 → 留（说不清就不删）
 		},
 		Gens: map[string]int{
-			"aaaaaaaaaaaaaaaaaaaaaa01": genUnknown,
+			"aaaaaaaaaaaaaaaaaaaaaa01": GenUnknown,
 			"aaaaaaaaaaaaaaaaaaaaaa02": 0,
-			"aaaaaaaaaaaaaaaaaaaaaa03": genUnknown,
+			"aaaaaaaaaaaaaaaaaaaaaa03": GenUnknown,
 			"aaaaaaaaaaaaaaaaaaaaaa04": 0,
-			"aaaaaaaaaaaaaaaaaaaaaa05": genUnknown,
+			"aaaaaaaaaaaaaaaaaaaaaa05": GenUnknown,
 		},
 		At: map[string]string{
 			"aaaaaaaaaaaaaaaaaaaaaa03": "2026-12-01 10:00:00", // 早于 cutoff
@@ -134,10 +134,10 @@ func TestDropStaleGenKeepsManualAndShot(t *testing.T) {
 
 // cutoff 之后重新写的日志条目算本代，必须保留（转生后玩家又交了一遍）。
 func TestDropStaleGenKeepsNewer(t *testing.T) {
-	state := taskState{
+	state := TaskState{
 		Done:    []string{"aaaaaaaaaaaaaaaaaaaaaa07"},
-		Sources: map[string]string{"aaaaaaaaaaaaaaaaaaaaaa07": srcLog},
-		Gens:    map[string]int{"aaaaaaaaaaaaaaaaaaaaaa07": genUnknown},
+		Sources: map[string]string{"aaaaaaaaaaaaaaaaaaaaaa07": SrcLog},
+		Gens:    map[string]int{"aaaaaaaaaaaaaaaaaaaaaa07": GenUnknown},
 		At:      map[string]string{"aaaaaaaaaaaaaaaaaaaaaa07": "2026-12-03 09:00:00"},
 	}
 	if gone := dropStaleGen(&state, "2026-12-02 23:00:00"); len(gone) != 0 {
@@ -147,9 +147,9 @@ func TestDropStaleGenKeepsNewer(t *testing.T) {
 
 // cutoff 为空（还没启用代次）时一律不动 —— 老用户第一次升级不能被凭空截断。
 func TestDropStaleGenNoCutoff(t *testing.T) {
-	state := taskState{
+	state := TaskState{
 		Done:    []string{"aaaaaaaaaaaaaaaaaaaaaa08"},
-		Sources: map[string]string{"aaaaaaaaaaaaaaaaaaaaaa08": srcLog},
+		Sources: map[string]string{"aaaaaaaaaaaaaaaaaaaaaa08": SrcLog},
 	}
 	if gone := dropStaleGen(&state, ""); len(gone) != 0 {
 		t.Fatalf("cutoff 空时不该摘：%v", gone)
@@ -158,7 +158,7 @@ func TestDropStaleGenNoCutoff(t *testing.T) {
 
 // 事件过滤：cutoff 之前的事件不进进度。
 func TestQuestFilterByCutoff(t *testing.T) {
-	events := []questEvent{
+	events := []QuestEvent{
 		{ID: "aaaaaaaaaaaaaaaaaaaaaa09", Kind: questDone, Time: "2026-11-30 23:41:08"},
 		{ID: "aaaaaaaaaaaaaaaaaaaaaa10", Kind: questDone, Time: "2026-12-02 23:41:08"},
 		{ID: "aaaaaaaaaaaaaaaaaaaaaa11", Kind: questDone, Time: ""},
@@ -174,26 +174,26 @@ func TestQuestFilterByCutoff(t *testing.T) {
 
 // markSource 不能把手动/截图降级成日志。
 func TestMarkSourceDoesNotDowngrade(t *testing.T) {
-	state := taskState{}
-	markSource(&state, "aaaaaaaaaaaaaaaaaaaaaa12", srcManual, "2026-12-03 00:00:00")
-	markSource(&state, "aaaaaaaaaaaaaaaaaaaaaa12", srcLog, "2026-12-03 01:00:00")
-	if state.Sources["aaaaaaaaaaaaaaaaaaaaaa12"] != srcManual {
+	state := TaskState{}
+	MarkSource(&state, "aaaaaaaaaaaaaaaaaaaaaa12", SrcManual, "2026-12-03 00:00:00")
+	MarkSource(&state, "aaaaaaaaaaaaaaaaaaaaaa12", SrcLog, "2026-12-03 01:00:00")
+	if state.Sources["aaaaaaaaaaaaaaaaaaaaaa12"] != SrcManual {
 		t.Fatalf("手动的被日志覆盖了：%v", state.Sources)
 	}
 
 	// 日志同步这一刻写进去的结论，来源是明确的 → 必须标 log。
-	state2 := taskState{}
-	markSource(&state2, "aaaaaaaaaaaaaaaaaaaaaa13", srcLog, "2026-12-03 01:00:00")
-	if state2.Sources["aaaaaaaaaaaaaaaaaaaaaa13"] != srcLog {
+	state2 := TaskState{}
+	MarkSource(&state2, "aaaaaaaaaaaaaaaaaaaaaa13", SrcLog, "2026-12-03 01:00:00")
+	if state2.Sources["aaaaaaaaaaaaaaaaaaaaaa13"] != SrcLog {
 		t.Fatalf("日志写进来的没标 log：%v", state2.Sources)
 	}
 	if state2.At["aaaaaaaaaaaaaaaaaaaaaa13"] != "2026-12-03 01:00:00" {
 		t.Fatalf("时刻没记上：%v", state2.At)
 	}
 	// 而「回填」只能补说不清的老数据，不能把已有的 manual 改掉。
-	state3 := taskState{Sources: map[string]string{"aaaaaaaaaaaaaaaaaaaaaa14": srcManual}}
-	backfillSource(&state3, "aaaaaaaaaaaaaaaaaaaaaa14", srcLog, "2026-12-03 01:00:00")
-	if state3.Sources["aaaaaaaaaaaaaaaaaaaaaa14"] != srcManual {
+	state3 := TaskState{Sources: map[string]string{"aaaaaaaaaaaaaaaaaaaaaa14": SrcManual}}
+	backfillSource(&state3, "aaaaaaaaaaaaaaaaaaaaaa14", SrcLog, "2026-12-03 01:00:00")
+	if state3.Sources["aaaaaaaaaaaaaaaaaaaaaa14"] != SrcManual {
 		t.Fatalf("回填把手动标记改了：%v", state3.Sources)
 	}
 }

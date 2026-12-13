@@ -1,4 +1,4 @@
-package main
+package quest
 
 // 日志同步写盘的三条回归（P0-3 / P0-4）：
 //  1. 老文件（还没有 sources / gens / at 账本）走失败事件不能 panic —— 以前是裸赋值 nil map；
@@ -17,13 +17,14 @@ import (
 	"testing"
 )
 
-// withQuestExeFolder 把 exeFolder 指到一个临时目录，可选地先写一份 tasks-selected.json。
+// withQuestExeFolder 把运行态目录（AppDir）指到一个临时目录，可选地先写一份 tasks-selected.json。
+// 迁移说明（T09b）：原实现直接改根目录的 exeFolder；本包里目录来源是注入的 AppDirProvider，
+// 所以这里换成 SetAppDirProvider，语义完全一样（都只影响本用例）。
 func withQuestExeFolder(t *testing.T, body string) string {
 	t.Helper()
 	dir := t.TempDir()
-	old := exeFolder
-	exeFolder = dir
-	t.Cleanup(func() { exeFolder = old })
+	SetAppDirProvider(func() string { return dir })
+	t.Cleanup(func() { SetAppDirProvider(func() string { return filepath.Join("..", "..") }) })
 	if body != "" {
 		if err := os.WriteFile(filepath.Join(dir, "tasks-selected.json"), []byte(body), 0o644); err != nil {
 			t.Fatalf("写测试文件失败：%v", err)
@@ -42,23 +43,23 @@ func withQuestExeFolder(t *testing.T, body string) string {
 }
 
 // 老文件没有账本表 → loadTaskState 以前给 nil map，失败事件那条
-// `state.Sources[ev.ID] = srcLog` 直接 panic。现在必须安静地跑完并落账。
+// `state.Sources[ev.ID] = SrcLog` 直接 panic。现在必须安静地跑完并落账。
 func TestParseQuestApplyOldStateFailEventNoPanic(t *testing.T) {
 	const taskID = "5c0bbaa886f7746941031d82"
 	// 老格式：只有 ids / done，没有 sources / gens / at。
 	dir := withQuestExeFolder(t, `{"ids":["`+taskID+`"],"done":[]}`)
 
-	ev := questEvent{ID: taskID, Kind: questFail, Time: "2026-12-09 10:00:00", Name: "测试任务"}
+	ev := QuestEvent{ID: taskID, Kind: questFail, Time: "2026-12-09 10:00:00", Name: "测试任务"}
 
-	first := parseQuestApply(dir, []questEvent{ev})
+	first := parseQuestApply(dir, []QuestEvent{ev})
 	if len(first.Failed) != 1 {
 		t.Fatalf("失败事件应该报一次，拿到 %d 条：%+v", len(first.Failed), first.Failed)
 	}
 	if !first.Changed {
 		t.Fatal("报了失败事件就应该写盘（Changed=true）")
 	}
-	state := loadTaskState()
-	if state.Sources[taskID] != srcLog {
+	state := LoadTaskState()
+	if state.Sources[taskID] != SrcLog {
 		t.Fatalf("失败事件应该落成 log 来源，实际 %q（整表 %v）", state.Sources[taskID], state.Sources)
 	}
 	if _, ok := state.Gens[taskID]; !ok {
@@ -69,7 +70,7 @@ func TestParseQuestApplyOldStateFailEventNoPanic(t *testing.T) {
 	}
 
 	// 同一批事件再来一次：seen 已提交，不该重复报。
-	second := parseQuestApply(dir, []questEvent{ev})
+	second := parseQuestApply(dir, []QuestEvent{ev})
 	if len(second.Failed) != 0 {
 		t.Fatalf("同一批失败事件不该重复报，拿到 %d 条", len(second.Failed))
 	}
@@ -90,9 +91,9 @@ func TestParseQuestApplySaveFailureKeepsEvent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ev := questEvent{ID: taskID, Kind: questFail, Time: "2026-12-09 10:00:00", Name: "测试任务"}
+	ev := QuestEvent{ID: taskID, Kind: questFail, Time: "2026-12-09 10:00:00", Name: "测试任务"}
 
-	first := parseQuestApply(dir, []questEvent{ev})
+	first := parseQuestApply(dir, []QuestEvent{ev})
 	if len(first.Failed) != 1 {
 		t.Fatalf("第一次应该报出这条失败事件，拿到 %d 条", len(first.Failed))
 	}
@@ -101,7 +102,7 @@ func TestParseQuestApplySaveFailureKeepsEvent(t *testing.T) {
 	}
 
 	// 关键断言：写盘没成功，这条事件下一次轮询必须还能报出来。
-	second := parseQuestApply(dir, []questEvent{ev})
+	second := parseQuestApply(dir, []QuestEvent{ev})
 	if len(second.Failed) != 1 {
 		t.Fatalf("写盘失败后事件被吞了：第二次只报出 %d 条（seen 不该在写盘之前提交）", len(second.Failed))
 	}
@@ -115,20 +116,20 @@ func TestParseQuestApplySaveFailureKeepsEvent(t *testing.T) {
 // markSourceForce 必须自己兜住 nil 账本：它是「老文件 + 后台 goroutine」这条路上的
 // 最后一处裸赋值风险（goroutine 里 panic 会直接把进程带走，recover 都在更外层）。
 func TestMarkSourceForceInitializesNilLedgers(t *testing.T) {
-	var state taskState // 三张表全是 nil，正是老文件读出来的样子
-	markSourceForce(&state, "aaaaaaaaaaaaaaaaaaaaaa01", srcLog, "2026-12-09 10:00:00")
+	var state TaskState // 三张表全是 nil，正是老文件读出来的样子
+	markSourceForce(&state, "aaaaaaaaaaaaaaaaaaaaaa01", SrcLog, "2026-12-09 10:00:00")
 	if state.Sources == nil || state.Gens == nil || state.At == nil {
 		t.Fatalf("markSourceForce 之后三张表都该可用，实际 sources=%v gens=%v at=%v",
 			state.Sources, state.Gens, state.At)
 	}
-	if state.Sources["aaaaaaaaaaaaaaaaaaaaaa01"] != srcLog {
+	if state.Sources["aaaaaaaaaaaaaaaaaaaaaa01"] != SrcLog {
 		t.Fatalf("来源没写上：%v", state.Sources)
 	}
 
 	// 手动 / 截图来源永不降级成 log。
-	manual := taskState{Sources: map[string]string{"aaaaaaaaaaaaaaaaaaaaaa02": srcManual}}
-	markSourceForce(&manual, "aaaaaaaaaaaaaaaaaaaaaa02", srcLog, "2026-12-09 10:00:00")
-	if manual.Sources["aaaaaaaaaaaaaaaaaaaaaa02"] != srcManual {
+	manual := TaskState{Sources: map[string]string{"aaaaaaaaaaaaaaaaaaaaaa02": SrcManual}}
+	markSourceForce(&manual, "aaaaaaaaaaaaaaaaaaaaaa02", SrcLog, "2026-12-09 10:00:00")
+	if manual.Sources["aaaaaaaaaaaaaaaaaaaaaa02"] != SrcManual {
 		t.Fatalf("手动的被日志覆盖了：%v", manual.Sources)
 	}
 }
@@ -147,7 +148,7 @@ func TestMutateTaskStateSerializesWriters(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < perWriter; i++ {
 				id := fmt.Sprintf("%02d%022d", w, i) // 24 位十六进制（filterTaskIDs 的闸门）
-				err := mutateTaskState(func(state *taskState) (bool, error) {
+				err := MutateTaskState(func(state *TaskState) (bool, error) {
 					state.IDs = append(state.IDs, id)
 					return true, nil
 				})
@@ -164,7 +165,7 @@ func TestMutateTaskStateSerializesWriters(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	state := loadTaskState()
+	state := LoadTaskState()
 	if len(state.IDs) != writers*perWriter {
 		t.Fatalf("并发写丢了条目：想要 %d 条，实际 %d 条", writers*perWriter, len(state.IDs))
 	}

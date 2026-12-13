@@ -1,4 +1,4 @@
-package main
+package quest
 
 import (
 	"os"
@@ -7,17 +7,19 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"tarkovmap/internal/ocr"
 )
 
 func TestNormOCR(t *testing.T) {
 	cases := map[string]string{
 		"撤 离 点 （ 地 下 室 ）": "撤离点地下室",
-		"撇 离 点":         "撤离点",
-		"  找到撤离点 ":     "找到撤离点",
-		"ZB-1012":       "zb1012",
-		"湿 活 - ２":      "湿活2",
-		"惩罚者 - ５":      "惩罚者5",
-		"１２３":          "123",
+		"撇 离 点":           "撤离点",
+		"  找到撤离点 ":        "找到撤离点",
+		"ZB-1012":         "zb1012",
+		"湿 活 - ２":         "湿活2",
+		"惩罚者 - ５":         "惩罚者5",
+		"１２３":             "123",
 	}
 	for in, want := range cases {
 		if got := normOCR(in); got != want {
@@ -90,8 +92,8 @@ func TestMatchTasks(t *testing.T) {
 		"影子雇员",
 		"小 本 生 意 - 3  海关",
 		"储备专家 等级 4",
-		"塔科夫式手豌",  // 认错一个字
-		"找到撤离点",   // 不是任务名
+		"塔科夫式手豌", // 认错一个字
+		"找到撤离点",  // 不是任务名
 	}
 	matches, unknown := matchTasks(lines, names)
 	got := map[string]int{}
@@ -116,7 +118,7 @@ func TestOCRImage(t *testing.T) {
 	if _, err := os.Stat(path); err != nil {
 		t.Skip("sample image missing")
 	}
-	lines, err := ocrLines(path, 30*time.Second, 1)
+	lines, err := ocr.Lines(path, 30*time.Second, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +126,7 @@ func TestOCRImage(t *testing.T) {
 	for _, l := range lines {
 		t.Logf("  %s", l)
 	}
-	matches, unknown := matchTasks(lines, taskNames("."))
+	matches, unknown := matchTasks(lines, TaskNames("."))
 	t.Logf("matches: %v", matches)
 	t.Logf("unknown: %v", unknown)
 	if len(matches) < 4 {
@@ -133,7 +135,7 @@ func TestOCRImage(t *testing.T) {
 }
 
 func TestRowBands(t *testing.T) {
-	rows := []ocrRow{
+	rows := []ocr.Row{
 		{X: 10, Y: 100, W: 40, H: 20, Text: "海关"},
 		{X: 500, Y: 102, W: 80, H: 20, Text: "进行中!"},
 		{X: 300, Y: 100, W: 120, H: 20, Text: "医疗隐私 - 5"},
@@ -154,8 +156,8 @@ func TestRowStatus(t *testing.T) {
 		// 目标做完但还没交任务：状态列还是「进行中！」+ 100%，必须判 active，点位不能收起来。
 		"海关 | 医疗隐私 - 5 | 进 行 中 ! | 100%": "active",
 		// OCR 实测会把 100% 认成「1 00 ％」，进度兜底不能因此失效。
-		"海关 | 医疗隐私 - 5 | 1 00 ％": "done",
-		"海关 | 医疗隐私 - 5 | 24 ％":  "",
+		"海关 | 医疗隐私 - 5 | 1 00 ％":  "done",
+		"海关 | 医疗隐私 - 5 | 24 ％":    "",
 		"海关 | 医疗隐私 - 5 | 进 行 中 !": "active",
 		"海关 | 医疗隐私 - 5":           "",
 	}
@@ -168,7 +170,7 @@ func TestRowStatus(t *testing.T) {
 
 func TestMatchRowTasksStatus(t *testing.T) {
 	names := []string{"医疗隐私 - 5", "湿活 - 5"}
-	rows := []ocrRow{
+	rows := []ocr.Row{
 		{X: 300, Y: 100, W: 120, H: 20, Text: "医疗隐私 - 5"},
 		{X: 600, Y: 100, W: 80, H: 20, Text: "已完成"},
 		{X: 300, Y: 140, W: 100, H: 20, Text: "湿活 - 5"},
@@ -195,7 +197,7 @@ func TestSplitColumnsBasic(t *testing.T) {
 	b := ocrBand{
 		Center: 111,
 		Height: 20,
-		Cells: []ocrRow{
+		Cells: []ocr.Row{
 			// 名称列：x/width=0.117，cy=110，距中心线 1。
 			{X: 300, Y: 100, W: 200, H: 20, Text: "医疗隐私 - 5"},
 			// 同列带内的干扰项：cy=106，比名称列更偏离中心线（不该被选）。
@@ -228,7 +230,7 @@ func TestSplitColumnsBasic(t *testing.T) {
 		t.Fatalf("statusOf(nil)=%q want 空", got)
 	}
 	// 状态锚点也认「已完成」这条：# 状态词表与 rowStatus 共用同一套归一化。
-	doneBand := ocrBand{Center: 111, Height: 20, Cells: []ocrRow{
+	doneBand := ocrBand{Center: 111, Height: 20, Cells: []ocr.Row{
 		{X: 300, Y: 100, W: 200, H: 20, Text: "医疗隐私 - 5"},
 		{X: 1300, Y: 101, W: 90, H: 20, Text: "已完成 ✓"},
 	}}
@@ -245,10 +247,10 @@ func TestSplitColumnsDropsRightHalf(t *testing.T) {
 	b := ocrBand{
 		Center: 111,
 		Height: 20,
-		Cells: []ocrRow{
-			{X: 200, Y: 106, W: 200, H: 20, Text: "医疗隐私 - 5"}, // x/width=0.078, cy=116
+		Cells: []ocr.Row{
+			{X: 200, Y: 106, W: 200, H: 20, Text: "医疗隐私 - 5"},  // x/width=0.078, cy=116
 			{X: 1400, Y: 101, W: 160, H: 20, Text: "剩余 12 小时"}, // x/width=0.547, cy=111
-			{X: 1300, Y: 101, W: 90, H: 20, Text: "进行中!"},       // x/width=0.508 状态列
+			{X: 1300, Y: 101, W: 90, H: 20, Text: "进行中!"},      // x/width=0.508 状态列
 		},
 	}
 	cols := splitColumns(b, width)
@@ -262,7 +264,7 @@ func TestSplitColumnsDropsRightHalf(t *testing.T) {
 		t.Fatalf("右半屏参与了名称候选：选中 %+v", cols.Name)
 	}
 	// 只有右半屏像名字时，宁可不给名称列（Valid 靠状态锚点撑着），也不许越过丢弃线。
-	onlyRight := ocrBand{Center: 111, Height: 20, Cells: []ocrRow{
+	onlyRight := ocrBand{Center: 111, Height: 20, Cells: []ocr.Row{
 		{X: 1400, Y: 101, W: 160, H: 20, Text: "剩余 12 小时"},
 		{X: 1300, Y: 101, W: 90, H: 20, Text: "进行中!"},
 	}}
@@ -281,7 +283,7 @@ func TestSplitColumnsFallback(t *testing.T) {
 	b := ocrBand{
 		Center: 110,
 		Height: 20,
-		Cells: []ocrRow{
+		Cells: []ocr.Row{
 			{X: 300, Y: 100, W: 200, H: 20, Text: "医疗隐私 - 5"},
 			{X: 1300, Y: 101, W: 90, H: 20, Text: "进行中!"},
 		},
@@ -303,11 +305,11 @@ func TestSplitColumnsFallback(t *testing.T) {
 func TestMatchRowTasksWStatusFromStatusColumn(t *testing.T) {
 	const width = 2560
 	names := []string{"医疗隐私 - 5"}
-	rows := []ocrRow{
+	rows := []ocr.Row{
 		// 名称列左侧的残留字样：在 colNameMax 内，但纵向偏 10，不抢名称列。
 		{X: 60, Y: 90, W: 100, H: 20, Text: "已完成"},
-		{X: 300, Y: 100, W: 200, H: 20, Text: "医疗隐私 - 5"},  // cy=110 压中心线
-		{X: 1300, Y: 100, W: 90, H: 20, Text: "进行中!"},        // cy=110，状态列
+		{X: 300, Y: 100, W: 200, H: 20, Text: "医疗隐私 - 5"}, // cy=110 压中心线
+		{X: 1300, Y: 100, W: 90, H: 20, Text: "进行中!"},     // cy=110，状态列
 	}
 
 	matches, _ := matchRowTasksW(rows, names, width)
@@ -335,7 +337,7 @@ func TestMatchRowTasksWStatusFromStatusColumn(t *testing.T) {
 
 	// 状态列在、名称列没切出来时，必须走整行逐格回退（不上半个切列）：
 	// 这一行的任务名只在右侧那一格里，回退路径仍应认出它 —— 切列失败不等于整行丢掉。
-	statusOnly := []ocrRow{
+	statusOnly := []ocr.Row{
 		{X: 1300, Y: 100, W: 90, H: 20, Text: "进行中!"},
 		{X: 1400, Y: 100, W: 160, H: 20, Text: "医疗隐私 - 5"},
 	}
@@ -359,7 +361,7 @@ func TestOCRRowStatusImage(t *testing.T) {
 	if _, err := os.Stat(path); err != nil {
 		t.Skip("sample image missing")
 	}
-	rows, err := ocrRows(path, 30*time.Second, 1)
+	rows, err := ocr.Rows(path, 30*time.Second, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -425,7 +427,7 @@ func TestBestNameInPrefersNumberedSegment(t *testing.T) {
 	taskLevelByName = map[string]int{
 		"惩罚者 - 1": 0,
 		"惩罚者 - 2": 10,
-		"湿活 - 5":   8,
+		"湿活 - 5":  8,
 	}
 	defer func() { taskLevelByName = oldLevels }()
 
@@ -519,7 +521,7 @@ func TestTaskLevelByNameConcurrent(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := 0; i < rounds; i++ {
-				if got := taskNames(dir); len(got) == 0 {
+				if got := TaskNames(dir); len(got) == 0 {
 					t.Errorf("taskNames 读不到任务名")
 					return
 				}

@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"path/filepath"
 	"time"
+
+	"tarkovmap/internal/quest"
 )
 
 // serveJSONWithETag / etagMatches 已搬到 internal/assets/etag.go（强 ETag + 304 的语义
@@ -347,8 +349,8 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 		}
 		if taskID := r.URL.Query().Get("id"); taskID != "" {
 			name := loadTaskPoints().TaskPointName(taskID)
-			if lib := loadQuestLibrary(exeFolder); lib.name[taskID] != "" {
-				name = lib.name[taskID]
+			if lib := loadQuestLibrary(exeFolder); lib.NameOf(taskID) != "" {
+				name = lib.NameOf(taskID)
 			}
 			json.NewEncoder(w).Encode(taskNeedsOf(taskID, name))
 			return
@@ -436,7 +438,9 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 		// 全扫正在跑时直接拒掉单张扫描：两边会同时起 OCR（runOcr 里还有一道闸门，
 		// 但排队会把全扫的每一页都拖慢，慢到超时就被 forceKillTree 打掉 → 漏任务）。
 		// 409 而不是排队等：全扫一跑就是十几页，等完用户早以为「点了没反应」。
-		if allScan.isRunning() {
+		// 迁移说明（T09b）：AllScan 已随 taskscan_all.go 进 internal/quest，
+		// 这里直接读 quest.AllScan（包级单例）的导出方法，不再走根目录包级变量。
+		if quest.AllScan.IsRunning() {
 			w.WriteHeader(http.StatusConflict)
 			json.NewEncoder(w).Encode(map[string]string{"error": "全扫正在进行，先等它跑完再点「抓一张」"})
 			return
@@ -466,7 +470,7 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		if r.Method == http.MethodGet {
-			json.NewEncoder(w).Encode(allScan.snapshot())
+			json.NewEncoder(w).Encode(quest.AllScan.Snapshot())
 			return
 		}
 		if r.Method != http.MethodPost {
@@ -477,7 +481,7 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 			http.Error(w, "Invalid origin", 403)
 			return
 		}
-		if !allScan.start("准备：把鼠标放到任务列表上") {
+		if !quest.AllScan.Start("准备：把鼠标放到任务列表上") {
 			json.NewEncoder(w).Encode(map[string]string{"error": "上一次全扫还没结束"})
 			return
 		}
