@@ -1,6 +1,6 @@
 //go:build windows
 
-package main
+package winos
 
 // 显示器伽马：直接改显示器的查找表（gamma ramp），不碰游戏文件、不注入进程。
 // 夜图、室内、雾天太黑时把暗部抬起来，退出程序或点「还原」立刻恢复。
@@ -11,7 +11,7 @@ package main
 //	→ SetDeviceGammaRamp(HDC, WORD[3][256]) → DeleteDC
 //
 // 这张表和显卡驱动里的亮度/对比度是同一层，被任务管理器强杀时不会自动还原，
-// 所以启动时先按 gamma-state.json 还原一次（recoverGammaOnStart）。
+// 所以启动时先按 gamma-state.json 还原一次（RecoverGammaOnStart）。
 
 import (
 	"encoding/json"
@@ -58,41 +58,41 @@ type displayDeviceW struct {
 
 // ===== 参数与预设 =====
 
-type gammaParams struct {
+type GammaParams struct {
 	Gamma       float64 `json:"gamma"`       // 越大暗部越亮，1 是不处理
 	Brightness  float64 `json:"brightness"`  // 整体加减亮度
 	Contrast    float64 `json:"contrast"`    // 1 是不处理，小于 1 压对比
 	Temperature float64 `json:"temperature"` // 负偏冷、正偏暖
 }
 
-var defaultGammaParams = gammaParams{Gamma: 1, Brightness: 0, Contrast: 1, Temperature: 0}
+var defaultGammaParams = GammaParams{Gamma: 1, Brightness: 0, Contrast: 1, Temperature: 0}
 
-type gammaPreset struct {
+type GammaPreset struct {
 	ID     string      `json:"id"`
 	Name   string      `json:"name"`
 	Note   string      `json:"note"`
-	Params gammaParams `json:"params"`
+	Params GammaParams `json:"params"`
 }
 
-// gammaPresets 是按实战场景调好的几档，数值取自同类工具的常用区间：
+// GammaPresets 是按实战场景调好的几档，数值取自同类工具的常用区间：
 // gamma 0.4~2.6、brightness ±0.3、contrast 0.4~1.6、temperature ±1。
-var gammaPresets = []gammaPreset{
+var GammaPresets = []GammaPreset{
 	{ID: "default", Name: "原始", Note: "不做处理（等于还原）", Params: defaultGammaParams},
-	{ID: "soft", Name: "轻度提亮", Note: "整体抬一点，色调不变", Params: gammaParams{Gamma: 1.15, Brightness: 0.02, Contrast: 1.03}},
-	{ID: "forest", Name: "森林 / 林地", Note: "树线阴影里也能看清人", Params: gammaParams{Gamma: 1.35, Brightness: 0.04, Contrast: 1.06, Temperature: 0.05}},
-	{ID: "night", Name: "夜战", Note: "最黑的一档，暗处细节最多", Params: gammaParams{Gamma: 1.55, Brightness: 0.06, Contrast: 1.02}},
-	{ID: "flat", Name: "去灰", Note: "压低对比，雾天/雪地不发白", Params: gammaParams{Gamma: 1.25, Contrast: 0.94}},
-	{ID: "sharp", Name: "冷色清晰", Note: "偏冷，边缘更跳", Params: gammaParams{Gamma: 1.10, Brightness: 0.01, Contrast: 1.10, Temperature: -0.25}},
-	{ID: "warm", Name: "暖色护眼", Note: "偏暖，久看不刺眼", Params: gammaParams{Gamma: 1.05, Contrast: 0.98, Temperature: 0.35}},
+	{ID: "soft", Name: "轻度提亮", Note: "整体抬一点，色调不变", Params: GammaParams{Gamma: 1.15, Brightness: 0.02, Contrast: 1.03}},
+	{ID: "forest", Name: "森林 / 林地", Note: "树线阴影里也能看清人", Params: GammaParams{Gamma: 1.35, Brightness: 0.04, Contrast: 1.06, Temperature: 0.05}},
+	{ID: "night", Name: "夜战", Note: "最黑的一档，暗处细节最多", Params: GammaParams{Gamma: 1.55, Brightness: 0.06, Contrast: 1.02}},
+	{ID: "flat", Name: "去灰", Note: "压低对比，雾天/雪地不发白", Params: GammaParams{Gamma: 1.25, Contrast: 0.94}},
+	{ID: "sharp", Name: "冷色清晰", Note: "偏冷，边缘更跳", Params: GammaParams{Gamma: 1.10, Brightness: 0.01, Contrast: 1.10, Temperature: -0.25}},
+	{ID: "warm", Name: "暖色护眼", Note: "偏暖，久看不刺眼", Params: GammaParams{Gamma: 1.05, Contrast: 0.98, Temperature: 0.35}},
 }
 
-func findGammaPreset(id string) (gammaPreset, bool) {
-	for _, preset := range gammaPresets {
+func findGammaPreset(id string) (GammaPreset, bool) {
+	for _, preset := range GammaPresets {
 		if preset.ID == id {
 			return preset, true
 		}
 	}
-	return gammaPreset{}, false
+	return GammaPreset{}, false
 }
 
 // ===== 曲线与寻址 =====
@@ -123,7 +123,7 @@ func clamp01(v float64) float64 {
 // buildRamp 把四个参数压成 3×256 的查找表。
 // 顺序：先 gamma（pow(v, 1/gamma)，所以 gamma>1 时暗部抬起来），
 // 再对比（绕 0.5 缩放），再亮度，最后按色温给三个通道各加一点偏移。
-func buildRamp(p gammaParams) [rampEntries]uint16 {
+func buildRamp(p GammaParams) [rampEntries]uint16 {
 	var ramp [rampEntries]uint16
 	gamma := clampRange(p.Gamma, 0.4, 2.6)
 	brightness := clampRange(p.Brightness, -0.3, 0.3)
@@ -194,7 +194,7 @@ var gammaState struct {
 	sync.Mutex
 	applied  bool
 	preset   string
-	params   gammaParams
+	params   GammaParams
 	monitors int
 	err      string
 	hotkeys  bool
@@ -205,19 +205,39 @@ func init() {
 	gammaState.params = defaultGammaParams
 }
 
+// HotkeysEnabled 读全局快捷键总开关（存在 gamma-state.json 的 hotkeys 字段里）。
+//
+// 这一个是「状态」，不是「快捷键表」：/hotkeys 的 GET/POST 回包都要它，
+// heartbeat 的指纹也要它。以前根目录直接 gammaState.Lock() 读字段，迁包之后
+// 状态留在子包里，只能经这两个导出的存取器取 —— 加锁语义原样保留。
+func HotkeysEnabled() bool {
+	gammaState.Lock()
+	enabled := gammaState.hotkeys
+	gammaState.Unlock()
+	return enabled
+}
+
+// SetHotkeysEnabled 改总开关并落盘。页面勾选框与 Ctrl+Alt+0~7 走的是同一个值。
+func SetHotkeysEnabled(on bool) {
+	gammaState.Lock()
+	gammaState.hotkeys = on
+	gammaState.Unlock()
+	SaveGammaState()
+}
+
 type gammaStateFile struct {
 	Applied  bool        `json:"applied"`
 	Preset   string      `json:"preset"`
-	Params   gammaParams `json:"params"`
+	Params   GammaParams `json:"params"`
 	Hotkeys  bool        `json:"hotkeys"`
 	Monitors int         `json:"monitors"`
 }
 
 func gammaStatePath() string {
-	if exeFolder == "" {
+	if appDir() == "" {
 		return "gamma-state.json"
 	}
-	return filepath.Join(exeFolder, "gamma-state.json")
+	return filepath.Join(appDir(), "gamma-state.json")
 }
 
 func loadGammaStateFile() gammaStateFile {
@@ -233,7 +253,7 @@ func loadGammaStateFile() gammaStateFile {
 	return st
 }
 
-func saveGammaState() {
+func SaveGammaState() {
 	gammaState.Lock()
 	st := gammaStateFile{
 		Applied:  gammaState.applied,
@@ -244,16 +264,16 @@ func saveGammaState() {
 	}
 	gammaState.Unlock()
 	data, err := json.MarshalIndent(st, "", "  ")
-	if err != nil || exeFolder == "" {
+	if err != nil || appDir() == "" {
 		return
 	}
-	// 原子写：这个文件是启动时 recoverGammaOnStart 的输入，半截 JSON 会被
+	// 原子写：这个文件是启动时 RecoverGammaOnStart 的输入，半截 JSON 会被
 	// loadGammaStateFile 判为无效、直接当默认值，表现为"上次的伽马没还原"。
 	_ = writeFileAtomic(gammaStatePath(), data)
 }
 
 // gammaApply 把参数写到每一台显示器，返回成功的显示器数量。
-func gammaApply(p gammaParams) (int, error) {
+func gammaApply(p GammaParams) (int, error) {
 	ramp := buildRamp(p)
 	names := monitorNames()
 	if len(names) == 0 {
@@ -278,8 +298,8 @@ func gammaApply(p gammaParams) (int, error) {
 	return applied, nil
 }
 
-// gammaApplyPreset 套用一个预设；返回状态。
-func gammaApplyPreset(id string) (bool, string) {
+// GammaApplyPreset 套用一个预设；返回状态。
+func GammaApplyPreset(id string) (bool, string) {
 	preset, ok := findGammaPreset(id)
 	if !ok {
 		return false, "没有这个预设"
@@ -298,13 +318,13 @@ func gammaApplyPreset(id string) (bool, string) {
 	}
 	message := gammaState.err
 	gammaState.Unlock()
-	saveGammaState()
+	SaveGammaState()
 	logEvent("gamma: preset=%s monitors=%d err=%q", preset.ID, applied, message)
 	return err == nil, message
 }
 
-// gammaApplyParams 用界面上的四个滑块直接调。
-func gammaApplyParams(p gammaParams) (bool, string) {
+// GammaApplyParams 用界面上的四个滑块直接调。
+func GammaApplyParams(p GammaParams) (bool, string) {
 	applied, err := gammaApply(p)
 	gammaState.Lock()
 	gammaState.preset = "custom"
@@ -319,14 +339,14 @@ func gammaApplyParams(p gammaParams) (bool, string) {
 	}
 	message := gammaState.err
 	gammaState.Unlock()
-	saveGammaState()
+	SaveGammaState()
 	logEvent("gamma: custom %.2f/%.2f/%.2f/%.2f monitors=%d err=%q",
 		p.Gamma, p.Brightness, p.Contrast, p.Temperature, applied, message)
 	return err == nil, message
 }
 
-// gammaReset 还原成显示器原始查找表。
-func gammaReset() {
+// GammaReset 还原成显示器原始查找表。
+func GammaReset() {
 	applied, err := gammaApply(defaultGammaParams)
 	gammaState.Lock()
 	gammaState.applied = false
@@ -338,11 +358,11 @@ func gammaReset() {
 		gammaState.err = err.Error()
 	}
 	gammaState.Unlock()
-	saveGammaState()
+	SaveGammaState()
 	logEvent("gamma: reset monitors=%d err=%v", applied, err)
 }
 
-func gammaSnapshot() map[string]any {
+func GammaSnapshot() map[string]any {
 	gammaState.Lock()
 	defer gammaState.Unlock()
 	return map[string]any{
@@ -352,7 +372,7 @@ func gammaSnapshot() map[string]any {
 		"monitors": gammaState.monitors,
 		"error":    gammaState.err,
 		"hotkeys":  gammaState.hotkeys,
-		"presets":  gammaPresets,
+		"presets":  GammaPresets,
 		"limits": map[string]any{
 			"gamma":       []float64{0.4, 2.6},
 			"brightness":  []float64{-0.3, 0.3},
@@ -362,19 +382,19 @@ func gammaSnapshot() map[string]any {
 	}
 }
 
-// gammaShutdown 在正常退出路径上还原；没应用过就不碰，免得白写一遍查找表。
-func gammaShutdown() {
+// GammaShutdown 在正常退出路径上还原；没应用过就不碰，免得白写一遍查找表。
+func GammaShutdown() {
 	gammaState.Lock()
 	applied := gammaState.applied
 	gammaState.Unlock()
 	if applied {
-		gammaReset()
+		GammaReset()
 	}
 }
 
-// recoverGammaOnStart 处理「上次被强杀／断电」的遗留：查找表还挂着偏色，先还原。
+// RecoverGammaOnStart 处理「上次被强杀／断电」的遗留：查找表还挂着偏色，先还原。
 // 正常的退出路径会自己还原，这条只在异常退出后起作用。
-func recoverGammaOnStart() {
+func RecoverGammaOnStart() {
 	st := loadGammaStateFile()
 	gammaState.Lock()
 	gammaState.hotkeys = st.Hotkeys
@@ -389,7 +409,7 @@ func recoverGammaOnStart() {
 	gammaState.params = defaultGammaParams
 	gammaState.monitors = applied
 	gammaState.Unlock()
-	saveGammaState()
+	SaveGammaState()
 	logEvent("gamma: 上次未还原，已恢复默认 monitors=%d err=%v", applied, err)
 }
 
@@ -400,9 +420,9 @@ func keyDown(vk int) bool {
 	return int16(r) < 0
 }
 
-// startGammaHotkeys 保留旧入口只为兼容调用点；真正的轮询已经搬到 hotkeys.go 的
-// startHotkeys（同一套 GetAsyncKeyState 轮询，但组合键可配、动作可扩展）。
+// StartGammaHotkeys 保留旧入口只为兼容调用点；真正的轮询已经搬到同目录 hotkeys.go 的
+// StartHotkeys（同一套 GetAsyncKeyState 轮询，但组合键可配、动作可扩展）。
 // 两套同时跑会让同一个键触发两次，所以这里只做一次转调。
-func startGammaHotkeys() {
-	startHotkeys()
+func StartGammaHotkeys() {
+	StartHotkeys()
 }

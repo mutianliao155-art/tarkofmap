@@ -260,7 +260,7 @@ func TestHotkeyDispatchNonBlockingAndDedup(t *testing.T) {
 	d := newHotkeyDispatcher(1)
 	started := make(chan string, 4)
 	release := make(chan struct{})
-	go d.run(func(a hotkeyAction) {
+	go d.Run(func(a hotkeyAction) {
 		started <- a.ID
 		<-release
 	})
@@ -274,17 +274,17 @@ func TestHotkeyDispatchNonBlockingAndDedup(t *testing.T) {
 	}()
 
 	begin := time.Now()
-	if !d.submit(hotkeyAction{ID: "shot"}) {
+	if !d.Submit(hotkeyAction{ID: "shot"}) {
 		t.Fatalf("队列空时应能排上")
 	}
 	if elapsed := time.Since(begin); elapsed > 100*time.Millisecond {
-		t.Fatalf("submit 阻塞了 %s，轮询线程会被拖住", elapsed)
+		t.Fatalf("Submit 阻塞了 %s，轮询线程会被拖住", elapsed)
 	}
-	if d.submit(hotkeyAction{ID: "shot"}) {
+	if d.Submit(hotkeyAction{ID: "shot"}) {
 		t.Fatalf("同一动作还在执行，必须被防重入挡掉（长按不能堆 goroutine）")
 	}
 	<-started // worker 已取走并卡在 release 上
-	if !d.submit(hotkeyAction{ID: "topmost"}) {
+	if !d.Submit(hotkeyAction{ID: "topmost"}) {
 		t.Fatalf("worker 取走动作后队列应为空，另一个动作可以排上")
 	}
 	close(release)
@@ -298,20 +298,20 @@ func TestHotkeyDispatchNonBlockingAndDedup(t *testing.T) {
 	}
 }
 
-// 队列满时 submit 必须立刻回 false，不能阻塞轮询线程。
+// 队列满时 Submit 必须立刻回 false，不能阻塞轮询线程。
 func TestHotkeyDispatchQueueFullDoesNotBlock(t *testing.T) {
 	d := newHotkeyDispatcher(1)
-	if !d.submit(hotkeyAction{ID: "a"}) {
+	if !d.Submit(hotkeyAction{ID: "a"}) {
 		t.Fatalf("队列空时应能排上")
 	}
 	begin := time.Now()
-	if d.submit(hotkeyAction{ID: "b"}) {
+	if d.Submit(hotkeyAction{ID: "b"}) {
 		t.Fatalf("队列已满，应拒绝")
 	}
 	if elapsed := time.Since(begin); elapsed > 100*time.Millisecond {
-		t.Fatalf("队列满时 submit 阻塞了 %s", elapsed)
+		t.Fatalf("队列满时 Submit 阻塞了 %s", elapsed)
 	}
-	if d.submit(hotkeyAction{ID: "a"}) {
+	if d.Submit(hotkeyAction{ID: "a"}) {
 		t.Fatalf("被拒绝的动作不能残留重入占位")
 	}
 }
@@ -320,13 +320,13 @@ func TestHotkeyDispatchQueueFullDoesNotBlock(t *testing.T) {
 func TestHotkeyDispatcherSurvivesPanic(t *testing.T) {
 	withTempExeFolder(t)
 	d := newHotkeyDispatcher(2)
-	go d.run(runHotkeyAction)
+	go d.Run(runHotkeyAction)
 
 	done := make(chan struct{})
-	if !d.submit(hotkeyAction{ID: "boom", run: func() { panic("boom") }}) {
+	if !d.Submit(hotkeyAction{ID: "boom", Run: func() { panic("boom") }}) {
 		t.Fatalf("boom 应能排上")
 	}
-	if !d.submit(hotkeyAction{ID: "ok", run: func() { close(done) }}) {
+	if !d.Submit(hotkeyAction{ID: "ok", Run: func() { close(done) }}) {
 		t.Fatalf("ok 应能排上")
 	}
 	select {

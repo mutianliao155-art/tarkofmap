@@ -3,17 +3,20 @@ package main
 // automation_bridge.go 是 internal/automation 与根目录之间的唯一接缝。
 //
 // 自动截图与截图清理/HIPS 批处理全部进了子包，但根目录其余文件（routes_system.go /
-// heartbeat_windows.go / phone_board.go / phone_snap.go / hotkeys.go /
-// main.go / winui.go / ui_windows.go）仍然照旧调 tryAutoShot / pressShotKey / listShotFiles /
+// winos_bridge.go / phone_board.go / phone_snap.go /
+// main.go）仍然照旧调 tryAutoShot / pressShotKey / listShotFiles /
 // flushShotMarks / itoa 这些名字。（taskscan_all.go 已随 T09b 进 internal/quest，
 // 它现在直接调 automation 的导出函数，不再经这里。）
 //
 // 这里只做三件事：
 //  1. init() 把两个外部依赖注入子包：程序目录（exeFolder）、全扫是否在跑（quest.AllScan.IsRunning）。
-//     子包因此对根目录零依赖 —— 它自己声明 user32/kernel32 的过程，不再借 winui.go 的包级变量；
+//     子包因此对根目录零依赖 —— 它自己声明 user32/kernel32 的过程，不再借别人的包级变量；
 //  2. 类型别名：autoShotConfig / autoShotView / shotBinding / shotCleanConfig 等，
 //     让调用点与测试里的类型声明一个字都不用改；
 //  3. 薄转发函数，签名与迁移前逐字一致；另外保留 itoa（根目录十余个业务文件在用）。
+//
+// T11 起这里不再有 procCloseHandle：它原来只服务 mini_remote.go 与 ui_windows.go，
+// 这两个文件连同 kernel32 句柄一起迁进了 internal/winos（见那里的 winui.go）。
 
 import (
 	"strconv"
@@ -22,13 +25,6 @@ import (
 	"tarkovmap/internal/automation"
 	"tarkovmap/internal/quest"
 )
-
-// procCloseHandle 关句柄，mini_remote.go 与 ui_windows.go 的进程句柄还在用它。
-//
-// 它原来长在根目录 autoshot.go 顶部那组 Win32 过程里；autoshot.go 迁进 internal/automation
-// 之后子包自己声明了一份新的（不依赖根目录），而根目录这两个调用点仍需要一份 ——
-// 就放在桥接文件里，不去动 winui.go 的包级变量。
-var procCloseHandle = kernel32.NewProc("CloseHandle")
 
 func init() {
 	automation.SetAppDirProvider(func() string { return exeFolder })

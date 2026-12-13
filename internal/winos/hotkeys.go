@@ -1,6 +1,6 @@
 //go:build windows
 
-package main
+package winos
 
 // 全局快捷键：不注册系统热键（RegisterHotKey 要挂在有消息循环的窗口线程上），
 // 沿用 gamma.go 那套 40ms 轮询 GetAsyncKeyState 的做法 —— 只在「刚按下的那一拍」触发，
@@ -19,21 +19,24 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"tarkovmap/internal/automation"
+	"tarkovmap/internal/peek"
 )
 
-// hotkeyCombo 是一个组合键。Key 用可读名字（"0".."9" / "A".."Z" / "F1".."F12"），
+// HotkeyCombo 是一个组合键。Key 用可读名字（"0".."9" / "A".."Z" / "F1".."F12"），
 // 存进 JSON 也是这个名字 —— 存虚拟键码的话，用户手改文件时得先查表，没法用。
-type hotkeyCombo struct {
+type HotkeyCombo struct {
 	Ctrl  bool   `json:"ctrl"`
 	Alt   bool   `json:"alt"`
 	Shift bool   `json:"shift"`
 	Key   string `json:"key"`
 }
 
-func (c hotkeyCombo) empty() bool { return c.Key == "" }
+func (c HotkeyCombo) empty() bool { return c.Key == "" }
 
-// label 是给界面看的一行字，顺序固定 Ctrl+Alt+Shift+键。
-func (c hotkeyCombo) label() string {
+// Label 是给界面看的一行字，顺序固定 Ctrl+Alt+Shift+键。
+func (c HotkeyCombo) Label() string {
 	if c.empty() {
 		return "未设置"
 	}
@@ -90,58 +93,65 @@ func keyCode(name string) (int, bool) {
 	return 0, false
 }
 
-// hotkeyAction 是一条可绑定的动作。run 为 nil 表示这条动作由页面自己处理（只在这里登记组合键）。
-type hotkeyAction struct {
+// HotkeyAction 是一条可绑定的动作。run 为 nil 表示这条动作由页面自己处理（只在这里登记组合键）。
+type HotkeyAction struct {
 	ID      string
 	Name    string
-	Default hotkeyCombo
-	run     func()
+	Default HotkeyCombo
+	Run     func()
 }
 
-// hotkeyBase 是小地图进程要连的主进程地址，main 启动时填。
+// hotkeyBase 是小地图进程要连的主进程地址，main 启动时经 SetHotkeyBase 填。
 var hotkeyBase string
+
+// SetHotkeyBase 记下主进程的监听地址：mini-toggle 那条动作要拿它去起/停小地图子进程。
+// 迁移前是根目录 main.go 直接赋值 `hotkeyBase = url`（同一个包，随便写）；
+// 迁包之后状态留在子包里，只能经这个入口写。
+func SetHotkeyBase(url string) {
+	hotkeyBase = url
+}
 
 // hotkeyActions 返回全部动作（含伽马预设那 7 条 + 还原）。
 // 顺序就是页面上的顺序：先常用动作，再伽马。
-func hotkeyActions() []hotkeyAction {
-	acts := []hotkeyAction{
+func hotkeyActions() []HotkeyAction {
+	acts := []HotkeyAction{
 		// 默认不用 Ctrl+Alt+M：那个组合键在小地图窗口进程里是「切换点击穿透」，
 		// 主进程再用同一个键会把窗口直接关掉 —— 用户想穿透结果窗口没了。
-		{ID: "mini-toggle", Name: "开关小地图窗口", Default: hotkeyCombo{Ctrl: true, Alt: true, Key: "N"},
-			run: func() {
+		{ID: "mini-toggle", Name: "开关小地图窗口", Default: HotkeyCombo{Ctrl: true, Alt: true, Key: "N"},
+			Run: func() {
 				if hotkeyBase == "" {
 					return
 				}
-				if _, err := toggleMiniWindow(hotkeyBase); err != nil {
+				if _, err := ToggleMiniWindow(hotkeyBase); err != nil {
 					logEvent("hotkey mini-toggle err=%v", err)
 				}
 			}},
-		{ID: "topmost", Name: "主窗口置顶开关（只窗口模式）", Default: hotkeyCombo{Ctrl: true, Alt: true, Key: "T"},
-			run: func() {
-				on := !mainTopmostState()
-				if _, err := mainTopmost(on); err != nil {
+		{ID: "topmost", Name: "主窗口置顶开关（只窗口模式）", Default: HotkeyCombo{Ctrl: true, Alt: true, Key: "T"},
+			Run: func() {
+				on := !MainTopmostState()
+				if _, err := MainTopmost(on); err != nil {
 					logEvent("hotkey topmost err=%v", err)
 				}
 			}},
-		{ID: "autoshot", Name: "按一次截图键（同「测试截图」）", Default: hotkeyCombo{Ctrl: true, Alt: true, Key: "S"},
-			run: func() {
-				if ok, reason := tryAutoShot(); !ok {
+		{ID: "autoshot", Name: "按一次截图键（同「测试截图」）", Default: HotkeyCombo{Ctrl: true, Alt: true, Key: "S"},
+			Run: func() {
+				if ok, reason := automation.TryAutoShot(); !ok {
 					logEvent("hotkey autoshot skipped: %s", reason)
 				}
 			}},
-		{ID: "gamma-reset", Name: "还原显示器提亮", Default: hotkeyCombo{Ctrl: true, Alt: true, Key: "0"},
-			run: func() { gammaReset() }},
+		{ID: "gamma-reset", Name: "还原显示器提亮", Default: HotkeyCombo{Ctrl: true, Alt: true, Key: "0"},
+			Run: func() { GammaReset() }},
 		// 鼠标取价：收起旧浮层 → 抓光标周围一小块屏幕 → 立刻亮「识别中…」→
 		// OCR 认出鼠标指着的那件物品 → 卡片换成结果（失败也换，换成错误提示）。
-		// 顺序在 peekInteractive 里，别在这里拆开重排：浮层与抓屏互相污染（见那里的注释）。
+		// 顺序在 peek.Interactive 里，别在这里拆开重排：浮层与抓屏互相污染（见那里的注释）。
 		//
 		// 日志照样保留一份出口：浮层 6 秒就没了，用户回头想核「刚才认的是哪件、
 		// 三个价是多少、耗了多久、为什么失败」只能查 app.log。
 		//
 		// 默认 Ctrl+Alt+Z：与伽马那 0~7 和 N/T/S 都不撞，也不占游戏常用的 F 键。
-		{ID: "peek", Name: "鼠标取价（光标处的物品价格）", Default: hotkeyCombo{Ctrl: true, Alt: true, Key: "Z"},
-			run: func() {
-				res := peekInteractive()
+		{ID: "peek", Name: "鼠标取价（光标处的物品价格）", Default: HotkeyCombo{Ctrl: true, Alt: true, Key: "Z"},
+			Run: func() {
+				res := peek.Interactive()
 				if res.Err != "" {
 					logEvent("hotkey peek failed: %s", res.Err)
 					return
@@ -150,16 +160,16 @@ func hotkeyActions() []hotkeyAction {
 					res.Item.Name, res.Flea, res.Avg24, res.Base, res.Text, res.Lines, res.Ms)
 			}},
 	}
-	for i, preset := range gammaPresets {
+	for i, preset := range GammaPresets {
 		if preset.ID == "default" {
 			continue
 		}
 		p := preset
-		acts = append(acts, hotkeyAction{
+		acts = append(acts, HotkeyAction{
 			ID:      "gamma-" + p.ID,
 			Name:    "提亮预设：" + p.Name,
-			Default: hotkeyCombo{Ctrl: true, Alt: true, Key: fmt.Sprint(i)},
-			run:     func() { gammaApplyPreset(p.ID) },
+			Default: HotkeyCombo{Ctrl: true, Alt: true, Key: fmt.Sprint(i)},
+			Run:     func() { GammaApplyPreset(p.ID) },
 		})
 	}
 	return acts
@@ -168,23 +178,23 @@ func hotkeyActions() []hotkeyAction {
 // ===== 持久化 =====
 
 type hotkeyFile struct {
-	Bindings map[string]hotkeyCombo `json:"bindings"`
+	Bindings map[string]HotkeyCombo `json:"bindings"`
 }
 
 var (
 	hotkeyMu    sync.Mutex
-	hotkeyState = map[string]hotkeyCombo{}
+	hotkeyState = map[string]HotkeyCombo{}
 )
 
-func hotkeyPath() string {
-	if exeFolder == "" {
+func HotkeyPath() string {
+	if appDir() == "" {
 		return "hotkeys.json"
 	}
-	return filepath.Join(exeFolder, "hotkeys.json")
+	return filepath.Join(appDir(), "hotkeys.json")
 }
 
-func defaultHotkeys() map[string]hotkeyCombo {
-	out := make(map[string]hotkeyCombo)
+func defaultHotkeys() map[string]HotkeyCombo {
+	out := make(map[string]HotkeyCombo)
 	for _, a := range hotkeyActions() {
 		out[a.ID] = a.Default
 	}
@@ -195,7 +205,7 @@ func defaultHotkeys() map[string]hotkeyCombo {
 // 这样以后新增动作时，老用户的文件不用改也能用上新动作。
 func loadHotkeys() {
 	state := defaultHotkeys()
-	data, err := os.ReadFile(hotkeyPath())
+	data, err := os.ReadFile(HotkeyPath())
 	if err == nil && json.Valid(data) {
 		var f hotkeyFile
 		if json.Unmarshal(data, &f) == nil {
@@ -205,7 +215,7 @@ func loadHotkeys() {
 				}
 				if combo.empty() {
 					// 显式存了空键 = 用户把这条关掉了，别用默认值盖回来。
-					state[id] = hotkeyCombo{}
+					state[id] = HotkeyCombo{}
 					continue
 				}
 				if _, ok := keyCode(combo.Key); ok {
@@ -221,12 +231,12 @@ func loadHotkeys() {
 
 func saveHotkeys() {
 	hotkeyMu.Lock()
-	bindings := make(map[string]hotkeyCombo, len(hotkeyState))
+	bindings := make(map[string]HotkeyCombo, len(hotkeyState))
 	for k, v := range hotkeyState {
 		bindings[k] = v
 	}
 	hotkeyMu.Unlock()
-	if exeFolder == "" {
+	if appDir() == "" {
 		return
 	}
 	data, err := json.MarshalIndent(hotkeyFile{Bindings: bindings}, "", "  ")
@@ -235,12 +245,12 @@ func saveHotkeys() {
 	}
 	// 原子写：改键一次写一次，半截 JSON 会被 loadHotkeys 当成"没有文件"，
 	// 用户的自定义键位静默回到默认。
-	_ = writeFileAtomic(hotkeyPath(), data)
+	_ = writeFileAtomic(HotkeyPath(), data)
 }
 
-func hotkeySnapshot() []map[string]any {
+func HotkeySnapshot() []map[string]any {
 	hotkeyMu.Lock()
-	current := make(map[string]hotkeyCombo, len(hotkeyState))
+	current := make(map[string]HotkeyCombo, len(hotkeyState))
 	for k, v := range hotkeyState {
 		current[k] = v
 	}
@@ -251,16 +261,16 @@ func hotkeySnapshot() []map[string]any {
 		out = append(out, map[string]any{
 			"id": a.ID, "name": a.Name,
 			"ctrl": combo.Ctrl, "alt": combo.Alt, "shift": combo.Shift, "key": combo.Key,
-			"label":   combo.label(),
-			"default": a.Default.label(),
+			"label":   combo.Label(),
+			"default": a.Default.Label(),
 			"changed": combo != a.Default,
 		})
 	}
 	return out
 }
 
-// setHotkey 写一条动作的组合键并落盘。空 combo 表示「这条不绑定」。
-func setHotkey(id string, combo hotkeyCombo) error {
+// SetHotkey 写一条动作的组合键并落盘。空 combo 表示「这条不绑定」。
+func SetHotkey(id string, combo HotkeyCombo) error {
 	known := false
 	for _, a := range hotkeyActions() {
 		if a.ID == id {
@@ -283,16 +293,16 @@ func setHotkey(id string, combo hotkeyCombo) error {
 	return nil
 }
 
-func resetHotkeys() {
+func ResetHotkeys() {
 	hotkeyMu.Lock()
 	hotkeyState = defaultHotkeys()
 	hotkeyMu.Unlock()
 	saveHotkeys()
 }
 
-// hotkeyConflicts 找出重复绑定：同一个组合键挂到两个动作上时，只有先命中的那个会跑，
+// HotkeyConflicts 找出重复绑定：同一个组合键挂到两个动作上时，只有先命中的那个会跑，
 // 界面上必须提示出来，否则用户会以为「改了没用」。
-func hotkeyConflicts() []string {
+func HotkeyConflicts() []string {
 	seen := map[string][]string{}
 	for _, a := range hotkeyActions() {
 		hotkeyMu.Lock()
@@ -301,7 +311,7 @@ func hotkeyConflicts() []string {
 		if combo.empty() {
 			continue
 		}
-		seen[combo.label()] = append(seen[combo.label()], a.Name)
+		seen[combo.Label()] = append(seen[combo.Label()], a.Name)
 	}
 	var out []string
 	for label, names := range seen {
@@ -316,25 +326,22 @@ func hotkeyConflicts() []string {
 
 // ===== 轮询 =====
 
-// startHotkeys 起轮询。总开关还是 gamma-state 里的 hotkeys 那个字段，
+// StartHotkeys 起轮询。总开关还是 gamma-state 里的 hotkeys 那个字段，
 // 页面上从「热键 Ctrl+Alt+0~7」改叫「全局快捷键总开关」。
-func startHotkeys() {
+func StartHotkeys() {
 	loadHotkeys()
 	// 后台 worker 串行执行动作；轮询循环只负责判断，不再被截图/HTTP 卡住。
-	go hotkeyDispatch.run(runHotkeyAction)
+	go hotkeyDispatch.Run(RunHotkeyAction)
 	go func() {
 		prev := map[string]bool{}
 		for {
 			time.Sleep(40 * time.Millisecond)
-			gammaState.Lock()
-			enabled := gammaState.hotkeys
-			gammaState.Unlock()
-			if !enabled {
+			if !HotkeysEnabled() {
 				prev = map[string]bool{}
 				continue
 			}
 			hotkeyMu.Lock()
-			snapshot := make(map[string]hotkeyCombo, len(hotkeyState))
+			snapshot := make(map[string]HotkeyCombo, len(hotkeyState))
 			for k, v := range hotkeyState {
 				snapshot[k] = v
 			}
@@ -347,7 +354,7 @@ func startHotkeys() {
 			}
 			for _, a := range hotkeyActions() {
 				combo := snapshot[a.ID]
-				if combo.empty() || a.run == nil {
+				if combo.empty() || a.Run == nil {
 					continue
 				}
 				vk, ok := keyCode(combo.Key)
@@ -358,7 +365,7 @@ func startHotkeys() {
 					modsOK["shift"] == combo.Shift
 				if down && !prev[a.ID] {
 					// 只入队、不在这里跑：动作再慢也不耽误下一次采样。
-					hotkeyDispatch.submit(a)
+					hotkeyDispatch.Submit(a)
 				}
 				prev[a.ID] = down
 			}
@@ -377,23 +384,23 @@ func startHotkeys() {
 // 同一个动作还在排队/执行时不再入队，长按既不会堆 goroutine，也不会把消息循环堵住。
 const hotkeyQueueCap = 4
 
-// hotkeyDispatcher 把动作从轮询线程挪到后台执行，submit 永不阻塞。
-type hotkeyDispatcher struct {
-	queue   chan hotkeyAction
+// HotkeyDispatcher 把动作从轮询线程挪到后台执行，Submit 永不阻塞。
+type HotkeyDispatcher struct {
+	queue   chan HotkeyAction
 	mu      sync.Mutex
 	pending map[string]bool
 }
 
-func newHotkeyDispatcher(buf int) *hotkeyDispatcher {
+func NewHotkeyDispatcher(buf int) *HotkeyDispatcher {
 	if buf < 1 {
 		buf = 1
 	}
-	return &hotkeyDispatcher{queue: make(chan hotkeyAction, buf), pending: map[string]bool{}}
+	return &HotkeyDispatcher{queue: make(chan HotkeyAction, buf), pending: map[string]bool{}}
 }
 
-// submit 尝试把动作丢进队列，永不阻塞。返回 false 表示这次没排上：
+// Submit 尝试把动作丢进队列，永不阻塞。返回 false 表示这次没排上：
 // 该动作已经在排队/执行中（防长按堆积），或者队列被别的动作占满了。
-func (d *hotkeyDispatcher) submit(a hotkeyAction) bool {
+func (d *HotkeyDispatcher) Submit(a HotkeyAction) bool {
 	d.mu.Lock()
 	if d.pending[a.ID] {
 		d.mu.Unlock()
@@ -410,32 +417,32 @@ func (d *hotkeyDispatcher) submit(a hotkeyAction) bool {
 	}
 }
 
-func (d *hotkeyDispatcher) release(id string) {
+func (d *HotkeyDispatcher) release(id string) {
 	d.mu.Lock()
 	delete(d.pending, id)
 	d.mu.Unlock()
 }
 
 // run 是后台 worker：串行执行（伽马预设的先后顺序必须保持），
-// 每个动作结束都释放重入占位。动作自己的 panic 由 runHotkeyAction 兜住，
+// 每个动作结束都释放重入占位。动作自己的 panic 由 RunHotkeyAction 兜住，
 // 不会把 worker 带走。
-func (d *hotkeyDispatcher) run(run func(hotkeyAction)) {
+func (d *HotkeyDispatcher) Run(exec func(HotkeyAction)) {
 	for a := range d.queue {
-		run(a)
+		exec(a)
 		d.release(a.ID)
 	}
 }
 
 // hotkeyDispatch 是全局唯一的那条派发队列。
-var hotkeyDispatch = newHotkeyDispatcher(hotkeyQueueCap)
+var hotkeyDispatch = NewHotkeyDispatcher(hotkeyQueueCap)
 
-// runHotkeyAction 单条动作的 panic 不能把整个轮询协程带走 —— 否则一个动作出错，
+// RunHotkeyAction 单条动作的 panic 不能把整个轮询协程带走 —— 否则一个动作出错，
 // 后面所有快捷键（包括还原提亮）全哑，用户还找不到原因。
-func runHotkeyAction(a hotkeyAction) {
+func RunHotkeyAction(a HotkeyAction) {
 	defer func() {
 		if r := recover(); r != nil {
 			logEvent("hotkey %s panic: %v", a.ID, r)
 		}
 	}()
-	a.run()
+	a.Run()
 }

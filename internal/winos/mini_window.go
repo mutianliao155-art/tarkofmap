@@ -1,10 +1,10 @@
 //go:build windows
 
-package main
+package winos
 
 // 小地图窗口的透明度、鼠标穿透与位置。
 //
-// 透明是**逐像素**的：WebView2 走视觉托管（DirectComposition，见 ui_windows.go 的
+// 透明是**逐像素**的：WebView2 走视觉托管（DirectComposition，见 ui.go 的
 // createMiniWebview Composition:true），页面里画成透明的像素立刻透出背后的游戏画面 ——
 // DWM 在合成层直接做，0 延迟、0 截屏、录屏/串流里照常可见。所以：
 //   - 底板与楼体填充的浓淡由页面自己的 CSS 变量决定（--panel-alpha / --fill-alpha），
@@ -92,7 +92,7 @@ var (
 )
 
 // 用到的 Win32 过程。GetCursorPos / GetSystemMetrics / SetWindowPos / EnumWindows
-// / GetClassNameW 在 ui_windows.go 已经声明过，直接用。
+// / GetClassNameW 在 ui.go 已经声明过，直接用。
 //
 // 以前这里还挂着 SetLayeredWindowAttributes 与
 // GetDC/ReleaseDC/DeleteObject/CreateCompatibleDC/CreateDIBSection/SelectObject/BitBlt
@@ -232,7 +232,7 @@ var (
 	miniPatchDone bool
 )
 
-type miniWindowState struct {
+type MiniWindowState struct {
 	Opacity      float64 `json:"opacity"`      // 0.15 ~ 1
 	ClickThrough bool    `json:"clickThrough"` // true = 鼠标穿透（默认）
 	X            int     `json:"x,omitempty"`  // 窗口左上角，0 表示还没拖过（用居中）
@@ -241,22 +241,22 @@ type miniWindowState struct {
 
 // 默认 0.92 且穿透：0.92 时底板几乎不透明但楼体填充还透出一点地形，
 // 滑块可以从 0%（纯线框透视）一路拖到 100%（实心板），写回 mini-window.json。
-var defaultMiniWindowState = miniWindowState{Opacity: 0.92, ClickThrough: true}
+var defaultMiniWindowState = MiniWindowState{Opacity: 0.92, ClickThrough: true}
 
 var miniState struct {
 	sync.Mutex
-	value miniWindowState
+	value MiniWindowState
 	set   bool
 }
 
 func miniStatePath() string {
-	if exeFolder == "" {
+	if appDir() == "" {
 		return "mini-window.json"
 	}
-	return filepath.Join(exeFolder, "mini-window.json")
+	return filepath.Join(appDir(), "mini-window.json")
 }
 
-func loadMiniWindowState() miniWindowState {
+func LoadMiniWindowState() MiniWindowState {
 	miniState.Lock()
 	defer miniState.Unlock()
 	if miniState.set {
@@ -264,7 +264,7 @@ func loadMiniWindowState() miniWindowState {
 	}
 	st := defaultMiniWindowState
 	if data, err := os.ReadFile(miniStatePath()); err == nil && json.Valid(data) {
-		var stored miniWindowState
+		var stored MiniWindowState
 		if json.Unmarshal(data, &stored) == nil {
 			st = stored
 		}
@@ -274,12 +274,12 @@ func loadMiniWindowState() miniWindowState {
 	return st
 }
 
-func saveMiniWindowState(st miniWindowState) (miniWindowState, error) {
+func SaveMiniWindowState(st MiniWindowState) (MiniWindowState, error) {
 	st.Opacity = clampRange(st.Opacity, miniOpacityMin, miniOpacityMax)
 	miniState.Lock()
 	miniState.value, miniState.set = st, true
 	miniState.Unlock()
-	if exeFolder == "" {
+	if appDir() == "" {
 		return st, nil
 	}
 	data, err := json.MarshalIndent(st, "", "  ")
@@ -290,10 +290,10 @@ func saveMiniWindowState(st miniWindowState) (miniWindowState, error) {
 	return st, writeFileAtomicNoSync(miniStatePath(), data)
 }
 
-// mergeMiniWindowState 把请求里带了的那几项盖到现有状态上。
+// MergeMiniWindowState 把请求里带了的那几项盖到现有状态上。
 // 页面只改透明度、热键只改穿透、拖动只改位置，各自只发自己那一段，
 // 缺项保持原值 —— 否则"只改穿透"会把透明度一起拉回默认。
-func mergeMiniWindowState(cur miniWindowState, opacity *float64, clickThrough *bool, x, y *int) miniWindowState {
+func MergeMiniWindowState(cur MiniWindowState, opacity *float64, clickThrough *bool, x, y *int) MiniWindowState {
 	next := cur
 	if opacity != nil {
 		next.Opacity = *opacity
@@ -409,7 +409,7 @@ func initLayered(hwnd uintptr) {
 	installMiniWindowProc(hwnd)
 	// 子窗清刷这里先跑一次，后面 loopMiniWindowState 每轮还会重扫（WebView2 异步建窗）。
 	enableWebviewTransparency(hwnd)
-	logEvent("mini pixel transparency mode: opacity=%.2f (page alpha, no layered style)", loadMiniWindowState().Opacity)
+	logEvent("mini pixel transparency mode: opacity=%.2f (page alpha, no layered style)", LoadMiniWindowState().Opacity)
 }
 
 // miniExStyleNeedsFix 回答「扩展样式里的鼠标穿透位是不是跟期望状态对不上」。
@@ -432,7 +432,7 @@ func miniExStyleNeedsFix(ex uintptr, clickThrough bool) bool {
 // 加 WS_EX_LAYERED 会把两条合成路径拧在一起。每改一次窗口样式，WebView2 都会重建
 // 合成面、把已经合成的那帧丢掉，表现出来就是画面跟着闪。
 // 透明度的浓淡由页面 CSS 变量负责，Go 侧不下发任何整窗 alpha。
-func applyMiniWindowState(hwnd uintptr, st miniWindowState) {
+func applyMiniWindowState(hwnd uintptr, st MiniWindowState) {
 	if hwnd == 0 {
 		return
 	}
@@ -682,7 +682,7 @@ func cursorInHotZone(hwnd uintptr) (inHot, inWindow bool, r winRect, ok bool) {
 	return false, true, r, true
 }
 
-// clampMiniRect 把窗口左上角夹进虚拟桌面 [vx, vx+vw) × [vy, vy+vh)。
+// ClampMiniRect 把窗口左上角夹进虚拟桌面 [vx, vx+vw) × [vy, vy+vh)。
 //
 // 纯函数，不碰 Win32：调用方从 virtualScreenRect() 拿桌面矩形，测试可以随便构造。
 // 允许负坐标（主屏左侧/上方的副屏，窗口坐标可能就是 -1920 这类值），
@@ -690,7 +690,7 @@ func cursorInHotZone(hwnd uintptr) (inHot, inWindow bool, r winRect, ok bool) {
 // 保住了这一条，窗口就永远拖得回来。
 //
 // w/h 传 0（窗口还没建出来、量不到尺寸）时按「左上角不出界」处理，与旧行为一致。
-func clampMiniRect(x, y, w, h, vx, vy, vw, vh int) (int, int) {
+func ClampMiniRect(x, y, w, h, vx, vy, vw, vh int) (int, int) {
 	if vw <= 0 || vh <= 0 {
 		// 桌面矩形不可信：原样返回，别把好坐标改成 0。
 		return x, y
@@ -734,7 +734,7 @@ func clampInt(v, low, high int) int {
 
 // virtualScreenRect 返回虚拟桌面矩形 (x, y, w, h)，左/上副屏时 x/y 是负数。
 // 四个指标拿不到（0 或负）时退回主屏 (0, 0, cxScreen, cyScreen)；
-// 主屏也拿不到就返回全 0，clampMiniRect 见到 vw<=0 会原样放行。
+// 主屏也拿不到就返回全 0，ClampMiniRect 见到 vw<=0 会原样放行。
 func virtualScreenRect() (int, int, int, int) {
 	vx, _, _ := procGetSystemMetrics.Call(smXVirtualScreen)
 	vy, _, _ := procGetSystemMetrics.Call(smYVirtualScreen)
@@ -753,19 +753,19 @@ func virtualScreenRect() (int, int, int, int) {
 
 // clampMiniPosition 把存下来的位置收回到虚拟桌面内（换过分辨率/拔过副屏时不至于开在墙外）。
 // w/h 是窗口尺寸，量不到就传 0。
-func clampMiniPosition(st miniWindowState, w, h int) (int, int) {
+func clampMiniPosition(st MiniWindowState, w, h int) (int, int) {
 	vx, vy, vw, vh := virtualScreenRect()
-	return clampMiniRect(st.X, st.Y, w, h, vx, vy, vw, vh)
+	return ClampMiniRect(st.X, st.Y, w, h, vx, vy, vw, vh)
 }
 
-// findMiniWindow 找小地图窗口。主进程靠它在「还原位置」时把窗口摆回默认角落。
-// findMiniWindow 取小地图窗口句柄。
+// FindMiniWindow 找小地图窗口。主进程靠它在「还原位置」时把窗口摆回默认角落。
+// FindMiniWindow 取小地图窗口句柄。
 //
 // 注意：进程里能拿到的最外层窗口不是 "webview" 那个类 —— 那是 WebView2 的
 // 宿主子窗。UpdateLayeredWindow 只接受**顶层**窗口（哪怕子窗也读得出
 // WS_EX_LAYERED 位，调用照样返回 ERROR_INVALID_PARAMETER），所以这里必须
 // 一路 GetParent / GetWindow(GW_OWNER) 爬到根，再返回根窗口。
-func findMiniWindow() uintptr {
+func FindMiniWindow() uintptr {
 	cls, err := syscall.UTF16PtrFromString("webview")
 	if err != nil {
 		return 0
@@ -793,14 +793,14 @@ func findMiniWindow() uintptr {
 	return hwnd
 }
 
-// nudgeMiniWindow 把一次位移交给小地图窗口执行（标题条拖动用）。
+// NudgeMiniWindow 把一次位移交给小地图窗口执行（标题条拖动用）。
 //
 // 主进程收到页面的 POST /mini-window/nudge 后调这里：找到小地图窗口，
 // PostMessage 一个 wmMiniDrag，由窗口自己的 wndproc 做 SetWindowPos。
 // 不走 MoveWindow 是因为窗口属于子进程，跨进程 SetWindowPos 也成，
 // 但让窗口自己动能顺带把位置变化记进状态（它的监视循环会读 rect 并保存）。
-func nudgeMiniWindow(dx, dy int) (x, y int, ok bool) {
-	hwnd := findMiniWindow()
+func NudgeMiniWindow(dx, dy int) (x, y int, ok bool) {
+	hwnd := FindMiniWindow()
 	if hwnd == 0 {
 		return 0, 0, false
 	}
@@ -813,9 +813,9 @@ func nudgeMiniWindow(dx, dy int) (x, y int, ok bool) {
 	return x, y, true
 }
 
-// resetMiniPosition 把小地图摆回右上角并记进状态文件。
-func resetMiniPosition() (x, y int, ok bool) {
-	hwnd := findMiniWindow()
+// ResetMiniPosition 把小地图摆回右上角并记进状态文件。
+func ResetMiniPosition() (x, y int, ok bool) {
+	hwnd := FindMiniWindow()
 	if hwnd == 0 {
 		return 0, 0, false
 	}
@@ -828,15 +828,15 @@ func resetMiniPosition() (x, y int, ok bool) {
 	x = int(cx) - w - 24
 	y = 24
 	procSetWindowPos.Call(hwnd, hwndTopmost, uintptr(x), uintptr(y), 0, 0, swpNoSize|swpNoActivate)
-	st := loadMiniWindowState()
+	st := LoadMiniWindowState()
 	st.X, st.Y = x, y
-	saveMiniWindowState(st)
+	SaveMiniWindowState(st)
 	logEvent("mini position reset %d,%d", x, y)
 	return x, y, true
 }
 
 // hasMiniPosition 判断状态里有没有记住过位置。
-func hasMiniPosition(st miniWindowState) bool {
+func hasMiniPosition(st MiniWindowState) bool {
 	return st.X != 0 || st.Y != 0
 }
 
@@ -850,20 +850,20 @@ func newMiniStateClient(base string) *miniStateClient {
 	return &miniStateClient{base: base, http: &http.Client{Timeout: 1500 * time.Millisecond}}
 }
 
-func (c *miniStateClient) get() (miniWindowState, error) {
+func (c *miniStateClient) get() (MiniWindowState, error) {
 	res, err := c.http.Get(c.base + "/mini/state")
 	if err != nil {
-		return miniWindowState{}, err
+		return MiniWindowState{}, err
 	}
 	defer res.Body.Close()
-	var st miniWindowState
+	var st MiniWindowState
 	if err := json.NewDecoder(res.Body).Decode(&st); err != nil {
-		return miniWindowState{}, err
+		return MiniWindowState{}, err
 	}
 	return st, nil
 }
 
-func (c *miniStateClient) post(st miniWindowState) (miniWindowState, error) {
+func (c *miniStateClient) post(st MiniWindowState) (MiniWindowState, error) {
 	body, err := json.Marshal(st)
 	if err != nil {
 		return st, err
@@ -873,7 +873,7 @@ func (c *miniStateClient) post(st miniWindowState) (miniWindowState, error) {
 		return st, err
 	}
 	defer res.Body.Close()
-	var out miniWindowState
+	var out MiniWindowState
 	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
 		return st, err
 	}
@@ -898,8 +898,8 @@ const (
 // 这里**不**做任何整窗 alpha 计算与下发：窗口是视觉托管窗，浓淡由页面像素决定。
 func loopMiniWindowState(base string, hwnd uintptr) {
 	client := newMiniStateClient(base)
-	var st miniWindowState // 主进程认可的权威状态
-	var last miniWindowState
+	var st MiniWindowState // 主进程认可的权威状态
+	var last MiniWindowState
 	var have bool
 	var prevM bool
 

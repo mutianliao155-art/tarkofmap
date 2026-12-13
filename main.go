@@ -262,14 +262,16 @@ func main() {
 	// 截图目录里的任务界面会自动 OCR 并写回进度，不需要切窗口。
 	startTaskSync(folder, exeFolder)
 	// 显示器伽马：先把上次异常退出没还原的还原掉，再挂热键（Ctrl+Alt+0~7）。
+	// 实现在 internal/winos（gamma.go），这里只经 winos_bridge.go 的薄转发调。
 	// defer 放在这里，窗口关掉、回退浏览器这两条正常退出路径都会执行还原。
 	recoverGammaOnStart()
 	defer gammaShutdown()
 	// 退出前把内存里的自动截图标记落盘：markAutoShot 只在距上次落盘 10 秒以上才写，
 	// 最后几次按键 otherwise 会随进程一起消失，那些截图以后被当成手动图、永远清不掉。
 	defer flushShotMarks()
-	// 全局快捷键（含伽马那几条）统一由 hotkeys.go 轮询；小地图开关这个动作要连主进程。
-	hotkeyBase = url
+	// 全局快捷键（含伽马那几条）统一由 internal/winos 轮询；小地图开关这条动作要连主进程，
+	// 所以要把监听地址交给它。迁移前是直接赋值同一个包里的 hotkeyBase，现在走桥接转发。
+	setHotkeyBase(url)
 	startGammaHotkeys()
 	app := handler(folder, logs, logErr, false)
 	desktop := http.NewServeMux()

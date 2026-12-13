@@ -1,6 +1,6 @@
 //go:build windows
 
-package main
+package winos
 
 import (
 	"strings"
@@ -32,24 +32,24 @@ var procProcess32FirstW = kernel32.NewProc("Process32FirstW")
 var procProcess32NextW = kernel32.NewProc("Process32NextW")
 
 type processEntry32 struct {
-	Size              uint32
-	CntUsage          uint32
-	ProcessID         uint32
-	DefaultHeapID     uintptr
-	ModuleID          uint32
-	Threads           uint32
-	ParentPID         uint32
-	PriClassBase      int32
-	Flags             uint32
-	ExeFile           [260]uint16
+	Size          uint32
+	CntUsage      uint32
+	ProcessID     uint32
+	DefaultHeapID uintptr
+	ModuleID      uint32
+	Threads       uint32
+	ParentPID     uint32
+	PriClassBase  int32
+	Flags         uint32
+	ExeFile       [260]uint16
 }
 
-// matchRemoteViewer 在给定进程名列表里找远程串流/远控客户端，返回命中的小写进程名。
+// MatchRemoteViewer 在给定进程名列表里找远程串流/远控客户端，返回命中的小写进程名。
 //
-// 单独抽成纯函数：没装串流软件的机器上 detectRemoteViewer 永远返回 false，
+// 单独抽成纯函数：没装串流软件的机器上 DetectRemoteViewer 永远返回 false，
 // 「匹配规则」本身就没有任何可断言的证据。抽出来以后大小写、首尾空白、未命中
 // 都能用固定进程名集合确定性验证，而不用为了跑用例去装 ToDesk/向日葵。
-func matchRemoteViewer(names []string) (string, bool) {
+func MatchRemoteViewer(names []string) (string, bool) {
 	for _, raw := range names {
 		name := strings.ToLower(strings.TrimSpace(raw))
 		if name == "" {
@@ -64,8 +64,8 @@ func matchRemoteViewer(names []string) (string, bool) {
 	return "", false
 }
 
-// detectRemoteViewer 扫一遍进程名，认出正在跑的远程串流/远控客户端。
-func detectRemoteViewer() (string, bool) {
+// DetectRemoteViewer 扫一遍进程名，认出正在跑的远程串流/远控客户端。
+func DetectRemoteViewer() (string, bool) {
 	snap, _, _ := procCreateToolhelp32Snapshot.Call(th32csSnapProcess, 0)
 	if snap == 0 || snap == ^uintptr(0) {
 		return "", false
@@ -81,6 +81,6 @@ func detectRemoteViewer() (string, bool) {
 		pe.Size = uint32(unsafe.Sizeof(pe))
 		ok, _, _ = procProcess32NextW.Call(snap, uintptr(unsafe.Pointer(&pe)))
 	}
-	logEvent("detectRemoteViewer: scanned=%d firstOk=%v firstErr=%v", len(names), ok, firstErr)
-	return matchRemoteViewer(names)
+	logEvent("DetectRemoteViewer: scanned=%d firstOk=%v firstErr=%v", len(names), ok, firstErr)
+	return MatchRemoteViewer(names)
 }

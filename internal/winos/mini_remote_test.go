@@ -1,6 +1,6 @@
 //go:build windows
 
-package main
+package winos
 
 import "testing"
 
@@ -24,9 +24,9 @@ func TestMatchRemoteViewer(t *testing.T) {
 		{"空字符串跳过", []string{"", "  "}, "", false},
 	}
 	for _, c := range cases {
-		name, ok := matchRemoteViewer(c.names)
+		name, ok := MatchRemoteViewer(c.names)
 		if ok != c.wantOK || name != c.wantName {
-			t.Errorf("%s：matchRemoteViewer(%q) = (%q, %v)，want (%q, %v)",
+			t.Errorf("%s：MatchRemoteViewer(%q) = (%q, %v)，want (%q, %v)",
 				c.why, c.names, name, ok, c.wantName, c.wantOK)
 		}
 	}
@@ -34,10 +34,10 @@ func TestMatchRemoteViewer(t *testing.T) {
 	// 负控：表里每个名字都真实命中一次，且把任意一个名字改一个字母就不再命中。
 	// 否则「只要进程名非空就命中」这种写坏的实现也能过上面一半用例。
 	for _, want := range remoteViewerProcesses {
-		if got, ok := matchRemoteViewer([]string{want}); !ok || got != want {
+		if got, ok := MatchRemoteViewer([]string{want}); !ok || got != want {
 			t.Fatalf("表里登记的 %q 应命中，实际 (%q, %v)", want, got, ok)
 		}
-		if _, ok := matchRemoteViewer([]string{want + ".bak"}); ok {
+		if _, ok := MatchRemoteViewer([]string{want + ".bak"}); ok {
 			t.Errorf("%q 改一个后缀就不该命中（匹配必须整串相等）", want)
 		}
 	}
@@ -46,8 +46,8 @@ func TestMatchRemoteViewer(t *testing.T) {
 // TestDetectRemoteViewer 人工核对用：在装有远程串流的机器上应打印出发现的进程名。
 // 这条只做探测、不硬断言 —— 本机装没装 ToDesk/向日葵是环境事实，不是代码契约。
 func TestDetectRemoteViewer(t *testing.T) {
-	name, ok := detectRemoteViewer()
-	t.Logf("detectRemoteViewer -> name=%q ok=%v", name, ok)
+	name, ok := DetectRemoteViewer()
+	t.Logf("DetectRemoteViewer -> name=%q ok=%v", name, ok)
 	if !ok {
 		t.Logf("（本机没有在跑的远程串流，属正常）")
 		return
@@ -55,7 +55,7 @@ func TestDetectRemoteViewer(t *testing.T) {
 	if name == "" {
 		t.Error("ok=true 时进程名不能为空")
 	}
-	if _, matched := matchRemoteViewer([]string{name}); !matched {
-		t.Errorf("detectRemoteViewer 返回了白名单外的名字 %q", name)
+	if _, matched := MatchRemoteViewer([]string{name}); !matched {
+		t.Errorf("DetectRemoteViewer 返回了白名单外的名字 %q", name)
 	}
 }

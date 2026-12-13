@@ -7,6 +7,8 @@ package main
 import (
 	"encoding/json"
 	"net/http"
+
+	"tarkovmap/internal/winos"
 )
 
 func registerGammaRoutes(mux *http.ServeMux, env *appEnv) {
@@ -73,7 +75,8 @@ func registerGammaRoutes(mux *http.ServeMux, env *appEnv) {
 	})
 
 	// 旧的 POST /gamma/hotkey（只改总开关）已删除：它和 POST /hotkeys 的 `enable` 分支
-	// 写的是同一个 gammaState.hotkeys，前端也只有一处调用。留着就是两个入口一个值。
+	// 写的是同一个总开关（internal/winos 的 hotkeys 状态），前端也只有一处调用。
+	// 留着就是两个入口一个值。
 
 	// ---- 全局快捷键（动作 × 组合键） ----
 	// GET 回整张表 + 冲突提示；POST 改一条或整体还原；GET 也能直接给页面渲染用。
@@ -82,11 +85,9 @@ func registerGammaRoutes(mux *http.ServeMux, env *appEnv) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		switch r.Method {
 		case http.MethodGet:
-			gammaState.Lock()
-			enabled := gammaState.hotkeys
-			gammaState.Unlock()
 			json.NewEncoder(w).Encode(map[string]any{
-				"enabled":   enabled,
+				// 总开关的状态住在 internal/winos，加锁读写那边收在两个导出函数里。
+				"enabled":   winos.HotkeysEnabled(),
 				"actions":   hotkeySnapshot(),
 				"conflicts": hotkeyConflicts(),
 				"file":      hotkeyPath(),
@@ -101,13 +102,13 @@ func registerGammaRoutes(mux *http.ServeMux, env *appEnv) {
 				return
 			}
 			var body struct {
-				ID     string      `json:"id"`
-				Ctrl   bool        `json:"ctrl"`
-				Alt    bool        `json:"alt"`
-				Shift  bool        `json:"shift"`
-				Key    string      `json:"key"`
-				Enable *bool       `json:"enable"`
-				Reset  bool        `json:"reset"`
+				ID     string       `json:"id"`
+				Ctrl   bool         `json:"ctrl"`
+				Alt    bool         `json:"alt"`
+				Shift  bool         `json:"shift"`
+				Key    string       `json:"key"`
+				Enable *bool        `json:"enable"`
+				Reset  bool         `json:"reset"`
 				Combo  *hotkeyCombo `json:"combo"`
 			}
 			decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12))
@@ -117,10 +118,7 @@ func registerGammaRoutes(mux *http.ServeMux, env *appEnv) {
 			}
 			// 总开关走这条动作：enable 有值就只改总开关，不动绑定。
 			if body.Enable != nil {
-				gammaState.Lock()
-				gammaState.hotkeys = *body.Enable
-				gammaState.Unlock()
-				saveGammaState()
+				winos.SetHotkeysEnabled(*body.Enable)
 				logEvent("gamma: hotkeys=%v", *body.Enable)
 			}
 			if body.Reset {
@@ -136,16 +134,13 @@ func registerGammaRoutes(mux *http.ServeMux, env *appEnv) {
 					http.Error(w, err.Error(), 400)
 					return
 				}
-				logEvent("hotkeys: %s = %s", body.ID, combo.label())
+				logEvent("hotkeys: %s = %s", body.ID, combo.Label())
 			}
 			// 回包必须带 enabled：前端是 `data = Object.assign(data, body)` 后重渲染，
 			// 少了这个字段，勾选框会按旧值弹回去（表现为「点了没反应」，其实后端已经改了）。
-			gammaState.Lock()
-			enabled := gammaState.hotkeys
-			gammaState.Unlock()
 			json.NewEncoder(w).Encode(map[string]any{
 				"ok":        true,
-				"enabled":   enabled,
+				"enabled":   winos.HotkeysEnabled(),
 				"actions":   hotkeySnapshot(),
 				"conflicts": hotkeyConflicts(),
 			})

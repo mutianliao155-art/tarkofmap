@@ -1,6 +1,6 @@
 //go:build windows
 
-package main
+package winos
 
 // 这个文件把页面装进一个原生窗口：用系统的 WebView2 内核渲染，不再拉起浏览器。
 // 另外加一个托盘图标（右键菜单：打开窗口 / 退出），关窗口就退出程序。
@@ -22,6 +22,8 @@ import (
 
 	webview "github.com/jchv/go-webview2"
 	"github.com/jchv/go-webview2/pkg/edge"
+
+	"tarkovmap/internal/automation"
 )
 
 const (
@@ -114,8 +116,8 @@ var (
 	procShellExecuteW    = shell32DLL.NewProc("ShellExecuteW")
 )
 
-// openExternalURL 用系统默认程序打开一个链接（窗口模式下 <a> 链接不能把页面本身导航走）。
-func openExternalURL(url string) error {
+// OpenExternalURL 用系统默认程序打开一个链接（窗口模式下 <a> 链接不能把页面本身导航走）。
+func OpenExternalURL(url string) error {
 	target, err := syscall.UTF16PtrFromString(url)
 	if err != nil {
 		return err
@@ -136,7 +138,7 @@ func openExternalURL(url string) error {
 }
 
 var (
-	procIsWindowVisible     = user32.NewProc("IsWindowVisible")
+	procIsWindowVisible      = user32.NewProc("IsWindowVisible")
 	procGetWindowTextLengthW = user32.NewProc("GetWindowTextLengthW")
 )
 
@@ -256,8 +258,8 @@ var desktop struct {
 	topmost  bool
 }
 
-// windowMode 判断这次要不要用原生窗口。--browser / --no-window 走原来的浏览器方式。
-func windowMode() bool {
+// WindowMode 判断这次要不要用原生窗口。--browser / --no-window 走原来的浏览器方式。
+func WindowMode() bool {
 	for _, arg := range os.Args[1:] {
 		switch arg {
 		case "--browser", "--no-window", "--browser-mode":
@@ -288,10 +290,13 @@ func moduleHandle() uintptr {
 // 以前是先把 ico 写到临时目录再 LoadImage，但临时目录在受限环境里可能写不进去，
 // 图标就静默变成默认图标；改成从内存重建图标（PNG 压缩的 ico 帧也支持）。
 // WebView2 的窗口创建接口只认资源 ID，所以窗口图标要先建好窗口再用 WM_SETICON 换上。
+//
+// ico 字节由根桥接注入（SetIconProvider → assets.ReadFile("TarkovLocalMap.ico")）：
+// 子包不许 import 根包的 embed，也不能自己去读磁盘（那是另一份过期副本）。
 func iconFromAssets(size int) uintptr {
-	data, err := assets.ReadFile("TarkovLocalMap.ico")
-	if err != nil {
-		logEvent("icon: read embedded ico: %v", err)
+	data := iconBytes()
+	if len(data) == 0 {
+		logEvent("icon: read embedded ico: %v", "no icon provider or empty data")
 		return 0
 	}
 	if len(data) < 6 || binary.LittleEndian.Uint16(data[2:4]) != 1 {
@@ -371,10 +376,12 @@ func quitProgram() {
 		procPostMessageW.Call(hwnd, wmClose, 0, 0)
 		return
 	}
-	killMiniProcess()
+	KillMiniProcess()
 	logEvent("quit via tray")
 	// os.Exit 不走 main 的 defer：自动截图标记在这里补一次落盘。
-	flushShotMarks()
+	// 迁移前这里调的是根目录的 flushShotMarks()，它本来也是
+	// automation.FlushShotMarks 的一行转发。
+	automation.FlushShotMarks()
 	os.Exit(0)
 }
 
@@ -557,7 +564,9 @@ func createWebview(dataPath string, width, height int) (win webview.WebView, err
 		AutoFocus: true,
 		DataPath:  dataPath,
 		WindowOptions: webview.WindowOptions{
-			Title:  appName + " v" + appVersion,
+			// 标题保持迁移前的拼法（程序名 + 版本文案），版本文案由根桥接注入
+			// （SetVersionLabelProvider → versionLine()），子包不认识 appVersion 变量。
+			Title:  windowTitle(),
 			Width:  uint(width),
 			Height: uint(height),
 			Center: true,
@@ -635,7 +644,7 @@ func defaultWindowSize() (int, int) {
 	return width, height
 }
 
-// runWindowUI 创建原生窗口并进入消息循环；返回 true 表示正常退出。
+// RunWindowUI 创建原生窗口并进入消息循环；返回 true 表示正常退出。
 // 创建失败时返回 false，由调用方回退到浏览器方式。
 
 // logWindowFailure 把窗口创建失败写进程序目录下的 webview-error.log。
@@ -655,7 +664,7 @@ func logWindowFailure(reason any) {
 	_, _ = f.WriteString(line)
 }
 
-func runWindowUI(url string) (ok bool) {
+func RunWindowUI(url string) (ok bool) {
 	// WebView2 初始化是在 COM 回调里跑的，环境坏掉（内核组件更新、用户数据目录被锁）时会直接空指针 panic。
 	// windowsgui 版本没有控制台，崩了就等于程序消失，所以这里兜住：失败就当没窗口，回退到浏览器打开。
 	defer func() {
@@ -687,7 +696,7 @@ func runWindowUI(url string) (ok bool) {
 	}
 	if win == nil {
 		logWindowFailure(lastErr)
-		messageBox("原生窗口创建失败：WebView2 内核没能启动。\n这次改用浏览器打开，可以先把 Edge/WebView2 运行库升级后重试。", "塔科夫本地地图")
+		MessageBox("原生窗口创建失败：WebView2 内核没能启动。\n这次改用浏览器打开，可以先把 Edge/WebView2 运行库升级后重试。", "塔科夫本地地图")
 		return false
 	}
 
@@ -719,7 +728,7 @@ func runWindowUI(url string) (ok bool) {
 	// 带上 app=window，页面据此把「小地图」按钮切成原生置顶小窗（Document PiP 只在浏览器里有）。
 	win.Navigate(url + "?app=window")
 	win.Run()
-	killMiniProcess()
+	KillMiniProcess()
 
 	// 窗口图标也是我们自己 CreateIconFromResourceEx 建的，窗口销毁后系统不会再替我们
 	// 释放；三个 HICON（大/小/托盘）各自独立，逐个收。托盘图标已在 stopTray 里收掉，
@@ -743,13 +752,13 @@ const activationEventName = "Local\\TarkovLocalMap.Activate"
 // activationHandle 是第一个实例创建的命名事件；后来的实例只负责点它一下。
 var activationHandle uintptr
 
-// ensureActivationEvent 建（或复用）命名激活事件。幂等：已经建过就直接返回。
+// EnsureActivationEvent 建（或复用）命名激活事件。幂等：已经建过就直接返回。
 //
 // 幂等是必须的：main 在单实例检查通过后立刻调一次（抢在窗口/WebView2 起来之前，
 // 免得第二个实例在这段空窗期里 OpenEvent 不到、只能弹"已经在运行"），
-// runWindowUI 里的 startActivationListener 还会再调一次。不判空就会每调一次
+// RunWindowUI 里的 startActivationListener 还会再调一次。不判空就会每调一次
 // CreateEventW 拿一个新句柄覆盖旧句柄 —— 同一个内核对象多一个引用，旧句柄永远不关。
-func ensureActivationEvent() {
+func EnsureActivationEvent() {
 	if activationHandle != 0 {
 		return
 	}
@@ -762,7 +771,7 @@ func ensureActivationEvent() {
 }
 
 func startActivationListener() {
-	ensureActivationEvent()
+	EnsureActivationEvent()
 	handle := activationHandle
 	if handle == 0 {
 		return
@@ -778,8 +787,8 @@ func startActivationListener() {
 	}()
 }
 
-// activateRunningInstance 在已经有一份在跑时叫它把窗口显示出来。
-func activateRunningInstance() bool {
+// ActivateRunningInstance 在已经有一份在跑时叫它把窗口显示出来。
+func ActivateRunningInstance() bool {
 	name, err := syscall.UTF16PtrFromString(activationEventName)
 	if err != nil {
 		return false
@@ -795,9 +804,9 @@ func activateRunningInstance() bool {
 	return true
 }
 
-// mainTopmost 让主窗口置顶 / 取消置顶，返回当前状态。
+// MainTopmost 让主窗口置顶 / 取消置顶，返回当前状态。
 // 浏览器模式（--browser）没有 native 窗口，hwnd 是 0，这里直接报「不支持」。
-func mainTopmost(on bool) (bool, error) {
+func MainTopmost(on bool) (bool, error) {
 	desktop.Lock()
 	hwnd := desktop.hwnd
 	desktop.Unlock()
@@ -817,7 +826,7 @@ func mainTopmost(on bool) (bool, error) {
 	return on, nil
 }
 
-func mainTopmostState() bool {
+func MainTopmostState() bool {
 	desktop.Lock()
 	defer desktop.Unlock()
 	return desktop.topmost
@@ -829,13 +838,13 @@ func mainTopmostState() bool {
 // 本程序 --mini <主进程地址>，再点一次就把它关掉。
 // 第二个进程使用自己的 WebView2 数据目录，避免两个进程抢同一个用户数据目录。
 const (
-	swpNoSize      = 0x0001
-	swpNoMove      = 0x0002
-	swpNoActivate  = 0x0010
+	swpNoSize       = 0x0001
+	swpNoMove       = 0x0002
+	swpNoActivate   = 0x0010
 	swpFrameChanged = 0x0020
-	swpShowWindow  = 0x0040
-	hwndTopmost    = ^uintptr(0) // (HWND)-1
-	createNoWindow = 0x08000000
+	swpShowWindow   = 0x0040
+	hwndTopmost     = ^uintptr(0) // (HWND)-1
+	createNoWindow  = 0x08000000
 )
 
 // miniWebViewBrowserPath 找程序目录旁边那份固定版本（Fixed Version）WebView2 运行时。
@@ -846,10 +855,10 @@ const (
 //
 // 找不到就返回 ""，调用方照旧用系统装的 Evergreen（零破坏，老目录/精简包都能跑）。
 func miniWebViewBrowserPath() string {
-	// --mini 子进程早退进 runMiniWindow 时，exeFolder 这个包级变量还是 ""（它由主窗口
+	// --mini 子进程早退进 RunMiniWindow 时，appDir() 这个包级变量还是 ""（它由主窗口
 	// 初始化流程填），拿它去拼路径会直接早退、静默落回系统 Evergreen（158 上白底）。
 	// 所以这里自带回退：拿不到就自己问 os.Executable()。
-	base := exeFolder
+	base := appDir()
 	if base == "" {
 		if exe, err := os.Executable(); err == nil {
 			base = filepath.Dir(exe)
@@ -857,10 +866,10 @@ func miniWebViewBrowserPath() string {
 	}
 	dir := resolveMiniRuntimeDir(base)
 	if dir == "" {
-		appLogf("mini webview fixed runtime not found under %s, fallback to evergreen", base)
+		logEvent("mini webview fixed runtime not found under %s, fallback to evergreen", base)
 		return ""
 	}
-	appLogf("mini webview fixed runtime: %s", dir)
+	logEvent("mini webview fixed runtime: %s", dir)
 	return dir
 }
 
@@ -892,15 +901,16 @@ func miniRuntimeDirUsable(dir string) bool {
 	return true
 }
 
-// resolveMiniRuntimeDir 用默认的 extraDirs 探测固定版运行时（供 runMiniWindow 调用）。
+// resolveMiniRuntimeDir 用默认的 extraDirs 探测固定版运行时（供 RunMiniWindow 调用）。
 func resolveMiniRuntimeDir(baseDir string) string {
 	return resolveMiniRuntimeDirWithFallbacks(baseDir, defaultMiniRuntimeExtraDirs)
 }
 
 // resolveMiniRuntimeDirWithFallbacks 按优先级返回一份可用的 Fixed Version 运行时目录，都没有回 ""：
-//   a) <baseDir>\webview2-runtime.txt 里的首行（运行期本地覆盖，可写目录也可写 exe 全路径）；
-//   b) <baseDir>\webview2-runtime（项目整体放在 D 盘时仍然自包含）；
-//   c) extraDirs 里的共享安全目录（默认见 defaultMiniRuntimeExtraDirs）。
+//
+//	a) <baseDir>\webview2-runtime.txt 里的首行（运行期本地覆盖，可写目录也可写 exe 全路径）；
+//	b) <baseDir>\webview2-runtime（项目整体放在 D 盘时仍然自包含）；
+//	c) extraDirs 里的共享安全目录（默认见 defaultMiniRuntimeExtraDirs）。
 //
 // 判据统一是「该目录下 msedgewebview2.exe 存在且不是目录」。抽成纯函数 + 显式 extraDirs
 // 是为了单测能完全隔离，不去碰本机真实的 D:\TarkovWebView2Runtime。
@@ -1025,8 +1035,8 @@ func createMiniWebview(dataPath, browserPath string) (win webview.WebView, err e
 	return win, nil
 }
 
-// runMiniWindow 是小地图窗口进程的入口：开一个置顶窗口加载 /mini，主进程没了就自己退出。
-func runMiniWindow(base string) (ok bool) {
+// RunMiniWindow 是小地图窗口进程的入口：开一个置顶窗口加载 /mini，主进程没了就自己退出。
+func RunMiniWindow(base string) (ok bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			trace := fmt.Sprintf("%v\n%s", r, debug.Stack())
@@ -1081,7 +1091,7 @@ func runMiniWindow(base string) (ok bool) {
 	}
 	// 置顶：盖在游戏（无边框/窗口化）上面；独占全屏时任何窗口都盖不上去。
 	// 位置：上次拖到哪儿就开在哪儿（mini-window.json 没记过位置就保持居中）。
-	if st := loadMiniWindowState(); hasMiniPosition(st) {
+	if st := LoadMiniWindowState(); hasMiniPosition(st) {
 		x, y := clampMiniPosition(st, 0, 0)
 		procSetWindowPos.Call(hwnd, hwndTopmost, uintptr(x), uintptr(y), 0, 0, swpNoSize|swpShowWindow|swpNoActivate)
 	} else {
@@ -1152,9 +1162,9 @@ var (
 	miniProc   *os.Process
 )
 
-// toggleMiniWindow 起/停置顶小窗进程，返回切换后「是否打开」。
-// killMiniProcess 在主程序退出时顺手杀掉小地图进程，省得它等探测超时才自己关。
-func killMiniProcess() {
+// ToggleMiniWindow 起/停置顶小窗进程，返回切换后「是否打开」。
+// KillMiniProcess 在主程序退出时顺手杀掉小地图进程，省得它等探测超时才自己关。
+func KillMiniProcess() {
 	miniProcMu.Lock()
 	proc := miniProc
 	miniProc = nil
@@ -1166,7 +1176,7 @@ func killMiniProcess() {
 	}
 }
 
-func toggleMiniWindow(base string) (bool, error) {
+func ToggleMiniWindow(base string) (bool, error) {
 	miniProcMu.Lock()
 	defer miniProcMu.Unlock()
 	if miniProc != nil {
