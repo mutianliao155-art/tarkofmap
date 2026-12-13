@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"tarkovmap/internal/quest"
 )
 
 // 这组测试锁的是「核心 HTTP 路由的返回形状」，不是内容对不对 —— 形状一漂，
@@ -78,16 +80,14 @@ func contractMux(t *testing.T) http.Handler {
 }
 
 // resetHideoutLevelStoreForTest 清掉藏身处等级的进程内副本（进入与退出各一次）。
+//
+// 迁移说明（T09a）：hideoutLevelStore 已随 hideoutlevels.go 迁进 internal/quest，
+// 根目录看不见那些字段了；quest.ResetHideoutLevels() 就是原来那三行赋值
+// （once=false + levels=nil → 下一次 loadHideoutLevels 重读磁盘），语义逐字等价。
 func resetHideoutLevelStoreForTest(t *testing.T) {
 	t.Helper()
-	clear := func() {
-		hideoutLevelStore.Lock()
-		hideoutLevelStore.once = false
-		hideoutLevelStore.levels = nil
-		hideoutLevelStore.Unlock()
-	}
-	clear()
-	t.Cleanup(clear)
+	quest.ResetHideoutLevels()
+	t.Cleanup(quest.ResetHideoutLevels)
 }
 
 // contractDo 发一条请求并返回 recorder。

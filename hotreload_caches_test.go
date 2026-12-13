@@ -1,15 +1,24 @@
 package main
 
-import (
-	"path/filepath"
-	"testing"
-)
-
 // 这批测试锁的是 P1-B1：所有「进程内数据索引」都必须能跟着磁盘文件热替换，
 // 而不是被 sync.Once 钉死在启动那一刻。全部在 t.TempDir() 里跑，不碰根目录的真实 JSON。
 //
 // 判据刻意选「换盘之后再读一次」，而不是「两个指针不一样」——
 // 后者即使缓存没失效也可能因为实现细节而通过，前者直接对应玩家看到的数据。
+//
+// 迁移说明（T09a）：itemNeedIndex 已随 itemneeds.go 迁进 internal/quest。本文件原先直接
+// 摸 itemNeedIndex.idx/rows/stamp 来清缓存与读指纹，现在只能走子包给的两个入口：
+// quest.ResetItemNeeds()（清）与 quest.ItemNeedsStamp()（读）。语义逐字等价 ——
+// 前者就是「idx/rows/stamp = nil/nil/""」，后者就是「读 stamp」。
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"tarkovmap/internal/quest"
+)
 
 // useTempExeFolder 把 exeFolder 指到临时目录。
 // 加载器是「磁盘优先、embed 兜底」：临时目录里没放的文件会自动落回二进制里的内置数据，
@@ -21,6 +30,20 @@ func useTempExeFolder(t *testing.T) string {
 	exeFolder = dir
 	t.Cleanup(func() { exeFolder = old })
 	return dir
+}
+
+// writeJSON 把一份结构体写进临时目录（夹具用）。
+// 它本来定义在根目录 itemneeds_test.go 里，那份已随 itemneeds.go 迁进 internal/quest；
+// 这里留一份给根目录仍在用的几个用例（hotreload / contract / etag / phone_snap）。
+func writeJSON(t *testing.T, path string, v any) {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
 }
 
 const (
@@ -108,24 +131,17 @@ func TestItemNeedsFailureNotCached(t *testing.T) {
 	writeJSON(t, filepath.Join(dir, "items.json"), map[string]any{"items": map[string]any{}})
 
 	// 清掉别的用例可能留下的成功索引，单独验这一条。
-	itemNeedIndex.Lock()
-	itemNeedIndex.idx, itemNeedIndex.rows, itemNeedIndex.stamp = nil, nil, ""
-	itemNeedIndex.Unlock()
+	quest.ResetItemNeeds()
 	t.Cleanup(func() {
 		// 不留临时目录的索引给后面的用例（stamp 判重会自己纠正，这里只是干净）。
-		itemNeedIndex.Lock()
-		itemNeedIndex.idx, itemNeedIndex.rows, itemNeedIndex.stamp = nil, nil, ""
-		itemNeedIndex.Unlock()
+		quest.ResetItemNeeds()
 	})
 
 	loadItemNeeds(dir)
 	if rows := loadItemNeedRows(); len(rows) != 0 {
 		t.Fatalf("空 items.json 时不该有需求，实际 %d 条", len(rows))
 	}
-	itemNeedIndex.Lock()
-	stamp := itemNeedIndex.stamp
-	itemNeedIndex.Unlock()
-	if stamp != "" {
+	if stamp := quest.ItemNeedsStamp(); stamp != "" {
 		t.Fatal("构建失败不该写 stamp 缓存（写进去就是一整局空需求，P1-11）")
 	}
 

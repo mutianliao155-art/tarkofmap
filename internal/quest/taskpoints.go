@@ -1,4 +1,4 @@
-package main
+package quest
 
 import (
 	"encoding/json"
@@ -20,34 +20,38 @@ import (
 //
 // 生成脚本：tools/gen_point_merge.py（改了任一份源数据都要重跑）。
 // 运行期只读这份 task-points.json，磁盘优先、embed 兜底，可热替换。
-type taskPoints struct {
-	Updated string                         `json:"updated"`
-	Maps    map[string][]taskPoint         `json:"maps"`
-	Tasks   map[string]string              `json:"tasks"`
-	byMap   map[string][]*taskPoint        // 运行期索引：图 id → 点（指针，渲染时读字段）
-	byTask  map[string]map[string][]*taskPoint // 任务 id → 图 id → 点
+//
+// 迁移说明（T09a）：本文件原在根目录 taskpoints.go。方法名改成导出（BuildIndex / Count /
+// PointsOn / PointsOf / TaskPointName / Info），运行期索引字段仍留在包内 ——
+// 根目录只通过方法读它，指针直连 Maps 的热替换契约不变。
+type TaskPoints struct {
+	Updated string                             `json:"updated"`
+	Maps    map[string][]TaskPoint             `json:"maps"`
+	Tasks   map[string]string                  `json:"tasks"`
+	byMap   map[string][]*TaskPoint            // 运行期索引：图 id → 点（指针，渲染时读字段）
+	byTask  map[string]map[string][]*TaskPoint // 任务 id → 图 id → 点
 	taskIDs []string
 	stamp   string
 }
 
-// taskPoint 是 task-points.json 里的一个点。字段名极短（文件要嵌进二进制，2 万多个点）。
+// TaskPoint 是 task-points.json 里的一个点。字段名极短（文件要嵌进二进制，2 万多个点）。
 //
 //	s  来源位：1=我们自己的 zone、2=另一份现成数据。同源重复已合并，跨源不合并。
 //	f  楼层字符串（"1" / "-1" / ""）。我们的点原本没有，生成期从隔壁借来。
 //	i  步骤序号（只对我们那份有意义）。
 //	it 这一步涉及的物品 id（从目标描述里认出物品名反查，供前端点一下跳物价页）。
-type taskPoint struct {
-	Task  string     `json:"t"`
-	U     float64    `json:"u"`
-	V     float64    `json:"v"`
-	Floor string     `json:"f,omitempty"`
-	Desc  string     `json:"d,omitempty"`
-	Src   int        `json:"s,omitempty"`
-	Step  int        `json:"i,omitempty"`
+type TaskPoint struct {
+	Task  string      `json:"t"`
+	U     float64     `json:"u"`
+	V     float64     `json:"v"`
+	Floor string      `json:"f,omitempty"`
+	Desc  string      `json:"d,omitempty"`
+	Src   int         `json:"s,omitempty"`
+	Step  int         `json:"i,omitempty"`
 	Poly  [][]float64 `json:"p,omitempty"`
-	Type  string     `json:"ty,omitempty"`
-	Opt   bool       `json:"o,omitempty"`
-	Items []string   `json:"it,omitempty"`
+	Type  string      `json:"ty,omitempty"`
+	Opt   bool        `json:"o,omitempty"`
+	Items []string    `json:"it,omitempty"`
 	// Guide 是悬停卡片里那张攻略图（`guide-images/` 下的文件名），
 	// Seq/SeqAll 是「本图第几个点 / 本图共几个点」。v1.1.71 合并时漏了这三个字段，
 	// 表现是悬停只剩文字、没有图 —— 前端 stepTipShow 读 p.g / p.k / p.tt。
@@ -58,15 +62,15 @@ type taskPoint struct {
 
 var taskPointStore struct {
 	sync.Mutex
-	data  *taskPoints
+	data  *TaskPoints
 	stamp string
 }
 
-// loadTaskPoints 读 task-points.json（磁盘优先、embed 兜底），按 mtime+size 判缓存。
-func loadTaskPoints() *taskPoints {
-	raw := loadLayerFile(exeFolder, "task-points.json")
+// LoadTaskPoints 读 task-points.json（磁盘优先、embed 兜底），按 mtime+size 判缓存。
+func LoadTaskPoints() *TaskPoints {
+	raw := loadLayerFile(AppDir(), "task-points.json")
 	if len(raw) == 0 {
-		return &taskPoints{}
+		return &TaskPoints{}
 	}
 	stamp := sourceStamp(raw)
 	taskPointStore.Lock()
@@ -81,13 +85,13 @@ func loadTaskPoints() *taskPoints {
 		Maps    json.RawMessage `json:"maps"`
 		Tasks   json.RawMessage `json:"tasks"`
 	}
-	tp := &taskPoints{}
+	tp := &TaskPoints{}
 	if err := json.Unmarshal(raw, &envelope); err != nil {
 		logEvent("task points: 解析失败: %v", err)
-		return &taskPoints{}
+		return &TaskPoints{}
 	}
 	tp.Updated = envelope.Updated
-	tp.Maps = map[string][]taskPoint{}
+	tp.Maps = map[string][]TaskPoint{}
 	tp.Tasks = map[string]string{}
 	if err := json.Unmarshal(envelope.Maps, &tp.Maps); err != nil {
 		logEvent("task points: maps 解析失败: %v", err)
@@ -95,18 +99,21 @@ func loadTaskPoints() *taskPoints {
 	if err := json.Unmarshal(envelope.Tasks, &tp.Tasks); err != nil {
 		logEvent("task points: tasks 解析失败: %v", err)
 	}
-	tp.buildIndex()
+	tp.BuildIndex()
 	taskPointStore.data, taskPointStore.stamp = tp, stamp
 	logEvent("task points: %d 图 / %d 任务 / %d 点（更新于 %s）",
-		len(tp.Maps), len(tp.Tasks), tp.count(), tp.Updated)
+		len(tp.Maps), len(tp.Tasks), tp.Count(), tp.Updated)
 	return tp
 }
 
-// buildIndex 建两张运行期索引。每次重载都会重建，指针指向 Maps 里的元素本身，
+// BuildIndex 建两张运行期索引。每次重载都会重建，指针指向 Maps 里的元素本身，
 // 所以前端拿到的 u/v/p 直接就是最新数据（热替换不用重启）。
-func (tp *taskPoints) buildIndex() {
-	tp.byMap = map[string][]*taskPoint{}
-	tp.byTask = map[string]map[string][]*taskPoint{}
+func (tp *TaskPoints) BuildIndex() {
+	if tp == nil {
+		return
+	}
+	tp.byMap = map[string][]*TaskPoint{}
+	tp.byTask = map[string]map[string][]*TaskPoint{}
 	tp.taskIDs = tp.taskIDs[:0]
 	seen := map[string]bool{}
 	for mp, arr := range tp.Maps {
@@ -114,7 +121,7 @@ func (tp *taskPoints) buildIndex() {
 			p := &tp.Maps[mp][i]
 			tp.byMap[mp] = append(tp.byMap[mp], p)
 			if tp.byTask[p.Task] == nil {
-				tp.byTask[p.Task] = map[string][]*taskPoint{}
+				tp.byTask[p.Task] = map[string][]*TaskPoint{}
 			}
 			tp.byTask[p.Task][mp] = append(tp.byTask[p.Task][mp], p)
 			if !seen[p.Task] {
@@ -138,7 +145,11 @@ func (tp *taskPoints) buildIndex() {
 	}
 }
 
-func (tp *taskPoints) count() int {
+// Count 数一遍全部点位。
+func (tp *TaskPoints) Count() int {
+	if tp == nil {
+		return 0
+	}
 	n := 0
 	for _, arr := range tp.Maps {
 		n += len(arr)
@@ -146,16 +157,16 @@ func (tp *taskPoints) count() int {
 	return n
 }
 
-// pointsOn 返回某张图上的全部点位（按 任务 → 楼层 → 步骤 排好序）。
-func (tp *taskPoints) pointsOn(mapID string) []*taskPoint {
+// PointsOn 返回某张图上的全部点位（按 任务 → 楼层 → 步骤 排好序）。
+func (tp *TaskPoints) PointsOn(mapID string) []*TaskPoint {
 	if tp == nil {
 		return nil
 	}
 	return tp.byMap[mapID]
 }
 
-// pointsOf 返回某个任务在某张图上的点位；mapID 传空表示不限图。
-func (tp *taskPoints) pointsOf(taskID, mapID string) []*taskPoint {
+// PointsOf 返回某个任务在某张图上的点位；mapID 传空表示不限图。
+func (tp *TaskPoints) PointsOf(taskID, mapID string) []*TaskPoint {
 	if tp == nil || taskID == "" {
 		return nil
 	}
@@ -163,7 +174,7 @@ func (tp *taskPoints) pointsOf(taskID, mapID string) []*taskPoint {
 	if mapID != "" {
 		return byMap[mapID]
 	}
-	out := []*taskPoint{}
+	out := []*TaskPoint{}
 	keys := make([]string, 0, len(byMap))
 	for mp := range byMap {
 		keys = append(keys, mp)
@@ -175,8 +186,8 @@ func (tp *taskPoints) pointsOf(taskID, mapID string) []*taskPoint {
 	return out
 }
 
-// taskPointName 取任务名（合并库里存了一份，任务库读不到时也不会显示光秃秃的 id）。
-func (tp *taskPoints) taskPointName(taskID string) string {
+// TaskPointName 取任务名（合并库里存了一份，任务库读不到时也不会显示光秃秃的 id）。
+func (tp *TaskPoints) TaskPointName(taskID string) string {
 	if tp != nil && tp.Tasks != nil {
 		if n := tp.Tasks[taskID]; n != "" {
 			return n
@@ -185,18 +196,27 @@ func (tp *taskPoints) taskPointName(taskID string) string {
 	return taskID
 }
 
-// taskPointsFileInfo 给 /task-points 用的元信息（不把 2 万多个点全吐出去）。
-type taskPointsInfo struct {
+// TaskPointsInfo 给 /task-points 用的元信息（不把 2 万多个点全吐出去）。
+type TaskPointsInfo struct {
 	Updated string         `json:"updated"`
 	Count   int            `json:"count"`
 	Maps    map[string]int `json:"maps"`
 }
 
-func (tp *taskPoints) info() taskPointsInfo {
-	out := taskPointsInfo{Updated: tp.Updated, Maps: map[string]int{}}
+// Info 算 /task-points 的元信息。空库也返回空 map 而不是 nil（前端不用额外判空）。
+func (tp *TaskPoints) Info() TaskPointsInfo {
+	out := TaskPointsInfo{Updated: tp.Updated, Maps: map[string]int{}}
 	for mp, arr := range tp.Maps {
 		out.Maps[mp] = len(arr)
 		out.Count += len(arr)
 	}
 	return out
+}
+
+// TaskIDs 是本图任务 id 的去重升序表（单测靠它验重建幂等）。
+func (tp *TaskPoints) TaskIDs() []string {
+	if tp == nil {
+		return nil
+	}
+	return tp.taskIDs
 }

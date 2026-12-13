@@ -1,11 +1,15 @@
-package main
+package quest
 
-import "testing"
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+)
 
 // 直接喂字节建索引：loadTasks 按路径缓存，同一进程里换模板会拿旧的那份。
-func withTaskLib(t *testing.T, body string) *unlockIndex {
+func withTaskLib(t *testing.T, body string) *UnlockIndex {
 	t.Helper()
-	idx := loadUnlockIndexRaw([]byte(body))
+	idx := LoadUnlockIndexRaw([]byte(body))
 	if len(idx.tasks) == 0 {
 		t.Fatal("夹具没解析出来")
 	}
@@ -24,7 +28,7 @@ func TestUnlockedByReportsReadySuccessors(t *testing.T) {
 	if len(idx.next) == 0 {
 		t.Fatal("索引为空：tasks.json 没读进来")
 	}
-	got := idx.unlockedBy([]string{"b"}, map[string]bool{"a": true, "b": true}, nil, 0)
+	got := idx.UnlockedBy([]string{"b"}, map[string]bool{"a": true, "b": true}, nil, 0)
 	if len(got) != 1 || got[0].ID != "d" {
 		t.Fatalf("应只报 d（c 还差 z），实际 %+v", got)
 	}
@@ -38,7 +42,7 @@ func TestUnlockedByReportsReadySuccessors(t *testing.T) {
 func TestUnlockedBySameRoundPrereqs(t *testing.T) {
 	idx := withTaskLib(t, unlockFixture)
 	// done 里只有 a：b 和 d 都是这一轮刚交的，还没写进 done
-	got := idx.unlockedBy([]string{"a", "b"}, map[string]bool{"a": true}, map[string]bool{}, 0)
+	got := idx.UnlockedBy([]string{"a", "b"}, map[string]bool{"a": true}, map[string]bool{}, 0)
 	seen := map[string]bool{}
 	for _, u := range got {
 		seen[u.ID] = true
@@ -54,23 +58,23 @@ func TestUnlockedBySameRoundPrereqs(t *testing.T) {
 // 做完的任务不再算「新解锁」；不认得的 id 不能把索引搞崩。
 func TestUnlockedBySkipsDoneAndUnknown(t *testing.T) {
 	idx := withTaskLib(t, unlockFixture)
-	if got := idx.unlockedBy([]string{"b"}, map[string]bool{"a": true, "b": true, "d": true}, nil, 0); len(got) != 0 {
+	if got := idx.UnlockedBy([]string{"b"}, map[string]bool{"a": true, "b": true, "d": true}, nil, 0); len(got) != 0 {
 		t.Fatalf("d 已完成，不该再报: %+v", got)
 	}
-	if got := idx.unlockedBy([]string{"不存在"}, map[string]bool{}, nil, 0); len(got) != 0 {
+	if got := idx.UnlockedBy([]string{"不存在"}, map[string]bool{}, nil, 0); len(got) != 0 {
 		t.Fatalf("未知前置不该产出: %+v", got)
 	}
 }
 
 func TestUnlockedByLimitAndDescribe(t *testing.T) {
 	idx := withTaskLib(t, unlockFixture)
-	got := idx.unlockedBy([]string{"a"}, map[string]bool{}, nil, 1)
+	got := idx.UnlockedBy([]string{"a"}, map[string]bool{}, nil, 1)
 	if len(got) != 1 {
 		t.Fatalf("limit 没生效: %d", len(got))
 	}
-	line := idx.describe(idx.unlockedBy([]string{"a"}, map[string]bool{}, nil, 0))
+	line := idx.Describe(idx.UnlockedBy([]string{"a"}, map[string]bool{}, nil, 0))
 	if line == "" {
-		t.Fatal("describe 应该给出一句话")
+		t.Fatal("Describe 应该给出一句话")
 	}
 }
 
@@ -79,5 +83,20 @@ func TestUnlockIndexTraderIsString(t *testing.T) {
 	idx := withTaskLib(t, unlockFixture)
 	if idx.tasks["b"].Trader != "治疗师" {
 		t.Fatalf("trader 没解出来: %+v", idx.tasks["b"])
+	}
+}
+
+// 输出结构体的 JSON tag 必须与迁移前根目录 questUnlock 逐字一致：
+// /quest-events 的 unlocks 是前端直接渲染的，tag 一漂就是静默空字段。
+func TestUnlockJSONTags(t *testing.T) {
+	u := Unlock{ID: "a", Name: "起手", Trader: "治疗师", TraderL: "2", Level: 3, After: "前置"}
+	raw, err := json.Marshal(u)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"id":"a"`, `"name":"起手"`, `"trader":"治疗师"`, `"traderL":"2"`, `"level":3`, `"after":"前置"`} {
+		if !strings.Contains(string(raw), want) {
+			t.Fatalf("tag 漂了，缺少 %s：%s", want, raw)
+		}
 	}
 }

@@ -151,7 +151,7 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 			}
 			names = make([]string, 0, len(added))
 			for _, id := range added {
-				if n := graph.name[id]; n != "" {
+				if n := graph.NameOf(id); n != "" {
 					names = append(names, n)
 				} else {
 					names = append(names, id)
@@ -205,7 +205,7 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 			}
 			names = make([]string, 0, len(added))
 			for _, id := range added {
-				if n := graph.name[id]; n != "" {
+				if n := graph.NameOf(id); n != "" {
 					names = append(names, n)
 				} else {
 					names = append(names, id)
@@ -238,7 +238,7 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 		env.notifyStateMutated()
 		logEvent("close prereqs: added=%d cleared=%d", len(added), len(cleared))
 		if len(added) > 0 {
-			logEvent("close prereqs: %s", graph.describe(added, 12))
+			logEvent("close prereqs: %s", graph.Describe(added, 12))
 		}
 		json.NewEncoder(w).Encode(result)
 	})
@@ -323,14 +323,14 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 			return
 		}
 		tp := loadTaskPoints()
-		info := tp.info()
+		info := tp.Info()
 		if taskID := r.URL.Query().Get("task"); taskID != "" {
 			// ?task=<id> 只回这个任务的点，前端打开任务卡片时用。
-			rows := tp.pointsOf(taskID, r.URL.Query().Get("map"))
+			rows := tp.PointsOf(taskID, r.URL.Query().Get("map"))
 			if rows == nil {
 				rows = []*taskPoint{}
 			}
-			json.NewEncoder(w).Encode(map[string]any{"task": taskID, "name": tp.taskPointName(taskID), "points": rows})
+			json.NewEncoder(w).Encode(map[string]any{"task": taskID, "name": tp.TaskPointName(taskID), "points": rows})
 			return
 		}
 		json.NewEncoder(w).Encode(info)
@@ -346,7 +346,7 @@ func registerTaskRoutes(mux *http.ServeMux, env *appEnv) {
 			return
 		}
 		if taskID := r.URL.Query().Get("id"); taskID != "" {
-			name := loadTaskPoints().taskPointName(taskID)
+			name := loadTaskPoints().TaskPointName(taskID)
 			if lib := loadQuestLibrary(exeFolder); lib.name[taskID] != "" {
 				name = lib.name[taskID]
 			}

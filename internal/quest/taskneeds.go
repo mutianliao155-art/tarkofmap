@@ -1,4 +1,4 @@
-package main
+package quest
 
 import (
 	"encoding/json"
@@ -18,7 +18,11 @@ import (
 //     「任务页没写、攻略里写了」的那种（比如「取得油罐车钥匙」）。
 //
 // 三份合起来按物品 id 去重，前端只显示名字 + 数量 + 这一步在哪做，不显示来源。
-type taskNeedItem struct {
+//
+// 迁移说明（T09a）：本文件原在根目录 taskneeds.go。TaskNeedSnap 的两个字段改成导出
+// （ByTask / ByItem），因为根目录的 phone_judge 与 taskneeds_byitem_test 要读它们；
+// 语义（同一次构建出来的两张只读表）与「建好之后不再改写」的契约一字未改。
+type TaskNeedItem struct {
 	ID    string `json:"id"`
 	Name  string `json:"name"`
 	Count int    `json:"count,omitempty"`
@@ -30,7 +34,7 @@ type taskNeedItem struct {
 	//
 	// 注意：藏身处需求是**逐级累加**的，同一个物品在同一设施上可能同时要 2 级 ×3 和 3 级 ×5，
 	// 那是两级各自的消耗，不是重复记账 —— 所以这里是 map[设施]→[(级,数量)]，不是去重的字符串集合。
-	Hideout map[string][]hideoutNeed `json:"hideout,omitempty"`
+	Hideout map[string][]HideoutNeed `json:"hideout,omitempty"`
 
 	// HideoutQty 是这个物品在藏身处各级的**总需求量**（各设施各级相加），前端只显示这一个数。
 	HideoutQty int `json:"hideoutQty,omitempty"`
@@ -41,17 +45,17 @@ type taskNeedItem struct {
 	FIR bool `json:"fir,omitempty"`
 }
 
-// hideoutNeed 是藏身处某设施某一级的消耗。
-type hideoutNeed struct {
+// HideoutNeed 是藏身处某设施某一级的消耗。
+type HideoutNeed struct {
 	ST  string `json:"st"`
 	Lv  int    `json:"lv"`
 	Qty int    `json:"qty"`
 }
 
-type taskNeedSet struct {
+type TaskNeedSet struct {
 	TaskID string         `json:"taskId"`
 	Name   string         `json:"name"`
-	Items  []taskNeedItem `json:"items"`
+	Items  []TaskNeedItem `json:"items"`
 	Known  bool           `json:"known"` // false = 这个任务在本地数据里没有物品类目标
 	// HideoutFiltered 表示藏身处的数量是「按已建等级算过的」。
 	// 前端据此把标题写成「藏身处还要（只算已建等级）」还是「藏身处还要」，
@@ -68,7 +72,7 @@ type taskNeedSet struct {
 // 赋值一律在写锁里做，读方拿到的 map 建完就不再改写，因此是安全的只读快照。
 var taskNeedStore struct {
 	sync.Mutex
-	byTask map[string]map[string]*taskNeedItem
+	byTask map[string]map[string]*TaskNeedItem
 	// byItem 是反过来的那张表：物品 id → 需要它的任务 id 列表（按 task id 升序）。
 	// 手机面板要回答「这件东西有没有任务要」，以前是遍历整张 byTask（1200+ 个任务）
 	// 去找同一个物品 id —— 每件物品一次全表扫描。有了它就是一次 map 查表。
@@ -76,25 +80,26 @@ var taskNeedStore struct {
 	stamp  string
 }
 
-// taskNeedSnap 是同一次构建出来的两张只读表。
+// TaskNeedSnap 是同一次构建出来的两张只读表。
 // 必须一起取：分开查会出现「按任务查是新的、按物品查还是旧的」这种半新半旧的组合。
-type taskNeedSnap struct {
-	byTask map[string]map[string]*taskNeedItem
-	byItem map[string][]string
+type TaskNeedSnap struct {
+	ByTask map[string]map[string]*TaskNeedItem
+	ByItem map[string][]string
 }
 
-// taskNeedSnapshot 返回当前索引的只读快照（建好之后不再改写，遍历是安全的）。
-func taskNeedSnapshot() taskNeedSnap {
+// TaskNeedSnapshot 返回当前索引的只读快照（建好之后不再改写，遍历是安全的）。
+func TaskNeedSnapshot() TaskNeedSnap {
 	taskNeedStore.Lock()
 	defer taskNeedStore.Unlock()
-	return taskNeedSnap{byTask: taskNeedStore.byTask, byItem: taskNeedStore.byItem}
+	return TaskNeedSnap{ByTask: taskNeedStore.byTask, ByItem: taskNeedStore.byItem}
 }
 
-// loadTaskNeedIndex 建「任务 → 物品」索引；三份源文件任一份变了就重建。
-func loadTaskNeedIndex() {
-	itemsRaw := loadLayerFile(exeFolder, "items.json")
-	tasksRaw := loadTasks(exeFolder)
-	guidesRaw := loadLayerFile(exeFolder, "task-guides.json")
+// LoadTaskNeedIndex 建「任务 → 物品」索引；三份源文件任一份变了就重建。
+func LoadTaskNeedIndex() {
+	dir := AppDir()
+	itemsRaw := loadLayerFile(dir, "items.json")
+	tasksRaw := loadTasks(dir)
+	guidesRaw := loadLayerFile(dir, "task-guides.json")
 	stamp := sourceStamp(itemsRaw) + "|" + sourceStamp(tasksRaw) + "|" + sourceStamp(guidesRaw)
 	taskNeedStore.Lock()
 	defer taskNeedStore.Unlock()
@@ -104,9 +109,9 @@ func loadTaskNeedIndex() {
 	buildTaskNeedIndex(stamp)
 }
 
-// taskNeedByTask 返回当前索引的只读快照。建好之后不会再往这张 map 里写
+// TaskNeedByTask 返回当前索引的只读快照。建好之后不会再往这张 map 里写
 // （重建是整体换一张新的），所以调用方拿着它遍历时不会被别的 goroutine 改到。
-func taskNeedByTask() map[string]map[string]*taskNeedItem {
+func TaskNeedByTask() map[string]map[string]*TaskNeedItem {
 	taskNeedStore.Lock()
 	defer taskNeedStore.Unlock()
 	return taskNeedStore.byTask
@@ -114,7 +119,8 @@ func taskNeedByTask() map[string]map[string]*taskNeedItem {
 
 // buildTaskNeedIndex 真正干活。**调用方必须持有 taskNeedStore 的锁**。
 func buildTaskNeedIndex(stamp string) {
-	byTask := map[string]map[string]*taskNeedItem{}
+	dir := AppDir()
+	byTask := map[string]map[string]*TaskNeedItem{}
 	names := map[string]string{}
 
 	add := func(taskID, itemID string, count int, opt bool, where string) {
@@ -122,11 +128,11 @@ func buildTaskNeedIndex(stamp string) {
 			return
 		}
 		if byTask[taskID] == nil {
-			byTask[taskID] = map[string]*taskNeedItem{}
+			byTask[taskID] = map[string]*TaskNeedItem{}
 		}
 		it := byTask[taskID][itemID]
 		if it == nil {
-			it = &taskNeedItem{ID: itemID, Name: names[itemID], Opt: true}
+			it = &TaskNeedItem{ID: itemID, Name: names[itemID], Opt: true}
 			byTask[taskID][itemID] = it
 		}
 		if count > it.Count {
@@ -151,7 +157,7 @@ func buildTaskNeedIndex(stamp string) {
 			} `json:"q"`
 		} `json:"items"`
 	}
-	if err := json.Unmarshal(loadLayerFile(exeFolder, "items.json"), &inv); err != nil {
+	if err := json.Unmarshal(loadLayerFile(dir, "items.json"), &inv); err != nil {
 		logEvent("task needs: items.json 解析失败: %v", err)
 	}
 	for id, v := range inv.Items {
@@ -180,7 +186,7 @@ func buildTaskNeedIndex(stamp string) {
 			} `json:"objectives"`
 		} `json:"tasks"`
 	}
-	if err := json.Unmarshal(loadTasks(exeFolder), &tasks); err == nil {
+	if err := json.Unmarshal(loadTasks(dir), &tasks); err == nil {
 		for _, t := range tasks.Tasks {
 			for _, o := range t.Objectives {
 				if !questItemObjective(o.Type) {
@@ -239,8 +245,8 @@ func questItemObjective(ty string) bool {
 }
 
 // loadTaskGuideNeeds 从 task-guides.json 的 goals 文本里认物品，返回 任务 id → 条目。
-func loadTaskGuideNeeds() map[string][]taskNeedItem {
-	raw := loadLayerFile(exeFolder, "task-guides.json")
+func loadTaskGuideNeeds() map[string][]TaskNeedItem {
+	raw := loadLayerFile(AppDir(), "task-guides.json")
 	if len(raw) == 0 {
 		return nil
 	}
@@ -254,9 +260,9 @@ func loadTaskGuideNeeds() map[string][]taskNeedItem {
 		return nil
 	}
 	nameList := sortedItemNames()
-	out := map[string][]taskNeedItem{}
+	out := map[string][]TaskNeedItem{}
 	for taskID, g := range guides {
-		var got []taskNeedItem
+		var got []TaskNeedItem
 		seen := map[string]bool{}
 		for _, goal := range g.Goals {
 			if goal.Text == "" {
@@ -267,7 +273,7 @@ func loadTaskGuideNeeds() map[string][]taskNeedItem {
 					continue
 				}
 				seen[hit.ID] = true
-				got = append(got, taskNeedItem{ID: hit.ID, Name: hit.Name, Where: clipRunes(goal.Text, 40)})
+				got = append(got, TaskNeedItem{ID: hit.ID, Name: hit.Name, Where: clipRunes(goal.Text, 40)})
 			}
 		}
 		if len(got) > 0 {
@@ -293,7 +299,7 @@ var itemNameCache struct {
 
 // sortedItemNames 全部物品名（含英文与简称），按长度降序 —— 贪心匹配时长的先命中。
 func sortedItemNames() []nameHit {
-	raw := loadLayerFile(exeFolder, "items.json")
+	raw := loadLayerFile(AppDir(), "items.json")
 	stamp := sourceStamp(raw)
 	itemNameCache.Lock()
 	defer itemNameCache.Unlock()
@@ -365,11 +371,11 @@ func sniffItemNames(text string, names []nameHit, limit int) []nameHit {
 	return out
 }
 
-// taskNeedsOf 返回一个任务的物品清单（排好序：不是可选的在前，数量多的在前）。
-func taskNeedsOf(taskID, name string) taskNeedSet {
-	loadTaskNeedIndex()
-	set := taskNeedSet{TaskID: taskID, Name: name}
-	m := taskNeedByTask()[taskID]
+// TaskNeedsOf 返回一个任务的物品清单（排好序：不是可选的在前，数量多的在前）。
+func TaskNeedsOf(taskID, name string) TaskNeedSet {
+	LoadTaskNeedIndex()
+	set := TaskNeedSet{TaskID: taskID, Name: name}
+	m := TaskNeedByTask()[taskID]
 	if len(m) == 0 {
 		return set
 	}
@@ -377,15 +383,15 @@ func taskNeedsOf(taskID, name string) taskNeedSet {
 	// 藏身处需求走 itemneeds 已经建好的索引（它从 items.json 的 hideout 表算的），
 	// 这里只按物品 id 查一次，不重复解析 —— 那张表是「物品→{tot,src:[{st,lv,c}]}」。
 	// 玩家设过藏身处等级时只算「已经建到的那几级」，否则全量（老行为）。
-	house := loadItemNeeds(exeFolder)
-	levels := loadHideoutLevels()
-	set.HideoutFiltered = hideoutFilterOn(levels)
+	house := LoadItemNeeds(AppDir())
+	levels := LoadHideoutLevels()
+	set.HideoutFiltered = HideoutFilterOn(levels)
 	for _, it := range m {
 		row := *it
 		// FIR 标记：这个任务要的这件东西是不是必须自己带出来。
-		row.FIR = needFIR(taskID, row.ID)
+		row.FIR = NeedFIR(taskID, row.ID)
 		if house != nil {
-			attachHideout(&row, filterHideoutNeeds(house.hideoutOf(row.ID), levels))
+			attachHideout(&row, FilterHideoutNeeds(house.HideoutOf(row.ID), levels))
 		}
 		set.Items = append(set.Items, row)
 	}
@@ -403,11 +409,11 @@ func taskNeedsOf(taskID, name string) taskNeedSet {
 }
 
 // attachHideout 把藏身处需求挂到一条任务物品上，并算出总需求量。
-func attachHideout(row *taskNeedItem, needs []hideoutNeed) {
+func attachHideout(row *TaskNeedItem, needs []HideoutNeed) {
 	if len(needs) == 0 {
 		return
 	}
-	row.Hideout = map[string][]hideoutNeed{}
+	row.Hideout = map[string][]HideoutNeed{}
 	total := 0
 	for _, h := range needs {
 		row.Hideout[h.ST] = append(row.Hideout[h.ST], h)
@@ -422,10 +428,10 @@ func attachHideout(row *taskNeedItem, needs []hideoutNeed) {
 	row.HideoutQty = total
 }
 
-// taskNeedsWithItems 返回「有物品清单」的任务 id 列表，前端拿它给任务行打角标。
-func taskNeedsWithItems() []string {
-	loadTaskNeedIndex()
-	byTask := taskNeedByTask()
+// TaskNeedsWithItems 返回「有物品清单」的任务 id 列表，前端拿它给任务行打角标。
+func TaskNeedsWithItems() []string {
+	LoadTaskNeedIndex()
+	byTask := TaskNeedByTask()
 	out := make([]string, 0, len(byTask))
 	for id, m := range byTask {
 		if len(m) > 0 {

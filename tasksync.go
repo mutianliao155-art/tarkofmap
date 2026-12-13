@@ -222,7 +222,7 @@ func applyShot(path, exeDir string) {
 		}
 		prereqAdded, _ = closePrereqs(graph, seeds, done, ids)
 		if len(seeds) > 0 {
-			logEvent("task sync: %s 证据 %s → 补前置 %d 个", filepath.Base(path), graph.describe(keysOf(seeds), 6), len(prereqAdded))
+			logEvent("task sync: %s 证据 %s → 补前置 %d 个", filepath.Base(path), graph.Describe(keysOf(seeds), 6), len(prereqAdded))
 		}
 		for id := range done {
 			// 已经完成的任务不该还挂在「进行中」。
@@ -275,7 +275,7 @@ func applyShot(path, exeDir string) {
 	logEvent("task sync: %s matches=%d added=%d finished=%d prereq=%d weak=%d",
 		filepath.Base(path), len(matches), added, finished, len(prereqAdded), len(weak))
 	if len(prereqAdded) > 0 {
-		logEvent("task sync: 前置补完成 %s", graph.describe(prereqAdded, 8))
+		logEvent("task sync: 前置补完成 %s", graph.Describe(prereqAdded, 8))
 	}
 }
 

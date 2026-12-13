@@ -181,10 +181,10 @@ func pureTaskPointsFixture() *taskPoints {
 // TestTaskPointsBuildIndexOrdersAndAliases 锁三件事：排序、指针直连 Maps、重建幂等。
 func TestTaskPointsBuildIndexOrdersAndAliases(t *testing.T) {
 	tp := pureTaskPointsFixture()
-	tp.buildIndex()
+	tp.BuildIndex()
 
 	got := []string{}
-	for _, p := range tp.pointsOn("bigmap") {
+	for _, p := range tp.PointsOn("bigmap") {
 		got = append(got, p.Task+"/"+p.Floor+"/"+strconv.Itoa(p.Step))
 	}
 	want := []string{"t1/0/9", "t1/1/1", "t1/1/2", "t2/2/1"}
@@ -194,7 +194,7 @@ func TestTaskPointsBuildIndexOrdersAndAliases(t *testing.T) {
 
 	// 指针必须指向 Maps 里的元素本身：热替换数据后前端拿到的 u/v 要立刻是新的。
 	// 注意 byMap 是排过序的，不能按下标和 Maps 对齐 —— 只验证「是同一个对象」。
-	pts := tp.pointsOn("bigmap")
+	pts := tp.PointsOn("bigmap")
 	inMaps := map[*taskPoint]bool{}
 	for i := range tp.Maps["bigmap"] {
 		inMaps[&tp.Maps["bigmap"][i]] = true
@@ -206,44 +206,44 @@ func TestTaskPointsBuildIndexOrdersAndAliases(t *testing.T) {
 	}
 	// 输入里 t1/0/9 是第 4 个元素（Maps 本身不排序），改它必须立刻反映到索引上。
 	tp.Maps["bigmap"][3].Desc = "热替换后的描述"
-	if tp.pointsOn("bigmap")[0].Desc != "热替换后的描述" {
+	if tp.PointsOn("bigmap")[0].Desc != "热替换后的描述" {
 		t.Error("改 Maps 里的点后索引没跟着变，指针直连契约被破坏")
 	}
 
 	// 重建幂等：taskIDs 去重升序、不会把上一轮的 id 留在切片尾部。
-	tp.buildIndex()
-	if len(tp.taskIDs) != 2 || tp.taskIDs[0] != "t1" || tp.taskIDs[1] != "t2" {
-		t.Fatalf("重建后 taskIDs 应为 [t1 t2]，实际 %v", tp.taskIDs)
+	tp.BuildIndex()
+	if ids := tp.TaskIDs(); len(ids) != 2 || ids[0] != "t1" || ids[1] != "t2" {
+		t.Fatalf("重建后 taskIDs 应为 [t1 t2]，实际 %v", ids)
 	}
-	if tp.count() != 5 || len(tp.pointsOn("bigmap")) != 4 {
-		t.Fatalf("重建后点数变了：count=%d bigmap=%d", tp.count(), len(tp.pointsOn("bigmap")))
+	if tp.Count() != 5 || len(tp.PointsOn("bigmap")) != 4 {
+		t.Fatalf("重建后点数变了：count=%d bigmap=%d", tp.Count(), len(tp.PointsOn("bigmap")))
 	}
 }
 
 // TestTaskPointsLookupEdges 覆盖空 receiver、未知图、空任务 id、跨图拼接顺序。
 func TestTaskPointsLookupEdges(t *testing.T) {
 	tp := pureTaskPointsFixture()
-	tp.buildIndex()
+	tp.BuildIndex()
 
-	if got := tp.pointsOn("nope"); got != nil {
+	if got := tp.PointsOn("nope"); got != nil {
 		t.Errorf("未知图应返回 nil，实际 %d 条", len(got))
 	}
-	if got := tp.pointsOf("", ""); got != nil {
+	if got := tp.PointsOf("", ""); got != nil {
 		t.Errorf("空任务 id 应返回 nil，实际 %d 条", len(got))
 	}
-	if got := tp.pointsOf("t1", "bigmap"); len(got) != 3 {
+	if got := tp.PointsOf("t1", "bigmap"); len(got) != 3 {
 		t.Errorf("t1 在 bigmap 应有 3 个点，实际 %d", len(got))
 	}
-	if got := tp.pointsOf("t1", "factory"); got != nil {
+	if got := tp.PointsOf("t1", "factory"); got != nil {
 		t.Errorf("t1 不在 factory，应为 nil，实际 %d 条", len(got))
 	}
 	// 任务 id 非空但库里没有：不限图的分支返回空切片（非 nil），调用方按长度判空。
-	if got := tp.pointsOf("nope", ""); len(got) != 0 {
+	if got := tp.PointsOf("nope", ""); len(got) != 0 {
 		t.Errorf("不存在的任务应返回 0 条，实际 %d 条", len(got))
 	}
 
 	// 不限图时按图 id 升序拼接：bigmap 在 factory 之前。
-	all := tp.pointsOf("t2", "")
+	all := tp.PointsOf("t2", "")
 	if len(all) != 2 {
 		t.Fatalf("t2 应跨 2 张图共 2 个点，实际 %d", len(all))
 	}
@@ -252,10 +252,10 @@ func TestTaskPointsLookupEdges(t *testing.T) {
 	}
 
 	var nilTP *taskPoints
-	if got := nilTP.pointsOn("bigmap"); got != nil {
+	if got := nilTP.PointsOn("bigmap"); got != nil {
 		t.Errorf("nil receiver 的 pointsOn 应返回 nil，实际 %d 条", len(got))
 	}
-	if got := nilTP.pointsOf("t1", ""); got != nil {
+	if got := nilTP.PointsOf("t1", ""); got != nil {
 		t.Errorf("nil receiver 的 pointsOf 应返回 nil，实际 %d 条", len(got))
 	}
 }
@@ -263,36 +263,36 @@ func TestTaskPointsLookupEdges(t *testing.T) {
 // TestTaskPointsCountInfoAndName 覆盖 /task-points 的元信息与任务名兜底。
 func TestTaskPointsCountInfoAndName(t *testing.T) {
 	tp := pureTaskPointsFixture()
-	tp.buildIndex()
+	tp.BuildIndex()
 
-	if got := tp.count(); got != 5 {
+	if got := tp.Count(); got != 5 {
 		t.Errorf("count() 应为 5，实际 %d", got)
 	}
-	info := tp.info()
+	info := tp.Info()
 	if info.Count != 5 || info.Updated != "2026-01-02 03:04:05" {
 		t.Errorf("info 的 count/updated 不对：%+v", info)
 	}
 	if info.Maps["bigmap"] != 4 || info.Maps["factory"] != 1 || len(info.Maps) != 2 {
 		t.Errorf("info.Maps 每图计数不对：%+v", info.Maps)
 	}
-	if got := tp.taskPointName("t1"); got != "任务一" {
+	if got := tp.TaskPointName("t1"); got != "任务一" {
 		t.Errorf("任务名应取 Tasks 表，实际 %q", got)
 	}
-	if got := tp.taskPointName("t2"); got != "t2" {
+	if got := tp.TaskPointName("t2"); got != "t2" {
 		t.Errorf("Tasks 里没有的任务应回退成 id，实际 %q", got)
 	}
 	var nilTP *taskPoints
-	if got := nilTP.taskPointName("t9"); got != "t9" {
+	if got := nilTP.TaskPointName("t9"); got != "t9" {
 		t.Errorf("nil receiver 应回退成 id，实际 %q", got)
 	}
 
 	// 空库：buildIndex 不 panic，info.Maps 是空 map 而不是 nil（前端不需要额外判空）。
 	empty := &taskPoints{}
-	empty.buildIndex()
-	if empty.count() != 0 || len(empty.pointsOn("x")) != 0 {
-		t.Errorf("空库不该有点：count=%d", empty.count())
+	empty.BuildIndex()
+	if empty.Count() != 0 || len(empty.PointsOn("x")) != 0 {
+		t.Errorf("空库不该有点：count=%d", empty.Count())
 	}
-	ei := empty.info()
+	ei := empty.Info()
 	if ei.Maps == nil || len(ei.Maps) != 0 || ei.Count != 0 {
 		t.Errorf("空库的 info 应是空 map / count 0，实际 %+v", ei)
 	}

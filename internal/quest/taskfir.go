@@ -1,4 +1,4 @@
-package main
+package quest
 
 // 「这件东西必须**战局中找到**（FIR，found in raid）才算数」的判定表。
 //
@@ -17,6 +17,9 @@ package main
 // 并集最多让某个物品多出一句「需战局中找到」，不会漏掉真的需要的（宁可多说，不可漏说）。
 //
 // 读不到 / 文件坏了就整表为空 → 判据退化成「不知道」，前端不显示 FIR 标，不影响其它功能。
+//
+// 迁移说明（T09a）：本文件原在根目录 taskfir.go。taskFIRStore 仍留在本包（未导出），
+// 根目录只通过 NeedFIR / FIRForItem / FIRTaskNames / FIRStats 这几个函数看结果。
 
 import (
 	"encoding/json"
@@ -25,7 +28,7 @@ import (
 	"sync"
 )
 
-type taskFIRFile struct {
+type TaskFIRFile struct {
 	Updated string              `json:"updated"`
 	Source  string              `json:"source"`
 	Pairs   map[string][]string `json:"pairs"` // 任务 id → 需要「战局中找到」的物品 id
@@ -45,11 +48,12 @@ var taskFIRStore struct {
 	stamp  string
 }
 
-// loadTaskFIR 建索引；源文件变了就重建。
-func loadTaskFIR() {
-	firRaw := loadLayerFile(exeFolder, "task-fir.json")
+// LoadTaskFIR 建索引；源文件变了就重建。
+func LoadTaskFIR() {
+	dir := AppDir()
+	firRaw := loadLayerFile(dir, "task-fir.json")
 	// 任务名要从 tasks.json 翻（表里只存 id），所以那份也算进指纹。
-	taskRaw := loadTasks(exeFolder)
+	taskRaw := loadTasks(dir)
 	stamp := sourceStamp(firRaw) + "|" + sourceStamp(taskRaw)
 	taskFIRStore.Lock()
 	defer taskFIRStore.Unlock()
@@ -61,12 +65,13 @@ func loadTaskFIR() {
 
 // buildTaskFIR 真正干活。**调用方必须持有 taskFIRStore 的锁**。
 func buildTaskFIR(stamp string) {
+	dir := AppDir()
 	byTask := map[string]map[string]bool{}
 	byItem := map[string][]string{}
 	tasks, pairs := 0, 0
 
-	raw := loadLayerFile(exeFolder, "task-fir.json")
-	var f taskFIRFile
+	raw := loadLayerFile(dir, "task-fir.json")
+	var f TaskFIRFile
 	if err := json.Unmarshal(raw, &f); err == nil && len(f.Pairs) > 0 {
 		// 任务名要靠 tasks.json 翻：表里只存 id，名字一处维护，改任务库不会不同步。
 		names := taskNamesByID()
@@ -130,9 +135,9 @@ func buildTaskFIR(stamp string) {
 	}
 }
 
-// needFIR 报告「这个任务的这件东西是不是必须战局中找到」。
-func needFIR(taskID, itemID string) bool {
-	loadTaskFIR()
+// NeedFIR 报告「这个任务的这件东西是不是必须战局中找到」。
+func NeedFIR(taskID, itemID string) bool {
+	LoadTaskFIR()
 	if taskID == "" || itemID == "" {
 		return false
 	}
@@ -141,12 +146,12 @@ func needFIR(taskID, itemID string) bool {
 	return taskFIRStore.byTask[taskID][itemID]
 }
 
-// firForItem 是 /task-fir?item= 用的只读查询：这件东西要不要 FIR、哪些任务要。
+// FIRForItem 是 /task-fir?item= 用的只读查询：这件东西要不要 FIR、哪些任务要。
 //
 // 没有任务要的时候返回 nil（不是空切片）：接口原来的 JSON 是 `"tasks":null`，
 // 换成 `[]` 会改掉 /task-fir 的返回形状（前端对 null 与 [] 的处理不一定一样）。
-func firForItem(itemID string) (bool, []string) {
-	loadTaskFIR()
+func FIRForItem(itemID string) (bool, []string) {
+	LoadTaskFIR()
 	taskFIRStore.Lock()
 	defer taskFIRStore.Unlock()
 	list := taskFIRStore.byItem[itemID]
@@ -156,17 +161,17 @@ func firForItem(itemID string) (bool, []string) {
 	return true, append([]string(nil), list...)
 }
 
-// firMeta 是 /task-fir 不带 item 时的元信息（几个任务 / 几对 / 几件东西）。
-func firMeta() (tasks, pairs, items int) {
-	loadTaskFIR()
+// FIRStats 是 /task-fir 不带 item 时的元信息（几个任务 / 几对 / 几件东西）。
+func FIRStats() (tasks, pairs, items int) {
+	LoadTaskFIR()
 	taskFIRStore.Lock()
 	defer taskFIRStore.Unlock()
 	return taskFIRStore.tasks, taskFIRStore.pairs, len(taskFIRStore.byItem)
 }
 
-// firTaskNames 返回「要求战局中找到这件东西」的任务名（最多 n 条），物价页/物品详情用。
-func firTaskNames(itemID string, n int) []string {
-	loadTaskFIR()
+// FIRTaskNames 返回「要求战局中找到这件东西」的任务名（最多 n 条），物价页/物品详情用。
+func FIRTaskNames(itemID string, n int) []string {
+	LoadTaskFIR()
 	taskFIRStore.Lock()
 	defer taskFIRStore.Unlock()
 	list := taskFIRStore.byItem[itemID]
@@ -188,7 +193,7 @@ func taskNamesByID() map[string]string {
 			Name string `json:"name"`
 		} `json:"tasks"`
 	}
-	if err := json.Unmarshal(loadTasks(exeFolder), &doc); err != nil {
+	if err := json.Unmarshal(loadTasks(AppDir()), &doc); err != nil {
 		return out
 	}
 	for _, t := range doc.Tasks {

@@ -1165,7 +1165,7 @@ func buildPhoneBoard(env *appEnv, mapID string) phoneBoard {
 			}
 			// 点位 + 攻略图（task-points.json 里 g 是 guide-images 下的文件名）
 			// tpAll 在任务循环外取一次：loadTaskPoints 每调一次都要重新取数据。
-			for _, p := range tpAll.pointsOf(task.ID, mapID) {
+			for _, p := range tpAll.PointsOf(task.ID, mapID) {
 				pp := phonePoint{Floor: p.Floor, Desc: p.Desc, Step: p.Step}
 				if p.Guide != "" {
 					// 相对路径：桌面是 /phone/ → /guide-images/；手机走带令牌的网关 /<token>/phone/ → /<token>/guide-images/。

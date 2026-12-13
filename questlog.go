@@ -928,16 +928,9 @@ type questSyncResult struct {
 	Count      int    `json:"count"`
 }
 
-// questUnlock 是「交完这个任务，后续有哪些能做了」中的一条。
-// 只报「前置全部完成」的任务，不报还差好几条的 —— 那种报出来没用。
-type questUnlock struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	Trader  string `json:"trader"`  // 商人名，中文
-	TraderL string `json:"traderL"` // 商人要的忠诚等级，0 = 不限制
-	Level   int    `json:"level"`   // 玩家等级要求，0 = 不限制
-	After   string `json:"after"`   // 刚完成的那个前置任务名
-}
+// questUnlock 已迁到 internal/quest/unlock.go（现名 quest.Unlock），根目录保留类型别名
+// questUnlock = quest.Unlock（见 quest_data_bridge.go），JSON tag 与这里原来那份逐字一致，
+// 所以 questSyncResult.Unlocks 的回包形状不变。
 
 // questNowStamp 取当前时刻的日志格式（"2006-01-02 15:04:05"），用来标记来源与代次。
 func questNowStamp() string {
@@ -1299,7 +1292,7 @@ func parseQuestApply(root string, events []questEvent) questSyncResult {
 			// 先按「交任务之前」的 done 算解锁：同一轮交掉两条前置时，
 			// 用写回之后的 done 去看，后续任务永远「前置已齐」，永远漏报。
 			unlockIdx = loadUnlockIndex(exeFolder)
-			result.Unlocks = unlockIdx.unlockedBy(justDone, done, active, 6)
+			result.Unlocks = unlockIdx.UnlockedBy(justDone, done, active, 6)
 			closePrereqs(graph, seeds, done, active)
 		}
 		state.Done = keysOf(done)
@@ -1364,7 +1357,7 @@ func parseQuestApply(root string, events []questEvent) questSyncResult {
 	for _, ev := range result.Accepted {
 		logEvent("quest sync: 接到 %s %s", ev.ID, ev.Name)
 	}
-	if line := unlockIdx.describe(result.Unlocks); line != "" {
+	if line := unlockIdx.Describe(result.Unlocks); line != "" {
 		logEvent("quest sync: %s", line)
 	}
 	return result

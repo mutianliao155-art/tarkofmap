@@ -6,6 +6,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"tarkovmap/internal/quest"
 )
 
 // 这组测试锁的是 P1-A4 / P1-A5：
@@ -62,16 +64,10 @@ func phoneJudgeFixture(t *testing.T) (*tasksFile, taskState) {
 	// 藏身处只建到工作台 1 级：2 级以上的需求会被过滤掉。
 	writeJSON(t, filepath.Join(dir, "hideout-levels.json"), map[string]any{"工作台": 1})
 	// loadHideoutLevels 是「一次性读盘 + 内存副本」，不重置就会拿到上一个用例的等级。
-	hideoutLevelStore.Lock()
-	hideoutLevelStore.once = false
-	hideoutLevelStore.levels = nil
-	hideoutLevelStore.Unlock()
-	t.Cleanup(func() {
-		hideoutLevelStore.Lock()
-		hideoutLevelStore.once = false
-		hideoutLevelStore.levels = nil
-		hideoutLevelStore.Unlock()
-	})
+	// 迁移说明（T09a）：hideoutLevelStore 已迁进 internal/quest，清缓存走 quest.ResetHideoutLevels()
+	//（= 原来那三行 once=false / levels=nil 赋值），语义逐字等价。
+	quest.ResetHideoutLevels()
+	t.Cleanup(quest.ResetHideoutLevels)
 
 	tf := &tasksFile{Tasks: []taskOut{
 		{ID: "t1", Name: "弹药测试", Trader: "测试商人"},
@@ -86,14 +82,14 @@ func TestTaskNeedReverseIndexMatchesByTask(t *testing.T) {
 	phoneJudgeFixture(t)
 	loadTaskNeedIndex()
 	snap := taskNeedSnapshot()
-	if len(snap.byTask) != 2 {
-		t.Fatalf("前置条件：应该有 2 个任务有物品清单，实际 %d", len(snap.byTask))
+	if len(snap.ByTask) != 2 {
+		t.Fatalf("前置条件：应该有 2 个任务有物品清单，实际 %d", len(snap.ByTask))
 	}
 
 	// 正向 → 反向：byTask 里每一条都要能在 byItem 里查回自己。
-	for taskID, items := range snap.byTask {
+	for taskID, items := range snap.ByTask {
 		for itemID := range items {
-			back := snap.byItem[itemID]
+			back := snap.ByItem[itemID]
 			found := false
 			for _, id := range back {
 				if id == taskID {
@@ -108,7 +104,7 @@ func TestTaskNeedReverseIndexMatchesByTask(t *testing.T) {
 	}
 
 	// 反向 → 正向：byItem 里每一条都必须真的存在，且列表按 task id 升序（顺序固定才可复现）。
-	for itemID, taskIDs := range snap.byItem {
+	for itemID, taskIDs := range snap.ByItem {
 		if len(taskIDs) == 0 {
 			t.Fatalf("byItem[%s] 是空列表（不该有这种条目）", itemID)
 		}
@@ -116,7 +112,7 @@ func TestTaskNeedReverseIndexMatchesByTask(t *testing.T) {
 			t.Fatalf("byItem[%s] 必须按 task id 升序，实际 %v", itemID, taskIDs)
 		}
 		for _, taskID := range taskIDs {
-			if snap.byTask[taskID][itemID] == nil {
+			if snap.ByTask[taskID][itemID] == nil {
 				t.Fatalf("byItem[%s] 里出现了不存在的 %s → %s", itemID, taskID, itemID)
 			}
 		}
@@ -124,27 +120,27 @@ func TestTaskNeedReverseIndexMatchesByTask(t *testing.T) {
 
 	// 和「旧写法：遍历整张 byTask 现算」逐项对账 —— 这是等价性的正面证据。
 	want := map[string][]string{}
-	for taskID, items := range snap.byTask {
+	for taskID, items := range snap.ByTask {
 		for itemID := range items {
 			want[itemID] = append(want[itemID], taskID)
 		}
 	}
-	if len(want) != len(snap.byItem) {
-		t.Fatalf("反向索引条目数不一致：现算 %d、反查表 %d", len(want), len(snap.byItem))
+	if len(want) != len(snap.ByItem) {
+		t.Fatalf("反向索引条目数不一致：现算 %d、反查表 %d", len(want), len(snap.ByItem))
 	}
 	for itemID, taskIDs := range want {
 		sort.Strings(taskIDs)
-		if strings.Join(snap.byItem[itemID], ",") != strings.Join(taskIDs, ",") {
-			t.Fatalf("byItem[%s] 与现算结果不一致：%v vs %v", itemID, snap.byItem[itemID], taskIDs)
+		if strings.Join(snap.ByItem[itemID], ",") != strings.Join(taskIDs, ",") {
+			t.Fatalf("byItem[%s] 与现算结果不一致：%v vs %v", itemID, snap.ByItem[itemID], taskIDs)
 		}
 	}
 
 	// 具体值：Eagle 弹药被两个任务要。
-	if got := snap.byItem[fixtureEagle]; len(got) != 1 || got[0] != "t1" {
+	if got := snap.ByItem[fixtureEagle]; len(got) != 1 || got[0] != "t1" {
 		t.Fatalf("byItem[Eagle] 应该是 [t1]，实际 %v", got)
 	}
 	// 边界：没人要的物品不该出现在表里，查它给 nil。
-	if got, ok := snap.byItem["没人要的物品"]; ok {
+	if got, ok := snap.ByItem["没人要的物品"]; ok {
 		t.Fatalf("没人要的物品不该有反向条目，实际 %v", got)
 	}
 
@@ -158,11 +154,11 @@ func TestTaskNeedReverseIndexMatchesByTask(t *testing.T) {
 	})
 	loadTaskNeedIndex()
 	snap2 := taskNeedSnapshot()
-	if got := snap2.byItem[fixtureWrench]; len(got) != 1 || got[0] != "t2" {
+	if got := snap2.ByItem[fixtureWrench]; len(got) != 1 || got[0] != "t2" {
 		t.Fatalf("换 items.json 后反向索引没重建：byItem[扳手] = %v", got)
 	}
-	if len(snap2.byItem[fixturePliers]) != 0 {
-		t.Fatalf("换盘后旧物品不该还留在反向索引里：%v", snap2.byItem[fixturePliers])
+	if len(snap2.ByItem[fixturePliers]) != 0 {
+		t.Fatalf("换盘后旧物品不该还留在反向索引里：%v", snap2.ByItem[fixturePliers])
 	}
 }
 

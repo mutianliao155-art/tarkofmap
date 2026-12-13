@@ -1,4 +1,4 @@
-package main
+package quest
 
 import (
 	"encoding/json"
@@ -20,19 +20,22 @@ import (
 //   - 交易 / 制作：`barters` / `crafts` 的材料表 `m[].i`，给「这东西能换什么 / 造什么」当参考。
 //
 // 只读：一个缓存 + 一个包头，不改任何数据。
-type itemNeeds struct {
+//
+// 迁移说明（T09a）：本文件原在根目录 itemneeds.go。HideoutOf 是 HouseRaw 的访问器，
+// 因为根目录（phone_judge / phone_picks / hideoutlevels）只读它、不再直接摸 map。
+type ItemNeeds struct {
 	Names    map[string]string   // 名字（n/e/s）→ 物品 id
 	TaskRefs map[string][]string // 物品 id → 「任务名·目标」去重后的引用
 	Hideout  map[string][]string // 物品 id → 「建筑 Lv ×N」去重后的需求（给排序评分 / 物价页用）
 	// HouseRaw 是同一份数据没拼成句子的样子：物品 id → 每条 {设施, 级别, 数量}。
 	// 任务物品清单要按设施分组渲染「医疗站：2 级 ×3、3 级 ×5」，拆字符串太脆。
-	HouseRaw map[string][]hideoutNeed
+	HouseRaw map[string][]HideoutNeed
 	// HouseTask 是「交完任务也别扔」的判定依据：物品 id → 「任务名 ×N」。
 	// 只有同时被任务和藏身处要的东西才进来 —— 任务交完就以为没用了、结果盖房还差一堆，踩过。
 	HouseTask map[string][]string
-	Barter   map[string][]string // 产物物品 id → 「商人：换法」去重后的可换
-	Craft    map[string][]string // 产物物品 id → 「工作台 LV1 用 X 造」去重后的可造
-	UsedIn   map[string][]string // 材料物品 id → 被哪些 barter / craft 用掉（反向）
+	Barter    map[string][]string // 产物物品 id → 「商人：换法」去重后的可换
+	Craft     map[string][]string // 产物物品 id → 「工作台 LV1 用 X 造」去重后的可造
+	UsedIn    map[string][]string // 材料物品 id → 被哪些 barter / craft 用掉（反向）
 }
 
 // itemNeedIndex 是物价页那份画像的缓存。
@@ -43,32 +46,35 @@ type itemNeeds struct {
 //     sync.Once 就把这个失败态钉死一整局 —— 物价页整页没有需求，app.log 里也只有一行
 //     "0 rows"，用户看到的是「所有物品都没用」，不报错、不自愈。
 //
-// 现在按组合 sourceStamp 判重（文件真变了才重建），并且**失败态不写缓存**（见 loadItemNeeds）。
+// 现在按组合 sourceStamp 判重（文件真变了才重建），并且**失败态不写缓存**（见 LoadItemNeeds）。
 var itemNeedIndex struct {
 	sync.Mutex
-	idx   *itemNeeds
-	rows  []itemNeedRow
+	idx   *ItemNeeds
+	rows  []ItemNeedRow
 	stamp string
 }
 
-// itemNeedRow 是 /item-needs 的返回体：一个物品的完整需求画像。
-type itemNeedRow struct {
+// ItemNeedRow 是 /item-needs 的返回体：一个物品的完整需求画像。
+//
+// 形状契约：Hideout 必须是**字符串数组**（前端 keepScore / 物价页按数组遍历）。
+// 换成对象就是「所有物品都没需求」且不报错 —— routes_contract_test.go 钉着这条。
+type ItemNeedRow struct {
 	ID      string   `json:"id"`
 	Name    string   `json:"name"`
 	Task    []string `json:"task,omitempty"`
 	Hideout []string `json:"hideout,omitempty"`
 	// HouseTask 只在「任务 + 藏身处同时要」时有值，前端据此打「别扔」标。
 	HouseTask []string `json:"houseTask,omitempty"`
-	Barter  []string `json:"barter,omitempty"`
-	Craft   []string `json:"craft,omitempty"`
-	UsedIn  []string `json:"usedIn,omitempty"`
-	Score   int      `json:"score"` // 需求条数，前端直接按它排序/上色
+	Barter    []string `json:"barter,omitempty"`
+	Craft     []string `json:"craft,omitempty"`
+	UsedIn    []string `json:"usedIn,omitempty"`
+	Score     int      `json:"score"` // 需求条数，前端直接按它排序/上色
 }
 
-// loadItemNeeds 建索引（按 items.json + tasks.json 的组合 sourceStamp 判重）。
+// LoadItemNeeds 建索引（按 items.json + tasks.json 的组合 sourceStamp 判重）。
 // 读不到数据时返回一个空索引（不报错），但**不把这个失败态缓存下来**：
 // 下一次调用会重新读一遍文件，文件恢复正常就自动补上（P1-11）。
-func loadItemNeeds(dir string) *itemNeeds {
+func LoadItemNeeds(dir string) *ItemNeeds {
 	itemsRaw := loadLayerFile(dir, "items.json")
 	tasksRaw := loadTasks(dir)
 	stamp := sourceStamp(itemsRaw) + "|" + sourceStamp(tasksRaw)
@@ -77,7 +83,7 @@ func loadItemNeeds(dir string) *itemNeeds {
 	if itemNeedIndex.idx != nil && itemNeedIndex.stamp == stamp {
 		return itemNeedIndex.idx
 	}
-	n := &itemNeeds{}
+	n := &ItemNeeds{}
 	rows, ok := n.buildOrFail(dir)
 	if !ok {
 		// 只留一行日志，不写 stamp/idx：下次请求重试。上一次成功的结果还在就先接着用，
@@ -93,15 +99,34 @@ func loadItemNeeds(dir string) *itemNeeds {
 	return n
 }
 
-// rows 返回建好的画像列表（跟着索引一起换）。
-func loadItemNeedRows() []itemNeedRow {
+// LoadItemNeedRows 返回建好的画像列表（跟着索引一起换）。
+func LoadItemNeedRows() []ItemNeedRow {
 	itemNeedIndex.Lock()
 	defer itemNeedIndex.Unlock()
 	return itemNeedIndex.rows
 }
 
+// ResetItemNeeds 清空进程内的价格画像缓存（下次 LoadItemNeeds 一定重建）。
+//
+// 为什么要有：以前根目录单测直接摸 itemNeedIndex.idx/rows/stamp 三个字段来「清缓存」，
+// 跨包之后那样写不了；这个入口把「清缓存」收成一处，语义与直接赋值逐字一致。
+// 只为热重载测试与排障存在，运行路径不调它。
+func ResetItemNeeds() {
+	itemNeedIndex.Lock()
+	itemNeedIndex.idx, itemNeedIndex.rows, itemNeedIndex.stamp = nil, nil, ""
+	itemNeedIndex.Unlock()
+}
+
+// ItemNeedsStamp 读当前缓存的指纹（空串 = 上一次构建失败、没写缓存）。
+// TestItemNeedsFailureNotCached 靠它证明「失败态没被缓存」。
+func ItemNeedsStamp() string {
+	itemNeedIndex.Lock()
+	defer itemNeedIndex.Unlock()
+	return itemNeedIndex.stamp
+}
+
 // build 保留「只要 rows」的老签名（测试和单点调用用它）。失败时返回 nil，语义和以前一致。
-func (n *itemNeeds) build(dir string) []itemNeedRow {
+func (n *ItemNeeds) build(dir string) []ItemNeedRow {
 	rows, _ := n.buildOrFail(dir)
 	return rows
 }
@@ -112,7 +137,7 @@ func (n *itemNeeds) build(dir string) []itemNeedRow {
 // 这两种情况返回 ok=false，调用方不许把它写进缓存 —— 启动瞬间撞上文件重写时，
 // 这正是「整局物价页空需求」的来源。注意别把赋值写进闭包再整体拷贝出去：
 // 早期用 sync.Once 时，闭包里写 itemNeedIndex 拿到的是副本，rows 全落空还不报错。
-func (n *itemNeeds) buildOrFail(dir string) ([]itemNeedRow, bool) {
+func (n *ItemNeeds) buildOrFail(dir string) ([]ItemNeedRow, bool) {
 	n.ensure()
 	var items struct {
 		Items map[string]struct {
@@ -308,9 +333,9 @@ func (n *itemNeeds) buildOrFail(dir string) ([]itemNeedRow, bool) {
 				}
 				n.Hideout[id] = appendNeedAll(n.Hideout[id], line)
 				if n.HouseRaw == nil {
-					n.HouseRaw = map[string][]hideoutNeed{}
+					n.HouseRaw = map[string][]HideoutNeed{}
 				}
-				n.HouseRaw[id] = append(n.HouseRaw[id], hideoutNeed{ST: st, Lv: x.LV, Qty: x.C})
+				n.HouseRaw[id] = append(n.HouseRaw[id], HideoutNeed{ST: st, Lv: x.LV, Qty: x.C})
 			}
 		}
 	}
@@ -363,17 +388,17 @@ func (n *itemNeeds) buildOrFail(dir string) ([]itemNeedRow, bool) {
 		n.HouseTask[id] = list
 	}
 
-	rows := make([]itemNeedRow, 0, len(items.Items))
+	rows := make([]ItemNeedRow, 0, len(items.Items))
 	for id, it := range items.Items {
-		row := itemNeedRow{
-			ID:      id,
-			Name:    it.N,
-			Task:    n.TaskRefs[id],
-			Hideout: n.Hideout[id],
+		row := ItemNeedRow{
+			ID:        id,
+			Name:      it.N,
+			Task:      n.TaskRefs[id],
+			Hideout:   n.Hideout[id],
 			HouseTask: n.HouseTask[id],
-			Barter:  n.Barter[id],
-			Craft:   n.Craft[id],
-			UsedIn:  n.UsedIn[id],
+			Barter:    n.Barter[id],
+			Craft:     n.Craft[id],
+			UsedIn:    n.UsedIn[id],
 		}
 		row.Score = len(row.Task)*2 + len(row.Hideout) + len(row.Barter) + len(row.Craft) + len(row.UsedIn)
 		if row.Score == 0 {
@@ -392,8 +417,8 @@ func (n *itemNeeds) buildOrFail(dir string) ([]itemNeedRow, bool) {
 	return rows, true
 }
 
-// hideoutOf 查某个物品的藏身处需求（结构化）。没建索引时返回 nil。
-func (n *itemNeeds) hideoutOf(itemID string) []hideoutNeed {
+// HideoutOf 查某个物品的藏身处需求（结构化）。没建索引时返回 nil。
+func (n *ItemNeeds) HideoutOf(itemID string) []HideoutNeed {
 	if n == nil || n.HouseRaw == nil {
 		return nil
 	}
@@ -421,11 +446,21 @@ func appendNeed(list []string, v string) []string {
 	return appendUnique(list, v)
 }
 
+// appendUnique 去重追加（保持首次出现的顺序）。
+func appendUnique(list []string, v string) []string {
+	for _, x := range list {
+		if x == v {
+			return list
+		}
+	}
+	return append(list, v)
+}
+
 func countKeys(m map[string][]string) int { return len(m) }
 
-// ensure 把六个 map 补齐。零值 itemNeeds 也能直接 build（测试里就是这么用的），
+// ensure 把六个 map 补齐。零值 ItemNeeds 也能直接 build（测试里就是这么用的），
 // 否则往 nil map 里写会 panic: assignment to entry in nil map。
-func (n *itemNeeds) ensure() {
+func (n *ItemNeeds) ensure() {
 	if n.Names == nil {
 		n.Names = map[string]string{}
 	}
@@ -438,11 +473,11 @@ func (n *itemNeeds) ensure() {
 	if n.HouseTask == nil {
 		n.HouseTask = map[string][]string{}
 		if n.HouseRaw == nil {
-			n.HouseRaw = map[string][]hideoutNeed{}
+			n.HouseRaw = map[string][]HideoutNeed{}
 		}
 	}
 	if n.HouseRaw == nil {
-		n.HouseRaw = map[string][]hideoutNeed{}
+		n.HouseRaw = map[string][]HideoutNeed{}
 	}
 	if n.Barter == nil {
 		n.Barter = map[string][]string{}

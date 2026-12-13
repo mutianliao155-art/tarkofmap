@@ -89,7 +89,7 @@ func buildPhoneJudgeCtx(tf *tasksFile, state taskState) *phoneJudgeCtx {
 	}
 	loadTaskNeedIndex()
 	snap := taskNeedSnapshot()
-	ctx.byTask, ctx.byItem = snap.byTask, snap.byItem
+	ctx.byTask, ctx.byItem = snap.ByTask, snap.ByItem
 	return ctx
 }
 
@@ -172,7 +172,7 @@ func phoneJudgeWithCtx(ctx *phoneJudgeCtx, id, name string) phoneLootRow {
 	var houseText string
 	if itemID != "" {
 		if idx := ctx.house; idx != nil {
-			needs := filterHideoutNeeds(idx.HouseRaw[itemID], ctx.levels)
+			needs := filterHideoutNeeds(idx.HideoutOf(itemID), ctx.levels)
 			total, parts := 0, []string{}
 			for _, h := range needs {
 				total += h.Qty
