@@ -53,14 +53,15 @@ $env:GOPROXY="https://goproxy.cn,direct"
 启动：双击 `启动地图.vbs`（无窗口启动，等价 `TarkovLocalMap.exe`）。部署后请用 `TarkovLocalMap.exe`，
 不要再用调试产物 `tarkovmap.exe` —— 后者占着 `127.0.0.1:8787` 会让下次出包报「进程没起来」。
 
-两个注意点：`web/` 目录下的前端静态资源（`web/app.js` / `web/app.css` / `web/*.html` 等）全部由 `main.go` 的 `//go:embed web/*` 嵌进二进制，服务端只读二进制里的副本，
+两个注意点：`web/` 目录下的前端静态资源（`web/app.js` / `web/app.css` / `web/*.html` 等）全部由 `embed.go` 的 `//go:embed web/*` 嵌进二进制，服务端只读二进制里的副本，
 **改完必须重新出包**，浏览器强刷无效；`build.ps1` 报「进程没起来，看 app.log」时先 `Stop-Process` 掉手工起的旧进程。
 
 ## 核心目录结构
 
 | 路径 | 说明 |
 | --- | --- |
-| 根目录 `*.go` | 全部 `package main`，无子包。按职责分：进程与窗口（`main.go`、`ui_windows.go`、`mini_window.go`）、路由薄层（`routes_*.go`）、业务逻辑（`questlog.go`、`taskscan*.go`、`raid.go`、`phone_*.go`、`update.go` 等）与同目录 `*_test.go` |
+| 根目录 `*.go` | **只剩 3 个极薄的 `package main` 入口文件**：`main.go`（启动流程 + 13 个子包的装配，`init()` 里的 `Set*` 注入）、`embed.go`（`//go:embed` 清单 + `voiceFSFolder()`）、`version.go`（`appVersion` / `buildStamp` / `versionLine`）；另有 6 个横切集成测试（`main_test.go`、`hotreload_caches_test.go`、`p2_ux_test.go`、`phone_item_index_test.go`、`taskneeds_byitem_test.go`、`update_applog_pure_test.go`）。业务代码全部在 `internal/` 下，**根目录 → 子包是唯一允许的跨包方向** |
+| `internal/` | **L0～L4 共 13 个分层子包**（依赖方向单向，L0 只许标准库，L4 可依赖全部子包、但绝不 import 根目录）：L0 基础设施 `fsutil`（app.log 打码与截断、原子落盘、url.txt）、`security`（桌面写操作只许回环）、`assets`（JSON 指纹缓存 + ETag/304）、`ocr`（`ocr.ps1` 引擎与双档合并）；L1 数据层 `catalog`（物品索引与名称匹配）、`mapstate`（地图投影、三维判层、战局日志、截图坐标、跟随状态机）；L2 领域层 `peek`（光标取价）、`updater`（数据重生成）、`automation`（自动截图与清理）、`quest`（任务域全部：状态账本、日志增量解析、任务界面 OCR、全扫状态机、前置/解锁/FIR/物品需求/藏身处/点位库）；L3 平台层 `phone`（手机面板判定引擎、adb 推送）、`winos`（WebView2 主窗与小地图、托盘、伽马、全局热键）；L4 装配层 `server`（`config.go` 注入点 + `appenv.go` + 6 个 `routes_*.go` + `Handler()`，51 条唯一端点） |
 | `web/app.js` / `web/app-route.js` / `web/app-mini.js` / `web/app-panels.js` | 主页面逻辑，按此顺序加载的四段零构建链脚本（`//go:embed web/*`） |
 | `web/app.css`、`web/index.html`、`web/mini.html`、`web/phone.html`、`web/items-ui.js`、`web/task-tree.js`、`web/ui-shell.js`、`web/qr.js`、`web/manifest.webmanifest` | 主页面样式与骨架、小地图页、手机面板页与 PWA 清单、物品库与任务树前端 |
 | `maps/` | 底图：15 张 `.svg` + 20 张楼层 `.png` |
@@ -74,7 +75,7 @@ $env:GOPROXY="https://goproxy.cn,direct"
 
 ## 版本
 
-`version.go` 的 `appVersion` 是版本的唯一来源（当前 **1.3.11**），由 `build.ps1` 统一同步到
+`version.go` 的 `appVersion` 是版本的唯一来源（当前 **1.3.13**），由 `build.ps1` 统一同步到
 `versioninfo.json` 与 `rsrc_windows_amd64.syso` 三个落点，**不要手改单个文件**。
 每版改动说明见 `CHANGELOG.md` 索引与 `docs/releases/v*.md`。
 

@@ -2,7 +2,7 @@
 
 > 这份是**入口文件**：读完你就能跑起来、知道东西在哪、知道哪些地方一碰就坏。
 > 深一点的规则在 `AGENTS.md`（每轮自动加载），历史根因在 `docs/history-*.md`。
-> 事实基线：**2026-12-13 02:53** 出包实测（`go vet` 无输出、`go test` = `ok tarkovmap 8.172s`、exe FileVersion 1.3.12、产物 24,273,920 字节、pid 28812、`/app-version` = 1.3.12）。**当前已出包版本 v1.3.12** —— 本文件写的版本号以已部署的 exe 为准。
+> 事实基线：**2026-12-14 01:34** 出包实测（`.\.build\go\bin\go.exe vet ./...` 无输出、`go test -count=1 ./...` 14 个包全 `ok`、`python tools/contract_check.py` 23 项全 PASS、exe FileVersion 1.3.13、产物 24,360,448 字节、pid 193812、`/app-version` = `{"build":"2026-12-14T01:34","line":"v1.3.13 (2026-12-14T01:34)","name":"塔科夫本地地图","version":"1.3.13"}`）。**当前已出包版本 v1.3.13** —— 本文件写的版本号以已部署的 exe 为准。
 
 ---
 
@@ -69,7 +69,7 @@ $env:GOPROXY="https://goproxy.cn,direct"
 
 ## 三、代码地图
 
-**v1.3.12 收官后的真实结构：根目录只剩 3 个极薄的非测试 `.go`，其余全部按 L0~L4 分层进了
+**v1.3.13（模块化重构里程碑）出包后的真实结构：根目录只剩 3 个极薄的非测试 `.go`，其余全部按 L0~L4 分层进了
 13 个 `internal/*` 子包。** 过渡期的 12 个 `*_bridge.go` 已全部拆除，`appenv.go` 与 6 个
 `routes_*.go` 也已迁进 `internal/server`。
 
@@ -97,8 +97,8 @@ internal/
 
 | 文件 | 行数 | 干什么 |
 | --- | --- | --- |
-| `main.go` | ~460 | **全部装配都在 `init()` 里**：`defaultAssetStore = assets.NewStore(assets, layerAssets)` → `fsutil.SetAppDirProvider` / `SetHeartbeatStatusProvider` → `ocr.SetScript` → `mapstate.SetMaps`+`SetAppDirProvider` → `peek.SetTempDirProvider`/`SetItemLoader` → `updater.SetOnDataUpdated(server.NotifyDataUpdated)` → `automation.SetAppDirProvider`/`SetScanRunningChecker` → `quest.*` 四个注入 → `phone.*` 四个注入 + `server.RegisterDataUpdatedHook(phone.ResetGuideImages)` → `winos.*` 三个 provider → `server.SetAssetStore/SetAppDirProvider/SetWebAssets/SetAssetsFS/SetVoiceFSProvider/SetVersionInfoProvider`。`main()` 只解析 `--browser/--desktop/--mini/--mobile`、起两个监听面、挂 `/mini-window/*` 与 `/mini/backdrop*` 这 5 个桌面独有端点 |
-| `embed.go` | ~85 | **`multiFS` / `readWebAsset` 已迁进 `internal/server`**，这里只留 `//go:embed` 清单与 `voiceFSFolder()`（embed 只能嵌自己目录及子目录，所以它必须在根目录） |
+| `main.go` | 399 | **全部装配都在 `init()` 里**：`defaultAssetStore = assets.NewStore(assets, layerAssets)` → `fsutil.SetAppDirProvider` / `SetHeartbeatStatusProvider` → `ocr.SetScript` → `mapstate.SetMaps`+`SetAppDirProvider` → `peek.SetTempDirProvider`/`SetItemLoader` → `updater.SetOnDataUpdated(server.NotifyDataUpdated)` → `automation.SetAppDirProvider`/`SetScanRunningChecker` → `quest.*` 四个注入 → `phone.*` 四个注入 + `server.RegisterDataUpdatedHook(phone.ResetGuideImages)` → `winos.*` 三个 provider → `server.SetAssetStore/SetAppDirProvider/SetWebAssets/SetAssetsFS/SetVoiceFSProvider/SetVersionInfoProvider`。`main()` 只解析 `--browser/--desktop/--mini/--mobile`、起两个监听面、挂 `/mini-window/*` 与 `/mini/backdrop*` 这 5 个桌面独有端点 |
+| `embed.go` | 69 | **`multiFS` / `readWebAsset` 已迁进 `internal/server`**，这里只留 `//go:embed` 清单与 `voiceFSFolder()`（embed 只能嵌自己目录及子目录，所以它必须在根目录） |
 | `version.go` | 28 | 版本三行；`build.ps1` 统一维护，别手改单个文件 |
 
 ### 2) `internal/server`（L4 装配层，新增）
@@ -208,7 +208,7 @@ Select-String -Path main.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*
 | 场景 | 命令 |
 | --- | --- |
 | 编译 + 全部单测 | `& powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -SkipDeploy` |
-| 只跑单测 | `.\.build\go\bin\go.exe test -count=1 ./...`（14 个包 / 55 个 `*_test.go` / 335 个 `Test*` 函数 + 4 个 `TestMain` 装配。业务覆盖见 §三 的逐包表；路由契约集中在 `internal/server`） |
+| 只跑单测 | `.\.build\go\bin\go.exe test -count=1 ./...`（14 个包 / 55 个 `*_test.go` / 333 个 `func Test*` = 328 个测试函数 + 5 个 `TestMain` 装配。业务覆盖见 §三 的逐包表；路由契约集中在 `internal/server`） |
 | 只跑路由契约 | `.\.build\go\bin\go.exe test -count=1 ./internal/server`（楼层同步 / 契约形状 / 手机缓存与 ETag / 数据路由 ETag / 安全门禁） |
 | 前端契约（不用起 exe） | `python tools/contract_check.py` —— 按 `web/app.js → web/app-route.js → web/app-mini.js → web/app-panels.js` 拼接后断言 10 组契约（`mergeNearSteps` 三处、唯一公式、不挂 `pointerdown`、ids+done、`--inv` 反缩放、面板不自己滚、返回栈），全 PASS 退出 0 |
 | 截图回放识别 | `$env:TARKOV_SHOT_DIR='D:\TarkovScreenshots'; $env:TARKOV_SHOT_GLOB='2026-11-30*00-2[78]*.png'; .\.build\go\bin\go.exe test -run TestScanRealShots -v ./...`（不设 `TARKOV_SHOT_DIR` 或目录里没匹配图 → `t.Skip`；跑通但合计 0 命中 → 失败） |
@@ -284,20 +284,20 @@ Select-String -Path main.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*
 
 ---
 
-## 七、当前状态（2026-12-11 实测）
+## 七、当前状态（2026-12-14 实测）
 
 ### 事实
 
 | 项 | 值 |
 | --- | --- |
-| 版本 | **v1.3.11**（`version.go` 的 `appVersion`，`versioninfo.json`，exe 属性三处一致） |
-| exe | `TarkovLocalMap.exe` 23.13 MB（24,250,368 字节），mtime 2026-12-11 15:36:41 |
-| 单测 | `go vet ./...` exit 0；`go test -count=1 ./...` → 14 个包全 `ok`（55 个测试文件 / 335 个 `Test*`，路由契约集中在 `internal/server`） |
+| 版本 | **v1.3.13**（`version.go` 的 `appVersion`，`versioninfo.json`，exe 属性三处一致） |
+| exe | `TarkovLocalMap.exe` 23.23 MB（24,360,448 字节），mtime 2026-12-14 01:34:24，构建戳 `2026-12-14T01:34` |
+| 单测 | `.\.build\go\bin\go.exe vet ./...` 无输出 exit 0；`go test -count=1 ./...` → 14 个包全 `ok`（55 个测试文件 / 333 个 `func Test*` = 328 个测试函数 + 5 个 `TestMain`，路由契约集中在 `internal/server`） |
 | 端点 | 51 个唯一路径（40 全方法 + 11 个 `POST /x` 限定）+ 2 个外部图片目录（`/item-icons/`、`/guide-images/`） |
 | 数据规模 | `maps.json` 30 条（15 张图 × 昼夜/活动别名）、`maps/` 35 个文件（15 svg + 20 张楼层 png）、攻略图 2084、物品图标 4992、语音 296 段 ogg（+`pack.json`）、点位 682（`task-points.json` 14 张图 / 246 个任务） |
 | 任务库 | `tasks.json` **502 条任务**；`yx-tasks.json` 1.3 MB（任务树 848 卡）；`items.json` **4993 件物品** / 4.29 MB |
 | 工作区体积 | **1.56 GB**（1560.49 MB），其中 `.build` 1212.15 MB（`.build\gocache` **839.65 MB**） |
-| 进程 | v1.3.11 已出包部署（exe mtime 15:36）。**本单不出包**，进程是否在跑请在出包单确认（`127.0.0.1:8787` + `/app-version`） |
+| 进程 | v1.3.13 已出包部署（exe mtime 2026-12-14 01:34:24）。**本单只做出包与文档归档**；进程是否在跑请在出包单确认（`127.0.0.1:8787` + `/app-version`，本次实测 pid 193812 回 `v1.3.13 (2026-12-14T01:34)`） |
 
 ### 仓库状态：**已提交（2026-12-09），历史断层仍在，但已按「一版一提交」走**
 
@@ -325,7 +325,7 @@ Select-String -Path main.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*
 | 想看什么 | 去哪 |
 | --- | --- |
 | 当前有效规则（每轮自动加载） | `AGENTS.md`（约 32 KB，顶部有目录表） |
-| 一版改了什么 | `CHANGELOG.md`（索引，覆盖 v1.0.0→v1.3.11）→ `docs/releases/v*.md`（58 个） |
+| 一版改了什么 | `CHANGELOG.md`（索引，覆盖 v1.0.0→v1.3.13）→ `docs/releases/v*.md`（60 个） |
 | 前端契约怎么快速核对 | `tools/contract_check.py`（`python tools/contract_check.py`，全 PASS 退出 0） |
 | **git 历史为什么是断的** | `docs/git-历史断层.md`（v1.1.0→v1.2.84 无提交、无源码快照、补不出来；一版一提交的规矩） |
 | 为什么这样改（根因/踩坑） | `docs/history-tasks.md`(58K)、`questlog-history.md`(14K)、`history-mini-window.md`(22K)、`history-phone-panel.md`(32K)、`history-items.md`、`history-maps-official.md`、`voice-nav-history.md`、`v1.1.54-61-mini-history.md` |
@@ -394,7 +394,7 @@ Select-String -Path main.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*
 
 ```
 1. .\.build\go\bin\go.exe vet ./... ; .\.build\go\bin\go.exe test -count=1 ./...
-2. 补/改对应 *_test.go（55 个测试文件、335 个 Test 函数；改路由就落在 internal/server）
+2. 补/改对应 *_test.go（55 个测试文件、333 个 `func Test*` = 328 个测试函数 + 5 个 `TestMain`；改路由就落在 internal/server）
 3. .\build.ps1 -Bump patch 出包（自检会验 Subsystem=2 与 FileVersion）
 4. 看 app.log 最后几行确认起来了
 ```
