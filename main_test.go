@@ -4,7 +4,17 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"tarkovmap/internal/quest"
 )
+
+// 迁移说明（T12）：本文件原先直接调根目录的 filterTaskIDs / filterStoryIDs /
+// loadTaskState（它们来自 quest_bridge.go 的薄转发）。桥接层已拆除，这里改成直接
+// import tarkovmap/internal/quest 调导出符号 —— 断言一个字没动。
+//
+// withTaskState 仍在根目录：它改的是 main.go 的 exeFolder，而 quest 的
+// AppDirProvider 是 `func() string { return exeFolder }`（main.go 的 init 注入），
+// 所以改一次变量，全部子包一起跟着走 —— 与迁移前逐字等价。
 
 // filterTaskIDs 是读写任务状态的第一道闸：网页、手机、外部脚本都能往 ids/done 里塞东西，
 // 只有 24 位十六进制的 BSG 任务 id 才放行，其余（名字、空串、被改坏的 id）直接丢掉。
@@ -24,7 +34,7 @@ func TestFilterTaskIDs(t *testing.T) {
 		{"混着来只留合法的", []string{"塔科夫神射手 - 5", "5bc4776586f774512d07cf05", ""}, []string{"5bc4776586f774512d07cf05"}},
 	}
 	for _, c := range cases {
-		got := filterTaskIDs(c.in)
+		got := quest.FilterTaskIDs(c.in)
 		if got == nil {
 			t.Fatalf("%s：返回了 nil，页面拿到 null 会在 .length 上炸", c.name)
 		}
@@ -40,9 +50,9 @@ func TestFilterTaskIDs(t *testing.T) {
 }
 
 // 剧情章节 id 是 story.json 里的小写短名。注意这个正则宽松到任务 id 也能过，
-// 所以 filterStoryIDs 只防住「大写、太短、带斜杠」这类明显不合法的值。
+// 所以 FilterStoryIDs 只防住「大写、太短、带斜杠」这类明显不合法的值。
 func TestFilterStoryIDs(t *testing.T) {
-	got := filterStoryIDs([]string{"tour", "falling-skies", "TOUR", "a", "有中文", "a/b", "5bc4776586f774512d07cf05"})
+	got := quest.FilterStoryIDs([]string{"tour", "falling-skies", "TOUR", "a", "有中文", "a/b", "5bc4776586f774512d07cf05"})
 	want := []string{"tour", "falling-skies", "5bc4776586f774512d07cf05"}
 	if len(got) != len(want) {
 		t.Fatalf("想要 %v，拿到 %v", want, got)
@@ -52,7 +62,7 @@ func TestFilterStoryIDs(t *testing.T) {
 			t.Fatalf("第 %d 个想要 %q，拿到 %q", i, want[i], got[i])
 		}
 	}
-	if filterStoryIDs(nil) == nil {
+	if quest.FilterStoryIDs(nil) == nil {
 		t.Fatal("空输入要给空切片")
 	}
 }
@@ -73,7 +83,7 @@ func withTaskState(t *testing.T, body string) {
 
 func TestLoadTaskStateMissingFile(t *testing.T) {
 	withTaskState(t, "")
-	state := loadTaskState()
+	state := quest.LoadTaskState()
 	if state.IDs == nil || state.Done == nil {
 		t.Fatal("文件不存在时要给空切片，不能是 nil")
 	}
@@ -84,7 +94,7 @@ func TestLoadTaskStateMissingFile(t *testing.T) {
 
 func TestLoadTaskStateReadsAndFilters(t *testing.T) {
 	withTaskState(t, `{"ids":["5bc4776586f774512d07cf05","塔科夫神射手 - 5"],"done":["5bc480a686f7741af0342e29"],"story":["tour","TOUR"],"storyDone":["batya"]}`)
-	state := loadTaskState()
+	state := quest.LoadTaskState()
 	if len(state.IDs) != 1 || state.IDs[0] != "5bc4776586f774512d07cf05" {
 		t.Fatalf("ids 应该只留合法 id，拿到 %v", state.IDs)
 	}
@@ -102,7 +112,7 @@ func TestLoadTaskStateReadsAndFilters(t *testing.T) {
 // 旧版本写的是大写开头的字段名（IDs/Done），现在还认，不然老文件读进来是空的。
 func TestLoadTaskStateUppercaseKeys(t *testing.T) {
 	withTaskState(t, `{"IDs":["5bc4776586f774512d07cf05"],"Done":["5bc480a686f7741af0342e29"],"Story":["tour"],"StoryDone":["batya"]}`)
-	state := loadTaskState()
+	state := quest.LoadTaskState()
 	if len(state.IDs) != 1 {
 		t.Fatalf("大写 IDs 没读到：%v", state.IDs)
 	}
@@ -117,7 +127,7 @@ func TestLoadTaskStateUppercaseKeys(t *testing.T) {
 // 写到一半崩掉的文件（半截 JSON）要当成空进度，不能把半截内容读进去。
 func TestLoadTaskStateBrokenJSON(t *testing.T) {
 	withTaskState(t, `{"ids":["5bc4776586f774512d07cf05"`)
-	state := loadTaskState()
+	state := quest.LoadTaskState()
 	if len(state.IDs) != 0 || len(state.Done) != 0 {
 		t.Fatalf("坏文件应该读成空，拿到 ids=%v done=%v", state.IDs, state.Done)
 	}
@@ -126,7 +136,7 @@ func TestLoadTaskStateBrokenJSON(t *testing.T) {
 // 空文件、只有空白，同样当成空进度。
 func TestLoadTaskStateEmptyFile(t *testing.T) {
 	withTaskState(t, "   \n")
-	state := loadTaskState()
+	state := quest.LoadTaskState()
 	if len(state.IDs) != 0 || len(state.Done) != 0 {
 		t.Fatalf("空文件应该读成空，拿到 ids=%v done=%v", state.IDs, state.Done)
 	}

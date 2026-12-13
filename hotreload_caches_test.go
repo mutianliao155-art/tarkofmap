@@ -23,6 +23,9 @@ import (
 // useTempExeFolder 把 exeFolder 指到临时目录。
 // 加载器是「磁盘优先、embed 兜底」：临时目录里没放的文件会自动落回二进制里的内置数据，
 // 所以这里既不会读到、也不会写到根目录的覆盖层。
+//
+// 迁移说明（T12）：quest_bridge.go 拆除后，loadItemNeeds / loadItemNeedRows /
+// loadTaskFIR / needFIR / firTaskNames / taskNeedsOf 一律改成 quest.* 导出符号。
 func useTempExeFolder(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
@@ -71,8 +74,8 @@ func TestItemNeedsHotReload(t *testing.T) {
 		},
 	})
 
-	loadItemNeeds(dir)
-	first := loadItemNeedRows()
+	quest.LoadItemNeeds(dir)
+	first := quest.LoadItemNeedRows()
 	if len(first) != 1 {
 		t.Fatalf("前置条件：第一次应只有 1 条需求，实际 %d", len(first))
 	}
@@ -92,8 +95,8 @@ func TestItemNeedsHotReload(t *testing.T) {
 		},
 	})
 
-	loadItemNeeds(dir)
-	second := loadItemNeedRows()
+	quest.LoadItemNeeds(dir)
+	second := quest.LoadItemNeedRows()
 	if len(second) != 2 {
 		t.Fatalf("换了 items.json 之后应该变成 2 条需求，实际 %d（索引没重建 = 仍被一次性缓存锁死）", len(second))
 	}
@@ -137,8 +140,8 @@ func TestItemNeedsFailureNotCached(t *testing.T) {
 		quest.ResetItemNeeds()
 	})
 
-	loadItemNeeds(dir)
-	if rows := loadItemNeedRows(); len(rows) != 0 {
+	quest.LoadItemNeeds(dir)
+	if rows := quest.LoadItemNeedRows(); len(rows) != 0 {
 		t.Fatalf("空 items.json 时不该有需求，实际 %d 条", len(rows))
 	}
 	if stamp := quest.ItemNeedsStamp(); stamp != "" {
@@ -153,8 +156,8 @@ func TestItemNeedsFailureNotCached(t *testing.T) {
 			}},
 		},
 	})
-	loadItemNeeds(dir)
-	rows := loadItemNeedRows()
+	quest.LoadItemNeeds(dir)
+	rows := quest.LoadItemNeedRows()
 	if len(rows) != 1 {
 		t.Fatalf("文件恢复后应该建出 1 条需求（证明失败态没被锁死），实际 %d", len(rows))
 	}
@@ -179,7 +182,7 @@ func TestTaskNeedsHotReload(t *testing.T) {
 		},
 	})
 
-	set := taskNeedsOf("t1", "弹药测试")
+	set := quest.TaskNeedsOf("t1", "弹药测试")
 	if !set.Known {
 		t.Fatal("前置条件：t1 应该有物品清单")
 	}
@@ -199,7 +202,7 @@ func TestTaskNeedsHotReload(t *testing.T) {
 		},
 	})
 
-	set = taskNeedsOf("t1", "弹药测试")
+	set = quest.TaskNeedsOf("t1", "弹药测试")
 	if len(set.Items) != 2 {
 		t.Fatalf("换了 items.json 之后 t1 应该有 2 件物品，实际 %d（索引没重建）", len(set.Items))
 	}
@@ -227,11 +230,11 @@ func TestTaskFIRHotReload(t *testing.T) {
 		"pairs": map[string]any{"t1": []any{fixtureEagle}},
 	})
 
-	loadTaskFIR()
-	if !needFIR("t1", fixtureEagle) {
+	quest.LoadTaskFIR()
+	if !quest.NeedFIR("t1", fixtureEagle) {
 		t.Fatal("前置条件：t1 的 Eagle 弹药应该要求战局中找到")
 	}
-	if needFIR("t1", fixturePliers) {
+	if quest.NeedFIR("t1", fixturePliers) {
 		t.Fatal("前置条件：t1 的钳子不该要求战局中找到")
 	}
 
@@ -240,14 +243,14 @@ func TestTaskFIRHotReload(t *testing.T) {
 		"pairs": map[string]any{"t1": []any{fixturePliers}},
 	})
 
-	loadTaskFIR()
-	if !needFIR("t1", fixturePliers) {
+	quest.LoadTaskFIR()
+	if !quest.NeedFIR("t1", fixturePliers) {
 		t.Fatal("换了 task-fir.json 之后钳子应要求 FIR（判定表没重建 = 仍被一次性缓存锁死）")
 	}
-	if needFIR("t1", fixtureEagle) {
+	if quest.NeedFIR("t1", fixtureEagle) {
 		t.Fatal("换盘后 Eagle 弹药不该再要求 FIR")
 	}
-	names := firTaskNames(fixturePliers, 4)
+	names := quest.FIRTaskNames(fixturePliers, 4)
 	if len(names) != 1 || names[0] != "弹药测试" {
 		t.Fatalf("任务名没跟着 tasks.json 翻出来：%v", names)
 	}

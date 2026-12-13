@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"io/fs"
 	"log"
 	"net/http"
 	"os"
@@ -13,187 +12,152 @@ import (
 	"strings"
 	"time"
 
+	appassets "tarkovmap/internal/assets"
+	"tarkovmap/internal/automation"
+	"tarkovmap/internal/catalog"
+	"tarkovmap/internal/fsutil"
+	"tarkovmap/internal/mapstate"
+	"tarkovmap/internal/ocr"
+	"tarkovmap/internal/peek"
 	"tarkovmap/internal/phone"
+	"tarkovmap/internal/quest"
+	"tarkovmap/internal/server"
+	"tarkovmap/internal/updater"
+	"tarkovmap/internal/winos"
 )
 
 // exeFolder 是程序所在目录；keys.json 每次请求都从那里重读，改完不用重启。
 var exeFolder string
 
-// 文件缓存（readCachedJSON / loadKeys / loadTasks / loadLayerFile）与指纹计算
-// （sourceStamp / rawSourceStamp）已收口到 assetstore.go 的 assetStore，这里只留
-// 包级薄转发函数 —— 调用签名不变，未改动的文件零破坏。
+// defaultAssetStore 是磁盘 JSON 的字节/指纹缓存。两份 fs 就是 embed.go 里的
+// assets（JSON 与底图）与 layerAssets（图层数据）。
+var defaultAssetStore = appassets.NewStore(assets, layerAssets)
 
-// 图层开关存在 layers.json：电脑和手机共用，换设备不用重新勾。
-var layerDefaults = map[string]bool{
-	"extracts": true, "doors": true, "quests": true, "loot": false, "caches": true,
-	"spawns": false, "switches": false, "transits": true, "weapons": false, "track": true,
-	"yxpoi": false, "yxtask": true, "tasksteps": true, "yx_mark": true, "yx_key": true, "yx_doc": true, "yx_boss": true,
-	"yx_side": true, "yx_misc": true,
-	// 已完成任务的点位：默认不画（用户 m04995：做完的任务一直留在图上）。
-	// 这个键必须在这里登记，否则 /layers 的 POST 只遍历 layerDefaults，
-	// 前端勾了也存不下来，刷新就丢。
-	"showdonepoi": false,
-}
-
-// 上一局识别到的地图（last-map.json）与手动选图 / 选层 / 当前局这 4 组状态
-// 已迁进 internal/mapstate，见 mapstate_bridge.go 的薄转发。
-
-func layersFilePath() string {
-	if exeFolder == "" {
-		return "layers.json"
-	}
-	return filepath.Join(exeFolder, "layers.json")
-}
-
-func loadLayers() map[string]bool {
-	out := make(map[string]bool, len(layerDefaults))
-	for name, on := range layerDefaults {
-		out[name] = on
-	}
-	data, err := os.ReadFile(layersFilePath())
-	if err != nil || !json.Valid(data) {
-		return out
-	}
-	var stored map[string]bool
-	if json.Unmarshal(data, &stored) == nil {
-		for name := range layerDefaults {
-			if on, ok := stored[name]; ok {
-				out[name] = on
-			}
-		}
-	}
-	return out
+// loadPhoneItems 读 exeFolder 下的 items.json（磁盘优先、embed 兜底）并缓存。
+// peek 的 ItemLoader 与手机域都用这一份，别再造第二份索引。
+func loadPhoneItems() *catalog.ItemIndex {
+	return catalog.LoadItems(defaultAssetStore, exeFolder)
 }
 
 const defaultFolder = `D:\TarkovScreenshots`
 
-// 截图坐标解析（Position / parse / latest / scanLatestShot …）、手动选图与选层、
-// 当前识别到的局这 4 组状态已迁进 internal/mapstate，见 mapstate_bridge.go 的薄转发。
-
-func handler(folder, logs string, logConfigErr error, mobile bool) http.Handler {
-	mux := http.NewServeMux()
-	env := &appEnv{folder: folder, logs: logs, logConfigErr: logConfigErr, mobile: mobile,
-		assets: defaultAssetStore, onStateMutated: notifyStateMutated}
-	// 23 个路由分三组注册：系统（退出/开浏览器/置顶/图层/更新/自动截图/清理）、
-	// 地图（选图/选层/定位/路线转发/小地图）、任务（数据/进度/前置/扫描）。
-	// 原来这些全塞在这一个函数里，640 行，改一个接口要在里面翻半天。
-	registerSystemRoutes(mux, env)
-	registerMapRoutes(mux, env)
-	registerTaskRoutes(mux, env)
-	registerItemRoutes(mux, env)
-	registerPhoneRoutes(mux, env)
-	mux.Handle("/voice/", noCache(http.StripPrefix("/voice/",
-		http.FileServer(http.FS(voiceFSFolder())))))
-	// 根路径同时服务两套内容：web/（页面，摊到 /app.js 这种）与 assets（maps/、*.json、图标）。
-	// 顺序是先页面后数据；multiFS 逐个 Open，命中即返回。
-	subWeb, err := fs.Sub(webAssets, "web")
+// init 集中完成全部 13 个 internal/* 子包的启动装配（T12 方案 A 收官：原来散在
+// 12 个 *_bridge.go 里的注入与钩子绑定全部收编到这里）。
+//
+// 为什么放在 init 而不是 main()：根目录的横切测试（main_test.go / p2_ux_test.go …）
+// 不经过 main()，直接调子包导出函数。注入必须在任何 handler / 领域函数被调用之前完成，
+// init 早于 main，也早于所有测试函数。
+//
+// 全部 provider 传的是**函数**而不是字符串快照：单测靠直接改 exeFolder 把运行态文件
+// 指到 t.TempDir()，快照会在那一刹那失准。
+func init() {
+	// 1) 磁盘 JSON 缓存（根目录 defaultAssetStore 已在上面的 var 里建好）。
+	// 2) 基础设施：程序目录 + 心跳指纹采集器。
+	fsutil.SetAppDirProvider(func() string { return exeFolder })
+	fsutil.SetHeartbeatStatusProvider(winos.ProbeHeartbeatStatus)
+	// 3) OCR 脚本正文（embed 只能嵌根目录，所以由这里注入给子包）。
+	ocr.SetScript(ocrScript)
+	// 4) 地图库：maps.json 在仓库根目录，go:embed 只能嵌自己目录及子目录，
+	//    所以由根包读出来交给 mapstate。
+	raw, err := assets.ReadFile("maps.json")
 	if err != nil {
-		log.Fatalf("web 资源目录缺失: %v", err)
+		panic(err)
 	}
-	mux.Handle("/", noCache(http.FileServer(http.FS(multiFS{subWeb, assets}))))
-	return mux
-}
-
-// registerMiniStateRoute 把 /mini/state 挂到 mux 上。
-//
-// 单独抽出来是给 routes_contract_test.go 用的：这段本来匿名写在 main() 的 desktop mux 里，
-// 测试拿不到那份装配，于是「/mini/state 必须 200、/mini-window/state 必须 404」这条契约
-// 只能靠重启 exe 手工敲 curl 验。抽成函数后 main() 与测试跑的是同一份代码，
-// 运行期行为一字未改（desktop 里只多了一个调用点）。
-//
-// 注意：**只有这一个状态端点**。/mini-window/state 是错的路径，它必须继续 404 ——
-// AGENTS.md 与 build 排障都写死了「/mini/state 不是 /mini-window/state」。
-func registerMiniStateRoute(mux *http.ServeMux) {
-	// 小地图的透明度 / 鼠标穿透：页面和 Ctrl+Alt+M 热键都写到这儿，
-	// 小地图进程每 300ms 读一次再应用到窗口上（主进程是唯一写者）。
-	mux.HandleFunc("/mini/state", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store")
-		switch r.Method {
-		case http.MethodGet:
-			json.NewEncoder(w).Encode(loadMiniWindowState())
-		case http.MethodPost:
-			if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host {
-				http.Error(w, "Invalid origin", 403)
-				return
-			}
-			// 用指针区分"没给这个字段"和"给了 0"：否则只改穿透会把透明度拉到底。
-			// x/y 是小地图窗口拖完自己报上来的位置，缺省表示这次不涉及位置。
-			var body struct {
-				Opacity      *float64 `json:"opacity"`
-				ClickThrough *bool    `json:"clickThrough"`
-				X            *int     `json:"x"`
-				Y            *int     `json:"y"`
-			}
-			decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12))
-			if err := decoder.Decode(&body); err != nil {
-				http.Error(w, "Invalid body", 400)
-				return
-			}
-			current := mergeMiniWindowState(loadMiniWindowState(), body.Opacity, body.ClickThrough, body.X, body.Y)
-			saved, err := saveMiniWindowState(current)
-			if err != nil {
-				http.Error(w, "Cannot save", 500)
-				return
-			}
-			json.NewEncoder(w).Encode(saved)
-		default:
-			http.Error(w, "Method not allowed", 405)
+	loaded, err := mapstate.LoadMapsJSON(raw)
+	if err != nil {
+		panic(err)
+	}
+	mapstate.SetMaps(loaded)
+	mapstate.SetAppDirProvider(func() string { return exeFolder })
+	// 5) 光标取价：临时 PNG 落点（火绒只让写程序目录）与物品索引加载器。
+	peek.SetTempDirProvider(func() string { return exeFolder })
+	peek.SetItemLoader(func() *catalog.ItemIndex { return loadPhoneItems() })
+	// 6) 数据更新收尾 → 全仓「数据变了」钩子。
+	updater.SetOnDataUpdated(server.NotifyDataUpdated)
+	// 7) 自动截图 / 截图清理：程序目录与「全扫是否在跑」。
+	automation.SetAppDirProvider(func() string { return exeFolder })
+	automation.SetScanRunningChecker(quest.AllScan.IsRunning)
+	// 8) 任务域：数据加载器、程序目录、状态失效通知（接到 server 的包级钩子上）、
+	//    官方商人 id 对照表。
+	quest.SetAssetStore(defaultAssetStore)
+	quest.SetAppDirProvider(func() string { return exeFolder })
+	quest.SetOnStateMutated(server.NotifyStateMutated)
+	quest.SetTraderNamesProvider(func() map[string]string { return updater.TraderNames })
+	// 9) 手机域：数据加载器、程序目录、令牌落盘失败要弹一下、手机网关的 ReadHeaderTimeout，
+	//    以及「数据更新完了 → 攻略图清单作废」这条钩子。
+	phone.SetAssetStore(defaultAssetStore)
+	phone.SetAppDirProvider(func() string { return exeFolder })
+	phone.SetAlertFunc(winos.MessageBox)
+	phone.SetHeaderTimeout(server.HeaderTimeout)
+	server.RegisterDataUpdatedHook(phone.ResetGuideImages)
+	// 10) Windows 原生层：程序目录、内嵌图标、版本文案。
+	winos.SetAppDirProvider(func() string { return exeFolder })
+	winos.SetIconProvider(func() []byte {
+		data, err := assets.ReadFile("TarkovLocalMap.ico")
+		if err != nil {
+			return nil
 		}
+		return data
+	})
+	winos.SetVersionLabelProvider(versionLine)
+	// 11) 路由装配层：缓存、程序目录、页面资源、数据资源、语音包、版本信息、开外链。
+	server.SetAssetStore(defaultAssetStore)
+	server.SetAppDirProvider(func() string { return exeFolder })
+	server.SetWebAssets(webAssets)
+	server.SetAssetsFS(assets)
+	server.SetVoiceFSProvider(voiceFSFolder)
+	server.SetVersionInfoProvider(func() (string, string, string, string) {
+		return appName, appVersion, buildStamp, versionLine()
 	})
 }
 
-// noCache：静态资源是 embed 进二进制的，URL 又永远不变（/app.js），浏览器会按自己的
-// 启发式缓存把旧脚本留很久 —— 于是改了 app.js、重编译、重启，界面还在跑上一版逻辑
-// （本机实测：v1.0.4 里查看点位的过滤规则改了，页面里还是旧的）。
-// 本地服务、体积又小，直接 no-cache 让它每次回来问一句，代价可以忽略。
-func noCache(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-cache")
-		next.ServeHTTP(w, r)
-	})
-}
+// savedURL 读 url.txt 里上次的地址；probeURL 探一下它还活着没有。
+// 这两条只在「已经有一份在跑、但窗口叫不出来」的回退分支里用。
+func savedURL() string { return fsutil.SavedURL(exeFolder) }
 
-const headerTimeout = 5 * time.Second
+func probeURL(rawURL string) bool { return fsutil.ProbeURL(rawURL) }
 
-func visiblePath(path string, mobile bool) string {
-	if mobile {
-		return ""
+// openBookmark 在已经有一份在跑、但窗口叫不出来时，用浏览器打开上次的地址。
+// 留在根包是因为它要拉起外部进程（winos.HideWindow），不属于任何领域。
+func openBookmark() {
+	rawURL := savedURL()
+	if rawURL == "" {
+		return
 	}
-	return path
+	_ = winos.HideWindow(exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", rawURL)).Start()
 }
 
 func main() {
 	// --mini：小地图独立置顶窗口（由主进程的 /mini-window/toggle 拉起，不参与单实例检查）。
 	if len(os.Args) > 2 && os.Args[1] == "--mini" {
-		runMiniWindow(os.Args[2])
+		winos.RunMiniWindow(os.Args[2])
 		return
 	}
 
-	if !singleInstance() {
+	if !winos.SingleInstance() {
 		// 已经有一份在跑：把它的窗口叫到前面来，不再弹「已经在运行」。
-		if !activateRunningInstance() {
+		if !winos.ActivateRunningInstance() {
 			// 窗口叫不出来（WebView2 崩过就不再恢复）：用浏览器打开上次的地址。
 			if savedURL() != "" && probeURL(savedURL()) {
 				openBookmark()
 			} else {
-				messageBox("塔科夫本地地图已经在运行，请使用已经打开的页面。", "塔科夫本地地图")
+				winos.MessageBox("塔科夫本地地图已经在运行，请使用已经打开的页面。", "塔科夫本地地图")
 			}
 		}
 		return
 	}
 
 	// 单实例一拿到就建激活事件，别等窗口起来：从 CreateMutex 成功到
-	// runWindowUI 里 startActivationListener 之间有一整段（读配置、起 HTTP、
+	// RunWindowUI 里 startActivationListener 之间有一整段（读配置、起 HTTP、
 	// WebView2 初始化，几百毫秒到几秒）。这期间用户再双击一次，第二个实例
 	// OpenEventW 拿不到句柄 → 走"已经在运行"的弹窗分支，第一次双击就白费了。
-	// ensureActivationEvent 幂等，startActivationListener 里再调不会重复建。
-	ensureActivationEvent()
+	// EnsureActivationEvent 幂等，startActivationListener 里再调不会重复建。
+	winos.EnsureActivationEvent()
 
-	logEvent("start args=%q", os.Args)
-	logEvent("version %s", versionLine())
-	startHeartbeat()
-	defer logEvent("main returned")
+	fsutil.LogEvent("start args=%q", os.Args)
+	fsutil.LogEvent("version %s", versionLine())
+	fsutil.StartHeartbeat()
+	defer fsutil.LogEvent("main returned")
 
 	// 手机同步默认开启；桌面独享时传 --desktop。
 	mobile := true
@@ -222,58 +186,57 @@ func main() {
 	// 更新写进别的地方 —— 而且全程没有一行报错。这属于「静默退化」，直接拒绝启动。
 	exePath, err := os.Executable()
 	if err != nil {
-		fatal(err)
+		winos.Fatal(err)
 	}
 	config := filepath.Join(filepath.Dir(exePath), "screenshots-folder.txt")
 	if data, err := os.ReadFile(config); err == nil {
 		folder = strings.TrimSpace(strings.TrimPrefix(string(data), "\uFEFF"))
 	} else if !os.IsNotExist(err) {
-		fatal(err)
+		winos.Fatal(err)
 	}
 	if len(positional) > 0 {
 		folder = positional[0]
 	}
 	if folder == "" {
-		fatal("Screenshot folder is empty.")
+		winos.Fatal("Screenshot folder is empty.")
 	}
-	listener, err := listenLocal()
+	listener, err := fsutil.ListenLocal(exeFolder)
 	if err != nil {
-		fatal(err)
+		winos.Fatal(err)
 	}
 	url := "http://" + listener.Addr().String() + "/"
 	// windowsgui 子系统没有控制台，写 stdout 等于丢进黑洞；启动信息一律进 app.log。
-	logEvent("ready url=%s", url)
-	logEvent("screenshots %s", folder)
+	fsutil.LogEvent("ready url=%s", url)
+	fsutil.LogEvent("screenshots %s", folder)
 	exeFolder = filepath.Dir(exePath)
-	writeURLFile(url)
-	logEvent("listening %s", url)
-	logs, logErr := logsFolder(filepath.Dir(exePath))
+	fsutil.WriteURLFile(exeFolder, url)
+	fsutil.LogEvent("listening %s", url)
+	logs, logErr := mapstate.LogsFolder(filepath.Dir(exePath))
 	if len(positional) > 1 {
 		logs, logErr = positional[1], nil
 	}
-	logEvent("logs %s", logs)
-	startAutoShot(folder, logs)
+	fsutil.LogEvent("logs %s", logs)
+	automation.StartAutoShot(folder, logs)
 	// 任务日志同步：把上一局/本局已经交完的任务先读一遍缓存起来，
 	// 网页第一次轮询只处理「之后新发生的」，不会把旧事件重新报一遍。
-	go questStartupScan(logs)
+	go quest.QuestStartupScan(logs)
 	// 物品需求索引启动时就建好（5000 物品 × 3 个名字，约 200~400ms），省得第一次开物价面板干等。
-	go loadItemNeeds(exeFolder)
-	startShotCleaner(folder)
+	go quest.LoadItemNeeds(exeFolder)
+	automation.StartShotCleaner(folder)
 	// 截图目录里的任务界面会自动 OCR 并写回进度，不需要切窗口。
-	startTaskSync(folder, exeFolder)
+	quest.StartTaskSync(folder, exeFolder)
 	// 显示器伽马：先把上次异常退出没还原的还原掉，再挂热键（Ctrl+Alt+0~7）。
-	// 实现在 internal/winos（gamma.go），这里只经 winos_bridge.go 的薄转发调。
 	// defer 放在这里，窗口关掉、回退浏览器这两条正常退出路径都会执行还原。
-	recoverGammaOnStart()
-	defer gammaShutdown()
-	// 退出前把内存里的自动截图标记落盘：markAutoShot 只在距上次落盘 10 秒以上才写，
+	winos.RecoverGammaOnStart()
+	defer winos.GammaShutdown()
+	// 退出前把内存里的自动截图标记落盘：MarkAutoShot 只在距上次落盘 10 秒以上才写，
 	// 最后几次按键 otherwise 会随进程一起消失，那些截图以后被当成手动图、永远清不掉。
-	defer flushShotMarks()
+	defer automation.FlushShotMarks()
 	// 全局快捷键（含伽马那几条）统一由 internal/winos 轮询；小地图开关这条动作要连主进程，
-	// 所以要把监听地址交给它。迁移前是直接赋值同一个包里的 hotkeyBase，现在走桥接转发。
-	setHotkeyBase(url)
-	startGammaHotkeys()
-	app := handler(folder, logs, logErr, false)
+	// 所以要把监听地址交给它。
+	winos.SetHotkeyBase(url)
+	winos.StartGammaHotkeys()
+	app := server.Handler(folder, logs, logErr, false)
 	desktop := http.NewServeMux()
 	desktop.Handle("/", app)
 	// 小地图置顶窗口：窗口模式下页面点「小地图」时调这里，起/停独立的置顶小窗进程。
@@ -288,7 +251,7 @@ func main() {
 			http.Error(w, "Invalid origin", 403)
 			return
 		}
-		open, err := toggleMiniWindow(url)
+		open, err := winos.ToggleMiniWindow(url)
 		if err != nil {
 			json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
 			return
@@ -307,7 +270,7 @@ func main() {
 			http.Error(w, "Invalid origin", 403)
 			return
 		}
-		x, y, ok := resetMiniPosition()
+		x, y, ok := winos.ResetMiniPosition()
 		json.NewEncoder(w).Encode(map[string]interface{}{"ok": ok, "x": x, "y": y})
 	})
 	// 小地图标题条拖动：页面算出这次移动了多少（窗口像素），这里转给窗口执行。
@@ -334,12 +297,12 @@ func main() {
 			http.Error(w, "Out of range", 400)
 			return
 		}
-		x, y, ok := nudgeMiniWindow(body.DX, body.DY)
+		x, y, ok := winos.NudgeMiniWindow(body.DX, body.DY)
 		json.NewEncoder(w).Encode(map[string]interface{}{"ok": ok, "x": x, "y": y})
 	})
 	// 小地图的透明度 / 鼠标穿透：页面和 Ctrl+Alt+M 热键都写到这儿，
 	// 小地图进程每 300ms 读一次再应用到窗口上（主进程是唯一写者）。
-	registerMiniStateRoute(desktop)
+	server.RegisterMiniStateRoute(desktop)
 	// 小地图的透明由 WebView2 DirectComposition 视觉托管逐像素完成（Composition:true +
 	// PutDefaultBackgroundColor(A=0) + WEBVIEW2_DEFAULT_BACKGROUND_COLOR=0x00000000，见 mini_window.go）：
 	// 底板/建筑填充随 --panel-alpha / --fill-alpha 真透明，墙/路 stroke、房间号/地名 text、
@@ -361,12 +324,12 @@ func main() {
 	})
 	var phoneURLs, phoneHosts []string
 	if mobile {
-		port, token := phoneConfig(filepath.Dir(exePath))
+		port, token := phone.Config(filepath.Dir(exePath))
 		name, _ := os.Hostname()
-		listeners, listenErr := mobileListeners(port)
+		listeners, listenErr := phone.Listeners(port)
 		if listenErr != nil {
 			log.Print(listenErr)
-			messageBox(fmt.Sprintf("手机端口 %s 打不开：%v\n可以修改程序目录下的 %s 换一个端口后重开。", port, listenErr, phonePortFile), "塔科夫本地地图")
+			winos.MessageBox(fmt.Sprintf("手机端口 %s 打不开：%v\n可以修改程序目录下的 %s 换一个端口后重开。", port, listenErr, phone.PortFile), "塔科夫本地地图")
 		}
 		hosts := []string{}
 		if name != "" {
@@ -375,23 +338,23 @@ func main() {
 		for _, listener := range listeners {
 			hosts = append(hosts, listener.Addr().String())
 		}
-		phoneURLs = mobileAccess(handler(folder, logs, logErr, true), listeners, "/"+token, hosts)
+		phoneURLs = phone.Access(server.Handler(folder, logs, logErr, true), listeners, "/"+token, hosts)
 		if name != "" && len(phoneURLs) > 0 {
 			phoneHosts = append(phoneHosts, "http://"+name+":"+port+"/"+token+"/")
 		}
 		for _, url := range phoneURLs {
 			// app.log 里不留明文令牌：打码只作用于这一行，phoneURLs 本身照旧是完整地址。
-			logEvent("phone %s", redactTokens(url))
+			fsutil.LogEvent("phone %s", fsutil.RedactTokens(url))
 		}
-		// phone.PanelURL 已经由 mobileAccess 在**启动监听之前**写好（见 internal/phone/mobile.go
+		// phone.PanelURL 已经由 Access 在**启动监听之前**写好（见 internal/phone/mobile.go
 		// 的注释：先 go server.Serve 再赋值，会和 /phone/open 的读点构成 data race），
 		// 这里只读不写。
 		if len(phoneURLs) > 0 {
-			logEvent("phone panel %s", redactTokens(phone.PanelURL()))
+			fsutil.LogEvent("phone panel %s", fsutil.RedactTokens(phone.PanelURL()))
 		}
 		if len(phoneURLs) == 0 {
-			logEvent("phone: no private IPv4 network interface found")
-			messageBox("手机端没找到可用的局域网地址：这台机器现在没有私有 IPv4（WiFi/网线都断了？）。\n地图本身不受影响。", "塔科夫本地地图")
+			fsutil.LogEvent("phone: no private IPv4 network interface found")
+			winos.MessageBox("手机端没找到可用的局域网地址：这台机器现在没有私有 IPv4（WiFi/网线都断了？）。\n地图本身不受影响。", "塔科夫本地地图")
 		}
 	}
 	desktop.HandleFunc("/mobile-links", func(w http.ResponseWriter, r *http.Request) {
@@ -403,13 +366,13 @@ func main() {
 			HostURLs []string
 		}{mobile, phoneURLs, phoneHosts})
 	})
-	server := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	httpServer := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host != listener.Addr().String() {
 			http.Error(w, "Invalid host", http.StatusBadRequest)
 			return
 		}
 		desktop.ServeHTTP(w, r)
-	}), ReadHeaderTimeout: headerTimeout,
+	}), ReadHeaderTimeout: server.HeaderTimeout,
 		// 只连不发的连接不能一直占着：页面每 3 秒轮询一次、小地图每 700ms 一次，
 		// 断网或休眠后这些连接会僵在那儿，没有 IdleTimeout 就永远不回收。
 		IdleTimeout: 120 * time.Second,
@@ -417,19 +380,19 @@ func main() {
 
 	// 后台起本地服务；界面用原生窗口显示，窗口关掉进程就结束。
 	go func() {
-		if err := server.Serve(listener); err != nil && err != http.ErrServerClosed {
-			fatal(err)
+		if err := httpServer.Serve(listener); err != nil && err != http.ErrServerClosed {
+			winos.Fatal(err)
 		}
 	}()
-	if windowMode() && runWindowUI(url) {
-		logEvent("native window closed")
+	if winos.WindowMode() && winos.RunWindowUI(url) {
+		fsutil.LogEvent("native window closed")
 		return
 	}
-	logEvent("fallback to browser url=%s", url)
+	fsutil.LogEvent("fallback to browser url=%s", url)
 	// 回退：没有 WebView2 或传了 --browser 时按老办法用默认浏览器打开。
 	if runtime.GOOS == "windows" {
-		if err := hideWindow(exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", url)).Start(); err != nil {
-			logEvent("open default browser failed: %v", err)
+		if err := winos.HideWindow(exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", url)).Start(); err != nil {
+			fsutil.LogEvent("open default browser failed: %v", err)
 		}
 	}
 	select {}

@@ -1,4 +1,4 @@
-package main
+package server
 
 import (
 	"encoding/json"
@@ -15,7 +15,7 @@ import (
 // 前端就是静默错位：`hideout` 从数组变对象，物价页排序直接读不到；
 // `/tasks-selected` 少判一个 nil，勾了「进行中」就把「已完成」清零。
 //
-// 全部跑在 useTempExeFolder 的临时目录里：不读、不写根目录的
+// 全部跑在 useTempExeFolder 的临时目录里：不读、不写根目录（现在是仓库根）的
 // tasks-selected.json / hotkeys.json / mini-window.json 等运行态文件，
 // 也不会因为本机真实进度而红绿不定。
 //
@@ -23,6 +23,10 @@ import (
 //  1. /item-needs 的 hideout 是**字符串数组**，/task-needs?id= 的是**对象**（map）；
 //  2. POST /hotkeys 的回包必须带 `enabled` 布尔键，否则前端 Object.assign 后勾选框按旧值弹回；
 //  3. POST /tasks-selected 只覆盖带过来的字段，只发 ids 不许把 done 清空。
+//
+// 迁移说明（T12）：本文件从仓库根目录迁到 internal/server，handler() →
+// Handler()、registerMiniStateRoute → RegisterMiniStateRoute、appEnv → AppEnv，
+// resetHideoutLevelStoreForTest 里的 quest.ResetHideoutLevels 已经是子包导出符号。
 
 const (
 	contractItemPliers = "590c2b4386f77425357b6123" // 钳子：同一条数据既有任务需求又有藏身处需求
@@ -33,7 +37,7 @@ const (
 )
 
 // contractMux 铺一份最小数据集并返回「生产同款」的 mux：
-// handler() 提供全部业务路由，registerMiniStateRoute 提供 main() 里那份 /mini/state。
+// Handler() 提供全部业务路由，RegisterMiniStateRoute 提供 main() 里那份 /mini/state。
 func contractMux(t *testing.T) http.Handler {
 	t.Helper()
 	dir := useTempExeFolder(t)
@@ -68,22 +72,22 @@ func contractMux(t *testing.T) http.Handler {
 	})
 	// 空对象 = 不过滤藏身处等级（全量），否则 /item-needs 的 hideout 会被按 0 级滤掉。
 	writeJSON(t, filepath.Join(dir, "hideout-levels.json"), map[string]any{})
-	// loadHideoutLevels 是「一次性读盘 + 内存副本」，不重置会拿到别的用例留下的等级。
+	// LoadHideoutLevels 是「一次性读盘 + 内存副本」，不重置会拿到别的用例留下的等级。
 	resetHideoutLevelStoreForTest(t)
 	// 任务物品索引按文件 stamp 判重；显式建一次，免得第一条请求拿到空表。
-	loadTaskNeedIndex()
+	quest.LoadTaskNeedIndex()
 
 	mux := http.NewServeMux()
-	mux.Handle("/", handler(dir, "", nil, false))
-	registerMiniStateRoute(mux)
+	mux.Handle("/", Handler(dir, "", nil, false))
+	RegisterMiniStateRoute(mux)
 	return mux
 }
 
 // resetHideoutLevelStoreForTest 清掉藏身处等级的进程内副本（进入与退出各一次）。
 //
-// 迁移说明（T09a）：hideoutLevelStore 已随 hideoutlevels.go 迁进 internal/quest，
-// 根目录看不见那些字段了；quest.ResetHideoutLevels() 就是原来那三行赋值
-// （once=false + levels=nil → 下一次 loadHideoutLevels 重读磁盘），语义逐字等价。
+// 迁移说明（T09a）：hideoutLevelStore 已随 hideoutlevels.go 迁进 internal/quest；
+// quest.ResetHideoutLevels() 就是原来那三行赋值（once=false + levels=nil →
+// 下一次 LoadHideoutLevels 重读磁盘），语义逐字等价。
 func resetHideoutLevelStoreForTest(t *testing.T) {
 	t.Helper()
 	quest.ResetHideoutLevels()
@@ -296,7 +300,7 @@ func TestHotkeysPostReturnsEnabled(t *testing.T) {
 	before := getState()
 	prior := before["enabled"].(bool)
 	t.Cleanup(func() {
-		// 把总开关改回去：gammaState 是进程内全局，别把别的用例带偏。
+		// 把总开关改回去：hotkeys 状态是进程内全局，别把别的用例带偏。
 		body := `{"enable":` + boolJSON(prior) + `}`
 		contractDo(t, h, http.MethodPost, "/hotkeys", body)
 	})

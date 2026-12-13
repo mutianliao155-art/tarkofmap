@@ -1,8 +1,8 @@
-package main
+package server
 
 // 地图相关的路由：手动选图/楼层、当前位置、路线转发、小地图页面。
-// 全部从 main.go 那个 640 行的 handler() 里搬出来的，逻辑没改，
-// 只是把闭包变量换成了 appEnv 上的字段。
+// 全部从根目录 main.go 那个 640 行的 handler() 里搬出来（T12 迁入本包），逻辑没改，
+// 只是把闭包变量换成了 AppEnv 上的字段、把桥接调用换成子包导出符号。
 
 import (
 	"encoding/json"
@@ -11,28 +11,29 @@ import (
 	"sync"
 	"time"
 
+	"tarkovmap/internal/automation"
 	"tarkovmap/internal/mapstate"
 )
 
-func registerMapRoutes(mux *http.ServeMux, env *appEnv) {
+func RegisterMapRoutes(mux *http.ServeMux, env *AppEnv) {
 	mux.HandleFunc("POST /manual-map", func(w http.ResponseWriter, r *http.Request) {
 		if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host {
 			http.Error(w, "Invalid origin", 403)
 			return
 		}
 		id := r.URL.Query().Get("id")
-		if _, ok := maps[id]; id != "" && !ok {
+		if _, ok := mapstate.Maps()[id]; id != "" && !ok {
 			http.Error(w, "Unknown map", 400)
 			return
 		}
 		// 手动选图 / 清手动楼层 / 记当前局：全部走 mapstate.DefaultManager 的并发安全方法，
-		// 根目录不再有任何需要调用方自己拿锁的匿名全局状态。
+		// 根目录与本包都不再持有任何需要调用方自己拿锁的匿名全局状态。
 		mapstate.DefaultManager.SetManualMap(id)
 		mapstate.DefaultManager.ClearManualFloor()
-		// 手机面板的「本局」是跟着手动选图走的（buildPhoneBoard 里读 pickedMap）：
+		// 手机面板的「本局」是跟着手动选图走的（BuildBoard 里读 PickedMap）：
 		// 不作废这 3 秒缓存的话，桌面上点了「海关」，手机上还得等最多 3 秒才换过去 ——
 		// 用户会以为没生效，反复点。走钩子喊一声，不直接依赖 phone 域。
-		env.notifyStateMutated()
+		env.NotifyStateMutated()
 		w.WriteHeader(204)
 	})
 
@@ -44,7 +45,7 @@ func registerMapRoutes(mux *http.ServeMux, env *appEnv) {
 		image := r.URL.Query().Get("id")
 		mapID, raidID := mapstate.DefaultManager.Active()
 		if image != "" {
-			m, ok := maps[mapID]
+			m, ok := mapstate.Maps()[mapID]
 			if !ok {
 				http.Error(w, "No active map", 400)
 				return
@@ -61,22 +62,22 @@ func registerMapRoutes(mux *http.ServeMux, env *appEnv) {
 	mux.HandleFunc("/position", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
-		var active raid
-		var position *Position
+		var active mapstate.Raid
+		var position *mapstate.Position
 		var err error
-		logError := env.logConfigErr
+		logError := env.logConfigErrOf()
 		if logError == nil {
-			active, logError = detectRaid(env.logs)
+			active, logError = mapstate.DetectRaid(env.logsOf())
 		}
 		detected := active.ID
 		if detected != "" {
-			if lastID, lastRaid := rememberedMap(); lastID != active.ID || lastRaid != active.Raid {
-				rememberMap(active.ID, active.Raid)
+			if lastID, lastRaid := mapstate.DefaultManager.RememberedMap(); lastID != active.ID || lastRaid != active.Raid {
+				mapstate.DefaultManager.RememberMap(active.ID, active.Raid)
 			}
 		}
-		// 手动选的图只对选时那一局有效：pickedMap 内部记下这局的 RaidId，换局自动交还给日志识别。
+		// 手动选的图只对选时那一局有效：PickedMap 内部记下这局的 RaidId，换局自动交还给日志识别。
 		// 「记 RaidId / 换局作废」这两步和手机面板共用 mapstate.DefaultManager.PickedMap，别再写第二份。
-		manual := pickedMap(active.Raid)
+		manual := mapstate.DefaultManager.PickedMap(active.Raid)
 		if manual != "" {
 			// 只换图，别把战局阶段/会话模式/time 一起丢掉（那几项只由日志决定）。
 			active.ID = manual
@@ -85,16 +86,16 @@ func registerMapRoutes(mux *http.ServeMux, env *appEnv) {
 		previous := false
 		if active.ID == "" && manual == "" {
 			// 还没读到这一局的日志：先把上一局的图铺上，进局后自动切走。
-			if lastID, _ := rememberedMap(); lastID != "" {
-				if _, ok := maps[lastID]; ok {
+			if lastID, _ := mapstate.DefaultManager.RememberedMap(); lastID != "" {
+				if _, ok := mapstate.Maps()[lastID]; ok {
 					active.ID, previous = lastID, true
 				}
 			}
 		}
-		m, supported := maps[active.ID]
+		m, supported := mapstate.Maps()[active.ID]
 		var shotAt time.Time
 		if supported && logError == nil && !previous {
-			position, shotAt, err = latestWithTime(env.folder, m, active.Since)
+			position, shotAt, err = mapstate.LatestWithTime(env.folderOf(), m, active.Since)
 			if position != nil {
 				// 必须走三维判层，不能只看高度：储备站/街区同一 x/z 上叠着 6 层，
 				// Floor(y) 只按高度带命中，同一栋楼的一楼与二楼、以及负一层管道与地面
@@ -102,7 +103,7 @@ func registerMapRoutes(mux *http.ServeMux, env *appEnv) {
 				// FloorAt 内部在没有 FloorSamples 时原样退回 Floor(y)，所以无样本图零回归；
 				// 与 mapstate.ParsePosition 用的是同一个方法，箭头投影与接口报的楼层不会再分叉。
 				m.Projection = m.FloorAt(position.Y, position.X, position.Z)
-				updateLatestShot(position.Name)
+				automation.UpdateLatestShot(position.Name)
 			}
 		}
 		mapstate.DefaultManager.SetActive(active.ID, active.Raid)
@@ -127,19 +128,19 @@ func registerMapRoutes(mux *http.ServeMux, env *appEnv) {
 			logMessage = "Game logs unavailable"
 		}
 		json.NewEncoder(w).Encode(struct {
-			Position                                  *Position
-			Map                                       Map
+			Position                                  *mapstate.Position
+			Map                                       mapstate.Map
 			ID, Error, Folder, Logs, LogError, Manual string
 			Floor, FloorKey, ManualFloor              string
-			Floors                                    []Projection
+			Floors                                    []mapstate.Projection
 			Raid                                      string
 			Previous                                  bool
 			Side                                      string
 			Phase, Session                            string
 			RaidStarted, RaidEnded                    int64
 			ShotAt                                    int64
-		}{position, m, active.ID, message, visiblePath(env.folder, env.mobile), visiblePath(env.logs, env.mobile), logMessage, manual, m.Image, floorKey(m.Projection), manualFloor, m.Floors, active.Raid, previous, active.Side,
-			active.Phase, active.Session, unixMilli(active.Started), unixMilli(active.Ended), unixMilli(shotAt)})
+		}{position, m, active.ID, message, VisiblePath(env.folderOf(), env.isMobile()), VisiblePath(env.logsOf(), env.isMobile()), logMessage, manual, m.Image, mapstate.FloorKey(m.Projection), manualFloor, m.Floors, active.Raid, previous, active.Side,
+			active.Phase, active.Session, mapstate.UnixMilli(active.Started), mapstate.UnixMilli(active.Ended), mapstate.UnixMilli(shotAt)})
 	})
 
 	// /route 只做转发：主页面把算好的路线折线 POST 上来，小地图 GET 同一份画出来（手机也一样）。
@@ -213,7 +214,7 @@ func registerMapRoutes(mux *http.ServeMux, env *appEnv) {
 	})
 }
 
-// routeStore 与 routeWant 的锁和状态：每个 appEnv 一套。
+// routeStore 与 routeWant 的锁和状态：每个 AppEnv 一套。
 type routeStoreState struct {
 	sync.Mutex
 	data []byte

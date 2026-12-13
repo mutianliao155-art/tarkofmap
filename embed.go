@@ -21,35 +21,10 @@ var webAssets embed.FS
 //go:embed maps/*.svg maps/*.png maps.json keys.json tasks.json taskgear.json story.json TarkovLocalMap.ico
 var assets embed.FS
 
-// multiFS 把多个只读 fs 按顺序串成一份：Open 依次尝试，第一个成功的就是结果。
-//
-// 为什么需要它：根路径要同时命中 web/ 里的页面和 maps/、*.json 里的数据，而
-// http.FileServer 只吃一个 fs.FS。没有它就得把 13 个页面文件继续摊在根目录的 embed 清单里。
-type multiFS []fs.FS
-
-func (m multiFS) Open(name string) (fs.File, error) {
-	var lastErr error
-	for _, sub := range m {
-		if sub == nil {
-			continue
-		}
-		file, err := sub.Open(name)
-		if err == nil {
-			return file, nil
-		}
-		lastErr = err
-	}
-	if lastErr == nil {
-		return nil, fs.ErrNotExist
-	}
-	return nil, lastErr
-}
-
-// readWebAsset 读 web/ 下的单个页面文件：给不走根路径 FileServer 的那几条路由用
-// （/phone/ 的 manifest、/phone/ 的页面、/mini 的小地图页）。
-func readWebAsset(name string) ([]byte, error) {
-	return webAssets.ReadFile("web/" + name)
-}
+// multiFS 与 readWebAsset 已随路由装配层迁进 internal/server（T12 方案 A）：
+// 根路径那套「先 web/ 后 assets」的组合静态服务与几条读单页的路由都住在那边，
+// 本文件只保留 //go:embed 清单与 voiceFSFolder（它们必须在根目录，
+// 因为 embed 只能嵌自己目录及子目录）。
 
 // task-steps.json / yx-taskpoints.json 不再嵌二进制：运行期没有任何代码读它们，
 // 只有 tools/gen_point_merge.py 在生成 task-points.json 时读磁盘原件。

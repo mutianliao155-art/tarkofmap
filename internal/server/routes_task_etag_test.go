@@ -1,4 +1,4 @@
-package main
+package server
 
 import (
 	"io"
@@ -17,6 +17,9 @@ import (
 //     这一条是根目录 JSON 热替换的命门：把 ETag 建成「文件名 + 大小」或者启动时算一次的常量，
 //     就会退化成「改了数据客户端却拿到 304 + 旧内容」。
 //  3. 动态状态接口（/tasks-selected 等）必须继续 no-store，不许被顺手改成 no-cache。
+//
+// 迁移说明（T12）：本文件从仓库根目录迁入 internal/server；registerTaskRoutes →
+// RegisterTaskRoutes、appEnv → AppEnv，断言一个字没改。
 func TestServeJSONWithETag(t *testing.T) {
 	dir := useTempExeFolder(t)
 	layerPath := filepath.Join(dir, "loot.json")
@@ -24,7 +27,7 @@ func TestServeJSONWithETag(t *testing.T) {
 	writeJSON(t, layerPath, first)
 
 	mux := http.NewServeMux()
-	registerTaskRoutes(mux, &appEnv{})
+	RegisterTaskRoutes(mux, &AppEnv{})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 
@@ -117,7 +120,7 @@ func TestServeJSONWithETag(t *testing.T) {
 func TestServeJSONWithETagCoversAllDataRoutes(t *testing.T) {
 	useTempExeFolder(t)
 	mux := http.NewServeMux()
-	registerTaskRoutes(mux, &appEnv{})
+	RegisterTaskRoutes(mux, &AppEnv{})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 
@@ -147,7 +150,7 @@ func TestServeJSONWithETagCoversAllDataRoutes(t *testing.T) {
 func TestDynamicRoutesStayNoStore(t *testing.T) {
 	useTempExeFolder(t)
 	mux := http.NewServeMux()
-	registerTaskRoutes(mux, &appEnv{})
+	RegisterTaskRoutes(mux, &AppEnv{})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 

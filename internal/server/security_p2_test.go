@@ -1,41 +1,46 @@
-package main
+package server
 
 // Batch 4.2a：后端 P2 安全加固的**路由级**回归测试（纯函数单测已随实现迁到
 // internal/security/security_test.go 与 internal/fsutil/urlfile_test.go）。
 //
 // 留在这里的两件事都是「门禁真的挂在已注册的路由上」：
 //  1. /open-external 只收 POST、只放行 http/https（scheme 大小写无关）、非本机来源 403；
-//  2. desktopOnly 门禁挂在真实路由上：手机面（appEnv.mobile）与局域网来源都进不来；
+//  2. desktopOnly 门禁挂在真实路由上：手机面（AppEnv.Mobile）与局域网来源都进不来；
 //  3. app.log 里的手机令牌打码，且打码不触碰真实令牌（/mobile-links 与手机网关仍拿完整值）。
 //
 // 注意：这些测试都不发真请求到系统（不拉浏览器、不删截图）——
-// openExternal 被替换成记录器，cleanShotNow / runAllTaskScan 只走被 403 拦下的路径。
+// openExternal 被替换成记录器，CleanShotNow / RunAllTaskScan 只走被 403 拦下的路径。
+//
+// 迁移说明（T12）：本文件从仓库根目录迁入 internal/server；openExternal 现在是本包的
+// 包级变量（SetOpenExternal 注入，默认 winos.OpenExternalURL），logEvent → fsutil.LogEvent，
+// phoneConfig → phone.Config，isHex → phone.IsHex。断言一个字没改。
 
 import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
+
+	"tarkovmap/internal/fsutil"
+	"tarkovmap/internal/phone"
 )
 
-// TestOpenExternalRoute 直接打 registerSystemRoutes 里注册的路由：
+// TestOpenExternalRoute 直接打 RegisterSystemRoutes 里注册的路由：
 //   - GET → 405（方法门禁，mux 层）；
-//   - 非回环来源 → 403（desktopOnly）；
+//   - 非回环来源 → 403（DesktopOnly）；
 //   - 非 http(s) → 400；
 //   - 合法 https + 本机来源 → 204，并且交给 openExternal 的地址是大小写已规范的。
 func TestOpenExternalRoute(t *testing.T) {
-	oldOpen := openExternal
 	var opened []string
-	openExternal = func(u string) error {
+	SetOpenExternal(func(u string) error {
 		opened = append(opened, u)
 		return nil
-	}
-	t.Cleanup(func() { openExternal = oldOpen })
+	})
+	t.Cleanup(func() { SetOpenExternal(nil) }) // nil = 恢复默认的 winos.OpenExternalURL
 
 	mux := http.NewServeMux()
-	registerSystemRoutes(mux, &appEnv{})
+	RegisterSystemRoutes(mux, &AppEnv{})
 
 	do := func(method, target, remote string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, target, nil)
@@ -66,8 +71,8 @@ func TestOpenExternalRoute(t *testing.T) {
 // 而不只是助手函数自己算得对。非回环来源调用这些端点必须 403。
 func TestDesktopOnlyProtectsRealRoutes(t *testing.T) {
 	mux := http.NewServeMux()
-	registerSystemRoutes(mux, &appEnv{})
-	registerTaskRoutes(mux, &appEnv{})
+	RegisterSystemRoutes(mux, &AppEnv{})
+	RegisterTaskRoutes(mux, &AppEnv{})
 
 	cases := []struct {
 		method string
@@ -107,9 +112,9 @@ func TestDesktopOnlyProtectsRealRoutes(t *testing.T) {
 		}
 	}
 
-	// 手机面（appEnv.mobile=true）即使来源是回环也不许调桌面写操作。
+	// 手机面（AppEnv.Mobile=true）即使来源是回环也不许调桌面写操作。
 	mobileMux := http.NewServeMux()
-	registerTaskRoutes(mobileMux, &appEnv{mobile: true})
+	RegisterTaskRoutes(mobileMux, &AppEnv{Mobile: true})
 	req := httptest.NewRequest(http.MethodPost, "/scan-tasks-all", nil)
 	req.RemoteAddr = "127.0.0.1:53000"
 	w := httptest.NewRecorder()
@@ -122,16 +127,14 @@ func TestDesktopOnlyProtectsRealRoutes(t *testing.T) {
 // TestLogEventRedactsPhoneToken：app.log 的每一行都过打码，
 // 手机扫码地址在数据源（phoneURLs / phonePanelURL）里仍是完整值。
 func TestLogEventRedactsPhoneToken(t *testing.T) {
-	dir := t.TempDir()
-	old := exeFolder
-	exeFolder = dir
-	t.Cleanup(func() { exeFolder = old })
+	dir := useTempExeFolder(t)
+	_ = dir
 
 	token := strings.Repeat("deadbeef", 6) // 48 位
 	panel := "http://192.168.1.5:8769/" + token + "/phone/"
-	logEvent("phone panel %s", redactTokens(panel))
+	fsutil.LogEvent("phone panel %s", fsutil.RedactTokens(panel))
 
-	data, err := os.ReadFile(filepath.Join(dir, "app.log"))
+	data, err := os.ReadFile(fsutil.AppLogPath())
 	if err != nil {
 		t.Fatalf("app.log 没写出来：%v", err)
 	}
@@ -148,14 +151,14 @@ func TestLogEventRedactsPhoneToken(t *testing.T) {
 }
 
 // TestPhoneTokenStillRoundTrips：令牌本身照旧（生成 → 落盘 → 再读回）。
-// 防止有人把打码「顺手」加进 phoneConfig —— 那会让手机端每次重启换令牌。
+// 防止有人把打码「顺手」加进 phone.Config —— 那会让手机端每次重启换令牌。
 func TestPhoneTokenStillRoundTrips(t *testing.T) {
 	dir := t.TempDir()
-	_, first := phoneConfig(dir)
-	if len(first) < 32 || !isHex(first) {
+	_, first := phone.Config(dir)
+	if len(first) < 32 || !phone.IsHex(first) {
 		t.Fatalf("首次生成的令牌形状不对：%q", first)
 	}
-	_, second := phoneConfig(dir)
+	_, second := phone.Config(dir)
 	if second != first {
 		t.Fatalf("令牌没有稳定落盘：%q → %q", first, second)
 	}

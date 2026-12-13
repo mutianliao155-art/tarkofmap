@@ -7,15 +7,22 @@ import (
 	"strings"
 	"testing"
 
+	"tarkovmap/internal/catalog"
+	"tarkovmap/internal/phone"
 	"tarkovmap/internal/quest"
+	"tarkovmap/internal/updater"
 )
 
 // 这组测试锁的是 P1-A4 / P1-A5：
 //   1. taskneeds 的反向索引（物品 id → 任务 id）与「遍历整张 byTask」逐项等价；
-//   2. phoneJudge 的判定语义完全不变 —— ctx 批量版对每一件物品都要和单条版逐字段一致。
+//   2. PhoneJudge 的判定语义完全不变 —— ctx 批量版对每一件物品都要和单条版逐字段一致。
 //
 // 判定是手机面板上唯一让人做决定的东西（这个扔掉 / 这个留着交任务），
 // 语义漂移一次就是「把要用的东西扔了」，所以这里比对的是整个结构体，不是只看 Verdict。
+//
+// 迁移说明（T12）：quest_data_bridge.go / phone_bridge.go 拆除后，本文件直接 import
+// internal/{catalog,phone,quest,updater} 调导出符号（TasksFile / TaskState / Judge…），
+// 断言与夹具一个字没动。
 
 // fixtureWrench 是第三个随便挑的物品 id（和 hotreload_caches_test.go 的两个互不相同）。
 const fixtureWrench = "570fd79bd2720bc7458fa6e8"
@@ -28,7 +35,7 @@ const fixtureWrench = "570fd79bd2720bc7458fa6e8"
 //   - fixtureWrench：没人要、没价格 → 「可以卖」
 //   - fixtureScrewdriver：名字里带 FIR 标记（task-fir.json）→ 「必交（要战局中找到）」
 //   - 一个库里没有的名字 → 「数据里查不到」→ 降级成「可以卖」
-func phoneJudgeFixture(t *testing.T) (*tasksFile, taskState) {
+func phoneJudgeFixture(t *testing.T) (*updater.TasksFile, quest.TaskState) {
 	t.Helper()
 	dir := useTempExeFolder(t)
 
@@ -69,19 +76,19 @@ func phoneJudgeFixture(t *testing.T) (*tasksFile, taskState) {
 	quest.ResetHideoutLevels()
 	t.Cleanup(quest.ResetHideoutLevels)
 
-	tf := &tasksFile{Tasks: []taskOut{
+	tf := &updater.TasksFile{Tasks: []updater.TaskOut{
 		{ID: "t1", Name: "弹药测试", Trader: "测试商人"},
 		{ID: "t2", Name: "钳子测试", Trader: "测试商人"},
 	}}
-	state := taskState{IDs: []string{"t1"}, Done: []string{"t2"}}
+	state := quest.TaskState{IDs: []string{"t1"}, Done: []string{"t2"}}
 	return tf, state
 }
 
 // TestTaskNeedReverseIndexMatchesByTask：反向索引必须和「遍历整张 byTask」的结果逐项对上。
 func TestTaskNeedReverseIndexMatchesByTask(t *testing.T) {
 	phoneJudgeFixture(t)
-	loadTaskNeedIndex()
-	snap := taskNeedSnapshot()
+	quest.LoadTaskNeedIndex()
+	snap := quest.TaskNeedSnapshot()
 	if len(snap.ByTask) != 2 {
 		t.Fatalf("前置条件：应该有 2 个任务有物品清单，实际 %d", len(snap.ByTask))
 	}
@@ -152,8 +159,8 @@ func TestTaskNeedReverseIndexMatchesByTask(t *testing.T) {
 			fixtureWrench: map[string]any{"n": "扳手", "q": []any{map[string]any{"t": "t2", "c": 4}}},
 		},
 	})
-	loadTaskNeedIndex()
-	snap2 := taskNeedSnapshot()
+	quest.LoadTaskNeedIndex()
+	snap2 := quest.TaskNeedSnapshot()
 	if got := snap2.ByItem[fixtureWrench]; len(got) != 1 || got[0] != "t2" {
 		t.Fatalf("换 items.json 后反向索引没重建：byItem[扳手] = %v", got)
 	}
@@ -166,7 +173,7 @@ func TestTaskNeedReverseIndexMatchesByTask(t *testing.T) {
 // 共享上下文批量判定的结果，必须和「每件物品单独走一遍 phoneJudge」逐字段相同。
 func TestPhoneJudgeCtxMatchesPhoneJudge(t *testing.T) {
 	tf, state := phoneJudgeFixture(t)
-	idx := loadPhoneItems()
+	idx := catalog.LoadItems(defaultAssetStore, exeFolder)
 	if idx == nil || idx.ByID[fixtureEagle] == nil {
 		t.Fatal("前置条件：测试用的物品没进物品库")
 	}
@@ -180,18 +187,18 @@ func TestPhoneJudgeCtxMatchesPhoneJudge(t *testing.T) {
 		{fixtureEagle, ""},
 		{fixtureWrench, "扳手"}, // 同名但走 id 命中
 	}
-	ctx := buildPhoneJudgeCtx(tf, state)
+	ctx := phone.BuildJudgeCtx(tf, state)
 	for _, c := range cases {
-		want := phoneJudge(tf, state, c.id, c.name)
-		got := phoneJudgeWithCtx(ctx, c.id, c.name)
+		want := phone.Judge(tf, state, c.id, c.name)
+		got := phone.JudgeWithCtx(ctx, c.id, c.name)
 		if !reflect.DeepEqual(want, got) {
 			t.Fatalf("ctx 批量判定与单条判定不一致（id=%q name=%q）：\n单条 %+v\n批量 %+v", c.id, c.name, want, got)
 		}
 	}
 
 	// 判定结果本身也要对（否则「两边都错成一样」也能通过 DeepEqual）。
-	eagle := phoneJudgeWithCtx(ctx, fixtureEagle, "Eagle 弹药")
-	if eagle.Verdict != phoneKeep || eagle.Head != "留着交任务" {
+	eagle := phone.JudgeWithCtx(ctx, fixtureEagle, "Eagle 弹药")
+	if eagle.Verdict != phone.VerdictKeep || eagle.Head != "留着交任务" {
 		t.Fatalf("t1 进行中要 Eagle 弹药，判定应为 keep/留着交任务，实际 %s/%s", eagle.Verdict, eagle.Head)
 	}
 	if len(eagle.Tasks) != 1 || !strings.Contains(eagle.Tasks[0], "弹药测试") || !strings.Contains(eagle.Tasks[0], "×2") {
@@ -201,13 +208,13 @@ func TestPhoneJudgeCtxMatchesPhoneJudge(t *testing.T) {
 		t.Fatalf("价格/格数不对：price=%d perSlot=%d slot=%d", eagle.Price, eagle.PerSlot, eagle.Slot)
 	}
 
-	pliers := phoneJudgeWithCtx(ctx, fixturePliers, "钳子")
-	if pliers.Verdict != phoneKeep || pliers.Head != "留着盖藏身处" {
+	pliers := phone.JudgeWithCtx(ctx, fixturePliers, "钳子")
+	if pliers.Verdict != phone.VerdictKeep || pliers.Head != "留着盖藏身处" {
 		t.Fatalf("t2 已完成、藏身处还要 → keep/留着盖藏身处，实际 %s/%s", pliers.Verdict, pliers.Head)
 	}
 
-	wrench := phoneJudgeWithCtx(ctx, fixtureWrench, "扳手")
-	if wrench.Verdict != phoneDrop || wrench.Head != "可以卖" {
+	wrench := phone.JudgeWithCtx(ctx, fixtureWrench, "扳手")
+	if wrench.Verdict != phone.VerdictDrop || wrench.Head != "可以卖" {
 		t.Fatalf("没人要的扳手应该可以卖，实际 %s/%s", wrench.Verdict, wrench.Head)
 	}
 
@@ -220,16 +227,16 @@ func TestPhoneJudgeCtxMatchesPhoneJudge(t *testing.T) {
 	// 本轮的红线是「判定语义完全不变」，所以不在这里顺手改它（改了就会让同一件东西
 	// 在「刚拿到」和「要找」两处显示不同的结论），只用测试把它钉死。
 	screwID := "d0d0d0d0d0d0d0d0d0d0d0d0"
-	if !needFIR("t1", screwID) {
+	if !quest.NeedFIR("t1", screwID) {
 		t.Fatal("前置条件：task-fir.json 应该标了螺丝刀要求战局中找到")
 	}
-	screw := phoneJudgeWithCtx(ctx, screwID, "螺丝刀")
-	if screw.FIR || screw.Verdict != phoneKeep || screw.Head != "留着交任务" {
+	screw := phone.JudgeWithCtx(ctx, screwID, "螺丝刀")
+	if screw.FIR || screw.Verdict != phone.VerdictKeep || screw.Head != "留着交任务" {
 		t.Fatalf("螺丝刀的判定变了（FIR 不走这条路径是既有行为）：fir=%v %s/%s", screw.FIR, screw.Verdict, screw.Head)
 	}
 
-	unknown := phoneJudgeWithCtx(ctx, "", "库里没有的东西")
-	if unknown.Verdict != phoneNone || unknown.Head != "数据里查不到" {
+	unknown := phone.JudgeWithCtx(ctx, "", "库里没有的东西")
+	if unknown.Verdict != phone.VerdictNone || unknown.Head != "数据里查不到" {
 		t.Fatalf("查不到的东西应保持「数据里查不到」，实际 %s/%s", unknown.Verdict, unknown.Head)
 	}
 }
@@ -239,18 +246,18 @@ func TestPhoneJudgeCtxMatchesPhoneJudge(t *testing.T) {
 // 这里只钉住「结果仍然按库里的判定给出」，防止优化时把判定换成另一套。
 func TestPhoneFindItemsUsesJudgementCtx(t *testing.T) {
 	tf, state := phoneJudgeFixture(t)
-	rows := phoneFindItems(tf, state, "鹰", 5) // 中文名「Eagle 弹药」里没有「鹰」，必须拿不到
+	rows := phone.FindItems(tf, state, "鹰", 5) // 中文名「Eagle 弹药」里没有「鹰」，必须拿不到
 	if len(rows) != 0 {
 		t.Fatalf("搜「鹰」不该命中 Eagle 弹药，实际 %d 条：%+v", len(rows), rows)
 	}
-	rows = phoneFindItems(tf, state, "eagle", 5)
+	rows = phone.FindItems(tf, state, "eagle", 5)
 	if len(rows) != 1 {
 		t.Fatalf("搜 eagle 应该命中 1 条，实际 %d 条", len(rows))
 	}
-	if rows[0].ID != fixtureEagle || rows[0].Verdict != phoneKeep {
+	if rows[0].ID != fixtureEagle || rows[0].Verdict != phone.VerdictKeep {
 		t.Fatalf("搜索结果没走判定：%+v", rows[0])
 	}
-	want := phoneJudge(tf, state, fixtureEagle, "Eagle 弹药")
+	want := phone.Judge(tf, state, fixtureEagle, "Eagle 弹药")
 	if !reflect.DeepEqual(rows[0], want) {
 		t.Fatalf("搜索结果的判定与 phoneJudge 不一致：\n搜索 %+v\n单条 %+v", rows[0], want)
 	}

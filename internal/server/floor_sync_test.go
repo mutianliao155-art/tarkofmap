@@ -1,6 +1,6 @@
-package main
+package server
 
-// 楼层标识（floorKey）与定位接口判层的一致性测试。
+// 楼层标识（floorKey）与定位接口判层的一致性测试（T12 从根目录迁入本包）。
 //
 // 背景（v1.3.11 审查复现）：储备站（rezervbase）与街区（tarkovstreets）各有 6 层
 // 共用同一张底图（maps/Reserve.svg、maps/StreetsOfTarkov.svg）。旧 floorKey 只返回
@@ -8,15 +8,18 @@ package main
 //   1. 6 个楼层的标识完全相同 → floorByKey 只命中 Floors 的第一条（地下），
 //      手动选层全部被认成地下（实测两图各有 5 个楼层按钮无法往返命中）；
 //   2. /position 用 floor(position.Y) 只按高度判层，丢掉 FloorSamples 的平面+高度
-//      联合打分 → 与 parse()（走 floorAt）不一致（实测储备站 14/95、街区 3/14）。
+//      联合打分 → 与 ParsePosition（走 FloorAt）不一致（实测储备站 14/95、街区 3/14）。
 //
 // 这组用例的每一条都配了负控，避免「改了也没人发现」：
 //   - TestFloorKeyUniquePerFloor：同一底图的楼层标识必须互不相同，且裸底图路径不再
 //     是合法标识（旧实现下这条必红）；
 //   - TestPositionRouteUsesFloorAt：手搓一张「高度分不开、样本能分开」的图，验证
-//     /position 走的是 floorAt（旧实现返回第一层，与 floorAt 不同）；
+//     /position 走的是 FloorAt（旧实现返回第一层，与 FloorAt 不同）；
 //   - TestFrontendFloorKeyOfMatchesGo：前端 floorKeyOf 必须与 Go 的 floorKey 同构，
 //     两边分叉时这条直接红，而不是等玩家发现按钮高亮错位。
+//
+// 迁移说明（T12）：本文件从仓库根目录迁来，因此读前端脚本的相对路径要退一层
+// （web/app.js → ../../web/app.js）；其余断言一个字没改。
 
 import (
 	"encoding/json"
@@ -50,8 +53,8 @@ func syncShot(t *testing.T, dir string, x, y, z float64) string {
 
 // positionResponse 是 /position 回包里这一组用例关心的字段。
 type positionResponse struct {
-	Position    *Position
-	Map         Map
+	Position    *mapstate.Position
+	Map         mapstate.Map
 	ID          string
 	FloorKey    string
 	ManualFloor string
@@ -59,7 +62,7 @@ type positionResponse struct {
 
 // withMapChoice 把「手动选图」固定成 id，并清掉手动楼层，测试结束后原样还回去。
 //
-// 这两组状态已迁进 internal/mapstate.Manager，这里走它的并发安全方法，
+// 这两组状态已迁进 mapstate.Manager，这里走它的并发安全方法，
 // 不再直接对匿名全局变量加解锁（旧写法在迁移后已经不存在了）。
 func withMapChoice(t *testing.T, id string) {
 	t.Helper()
@@ -74,11 +77,11 @@ func withMapChoice(t *testing.T, id string) {
 	})
 }
 
-// newPositionMux 建一套只挂地图路由的 mux；logConfigErr 非 nil 表示「这台机器没有日志」，
+// newPositionMux 建一套只挂地图路由的 mux；LogConfigErr 非 nil 表示「这台机器没有日志」，
 // 于是 /position 完全按手动选图走，不碰真实日志目录。
 func newPositionMux(dir string) *http.ServeMux {
 	mux := http.NewServeMux()
-	registerMapRoutes(mux, &appEnv{folder: dir, logConfigErr: os.ErrNotExist})
+	RegisterMapRoutes(mux, &AppEnv{Folder: dir, LogConfigErr: os.ErrNotExist})
 	return mux
 }
 
@@ -102,21 +105,21 @@ func getPosition(t *testing.T, mux *http.ServeMux) positionResponse {
 func TestFloorKeyShapes(t *testing.T) {
 	cases := []struct {
 		name string
-		p    Projection
+		p    mapstate.Projection
 		want string
 		why  string
 	}{
-		{"空投影", Projection{}, "", "没有底图时标识就是空串（无楼层地图）"},
-		{"单层图", Projection{Image: "maps/Woods.svg"}, "maps/Woods.svg", "一层一个文件，路径本身唯一"},
-		{"实验室", Projection{Image: "maps/floor-18.png"}, "maps/floor-18.png", "实验室三层三个文件，不需要后缀"},
-		{"工厂", Projection{Image: "maps/Factory.svg", Group: "Ground_Floor"}, "maps/Factory.svg#Ground_Floor", "同一张 SVG 按分组切层"},
-		{"储备站一层", Projection{Image: "maps/Reserve.svg", Key: "1"}, "maps/Reserve.svg#key=1", "6 层共用底图，只有楼层号能分开"},
-		{"储备站地下", Projection{Image: "maps/Reserve.svg", Key: "-1"}, "maps/Reserve.svg#key=-1", "负楼层号原样拼进标识"},
-		{"街区三层", Projection{Image: "maps/StreetsOfTarkov.svg", Key: "3"}, "maps/StreetsOfTarkov.svg#key=3", "同上"},
-		{"两段都有", Projection{Image: "x.svg", Key: "2", Group: "Second_Floor"}, "x.svg#key=2#Second_Floor", "顺序定死：路径 → #key= → #分组名"},
+		{"空投影", mapstate.Projection{}, "", "没有底图时标识就是空串（无楼层地图）"},
+		{"单层图", mapstate.Projection{Image: "maps/Woods.svg"}, "maps/Woods.svg", "一层一个文件，路径本身唯一"},
+		{"实验室", mapstate.Projection{Image: "maps/floor-18.png"}, "maps/floor-18.png", "实验室三层三个文件，不需要后缀"},
+		{"工厂", mapstate.Projection{Image: "maps/Factory.svg", Group: "Ground_Floor"}, "maps/Factory.svg#Ground_Floor", "同一张 SVG 按分组切层"},
+		{"储备站一层", mapstate.Projection{Image: "maps/Reserve.svg", Key: "1"}, "maps/Reserve.svg#key=1", "6 层共用底图，只有楼层号能分开"},
+		{"储备站地下", mapstate.Projection{Image: "maps/Reserve.svg", Key: "-1"}, "maps/Reserve.svg#key=-1", "负楼层号原样拼进标识"},
+		{"街区三层", mapstate.Projection{Image: "maps/StreetsOfTarkov.svg", Key: "3"}, "maps/StreetsOfTarkov.svg#key=3", "同上"},
+		{"两段都有", mapstate.Projection{Image: "x.svg", Key: "2", Group: "Second_Floor"}, "x.svg#key=2#Second_Floor", "顺序定死：路径 → #key= → #分组名"},
 	}
 	for _, c := range cases {
-		if got := floorKey(c.p); got != c.want {
+		if got := mapstate.FloorKey(c.p); got != c.want {
 			t.Errorf("%s：floorKey = %q，want %q（%s）", c.name, got, c.want, c.why)
 		}
 	}
@@ -133,13 +136,13 @@ func TestFloorKeyUniquePerFloor(t *testing.T) {
 	ids := []string{"rezervbase", "tarkovstreets", "factory4_day", "factory4_night", "laboratory", "icebreaker", "woods"}
 	checked := 0
 	for _, id := range ids {
-		m, ok := maps[id]
+		m, ok := mapstate.Maps()[id]
 		if !ok {
 			t.Fatalf("maps.json 里缺少 %s", id)
 		}
-		seen := map[string]Projection{}
+		seen := map[string]mapstate.Projection{}
 		for i, f := range m.Floors {
-			key := floorKey(f)
+			key := mapstate.FloorKey(f)
 			if key == "" {
 				t.Errorf("%s 第 %d 层（%q）的标识是空串", id, i, f.Name)
 				continue
@@ -173,7 +176,7 @@ func TestFloorKeyUniquePerFloor(t *testing.T) {
 				continue
 			}
 			for _, f := range m.Floors {
-				if floorKey(f) == image {
+				if mapstate.FloorKey(f) == image {
 					t.Errorf("%s：%d 层共用 %q，但有一层的标识仍是裸路径 —— 会命中第一层",
 						id, n, image)
 					break
@@ -193,35 +196,37 @@ func TestFloorKeyUniquePerFloor(t *testing.T) {
 // TestPositionRouteUsesFloorAt 是 /position 判层那条修复的判别力用例。
 //
 // 手搓一张「高度分不开、标定样本能分开」的图（两层高度区间完全相同）：
-//   - floor(y) 只按高度带命中 → 永远是第一层（旧实现的返回值）；
-//   - floorAt(y, x, z) 按样本 → 二层。
+//   - Floor(y) 只按高度带命中 → 永远是第一层（旧实现的返回值）；
+//   - FloorAt(y, x, z) 按样本 → 二层。
 //
-// 所以 /position 回包里 Map.Key 必须等于 floorAt 的结果，否则说明接口又退回只看高度。
+// 所以 /position 回包里 Map.Key 必须等于 FloorAt 的结果，否则说明接口又退回只看高度。
 func TestPositionRouteUsesFloorAt(t *testing.T) {
 	const id = "__sync_floorat_probe"
-	probe := Map{
-		Projection: Projection{
+	probe := mapstate.Map{
+		Projection: mapstate.Projection{
 			Image: "maps/SyncProbe.svg", Name: "判层探针",
 			Width: 100, Height: 100,
 			A: 0.01, B: 0, C: 0.5, D: 0, E: 0.01, F: 0.5,
 		},
 		Title: "判层探针",
-		Floors: []Projection{
+		Floors: []mapstate.Projection{
 			{Image: "maps/SyncProbe.svg", Name: "一层", Key: "1", Low: -100, High: 100},
 			{Image: "maps/SyncProbe.svg", Name: "二层", Key: "2", Low: -100, High: 100},
 		},
-		FloorSamples: []FloorSample{
+		FloorSamples: []mapstate.FloorSample{
 			{X: 10, Y: 0, Z: 10, Key: "1"},
 			{X: 10, Y: 4, Z: 10, Key: "2"},
 		},
 		FloorSampleRadius:  8,
 		FloorSampleYRadius: 3,
 	}
-	maps[id] = probe
-	t.Cleanup(func() { delete(maps, id) })
+	// 往共享地图库里塞一张探针图：Maps() 返回的是同一个 map（引用类型），
+	// 与迁移前直接写根包 `maps[id] = probe` 完全等价。
+	mapstate.Maps()[id] = probe
+	t.Cleanup(func() { delete(mapstate.Maps(), id) })
 	withMapChoice(t, id)
 
-	// 前置条件（负控）：旧判层在 y=4 上命中的是「一层」，与 floorAt 不同。
+	// 前置条件（负控）：旧判层在 y=4 上命中的是「一层」，与 FloorAt 不同。
 	if got := probe.Floor(4); got.Key != "1" {
 		t.Fatalf("前置条件不成立：floor(4) 应命中一层，实际 %q", got.Key)
 	}
@@ -243,8 +248,8 @@ func TestPositionRouteUsesFloorAt(t *testing.T) {
 		t.Errorf("/position 判层 = %q，floorAt = %q（接口必须走三维判层，不能只看高度）",
 			got.Map.Key, want.Key)
 	}
-	if got.FloorKey != floorKey(want) {
-		t.Errorf("FloorKey = %q，want %q", got.FloorKey, floorKey(want))
+	if got.FloorKey != mapstate.FloorKey(want) {
+		t.Errorf("FloorKey = %q，want %q", got.FloorKey, mapstate.FloorKey(want))
 	}
 
 	// 同一位置换成一层的高度：必须跟着样本走回一层（不是永远返回第一层碰巧对上）。
@@ -257,11 +262,11 @@ func TestPositionRouteUsesFloorAt(t *testing.T) {
 }
 
 // TestPositionRouteMatchesFloorAtOnRealData 等价于 v1.3.11 审查的 TestAuditFloors：
-// 储备站 95 条、街区 14 条标定样本逐条比对 /position 与 floorAt 的判层结果。
+// 储备站 95 条、街区 14 条标定样本逐条比对 /position 与 FloorAt 的判层结果。
 func TestPositionRouteMatchesFloorAtOnRealData(t *testing.T) {
 	want := map[string]int{"rezervbase": 95, "tarkovstreets": 14}
 	for _, id := range []string{"rezervbase", "tarkovstreets"} {
-		m, ok := maps[id]
+		m, ok := mapstate.Maps()[id]
 		if !ok {
 			t.Fatalf("maps.json 里缺少 %s", id)
 		}
@@ -297,7 +302,7 @@ func TestPositionRouteMatchesFloorAtOnRealData(t *testing.T) {
 // 必须都指向那一层 —— 前端按钮的 dataset.key 用的就是同一个 floorKey。
 func TestManualFloorRoundTrip(t *testing.T) {
 	for _, id := range []string{"rezervbase", "tarkovstreets", "factory4_day", "laboratory", "icebreaker"} {
-		m, ok := maps[id]
+		m, ok := mapstate.Maps()[id]
 		if !ok {
 			t.Fatalf("maps.json 里缺少 %s", id)
 		}
@@ -313,7 +318,7 @@ func TestManualFloorRoundTrip(t *testing.T) {
 		}
 
 		for _, f := range m.Floors {
-			key := floorKey(f)
+			key := mapstate.FloorKey(f)
 			rr := httptest.NewRecorder()
 			mux.ServeHTTP(rr, httptest.NewRequest("POST", "/manual-floor?id="+key, nil))
 			if rr.Code != http.StatusNoContent {
@@ -358,7 +363,7 @@ func TestManualFloorRoundTrip(t *testing.T) {
 // 标定样本写的是游戏楼层号（"1"/"-1"），必须仍然按 floor.Key 命中，不受 #key= 影响。
 func TestFloorByNumberStillMatchesKey(t *testing.T) {
 	for _, id := range []string{"rezervbase", "tarkovstreets"} {
-		m := maps[id]
+		m := mapstate.Maps()[id]
 		for _, s := range m.FloorSamples {
 			got, ok := m.FloorByNumber(s.Key)
 			if !ok {
@@ -368,7 +373,7 @@ func TestFloorByNumberStillMatchesKey(t *testing.T) {
 				t.Errorf("%s：FloorByNumber(%q) 查回 %q", id, s.Key, got.Key)
 			}
 			// 反过来：楼层号不是楼层标识，别把两者混成同一个字段。
-			if floorKey(got) == s.Key {
+			if mapstate.FloorKey(got) == s.Key {
 				t.Errorf("%s：楼层标识退化成裸楼层号 %q（前端 floorKeyOf 对不上）", id, s.Key)
 			}
 		}
@@ -376,10 +381,11 @@ func TestFloorByNumberStillMatchesKey(t *testing.T) {
 }
 
 // TestFrontendFloorKeyOfMatchesGo 是前后端标识规则的静态契约：
-// web/app.js 的 floorKeyOf(f) 必须与 mapstate.FloorKey / floorKey(p) 同构。
+// web/app.js 的 floorKeyOf(f) 必须与 mapstate.FloorKey 同构。
 // 两边分叉时按钮高亮与手动切层会静默错位，不会报错 —— 所以在这里挡。
 func TestFrontendFloorKeyOfMatchesGo(t *testing.T) {
-	src, err := os.ReadFile(filepath.Join("web", "app.js"))
+	// 本文件在 internal/server/ 下，所以这里是 ../../web/app.js（迁移前是 web/app.js）。
+	src, err := os.ReadFile(filepath.Join("..", "..", "web", "app.js"))
 	if err != nil {
 		t.Fatalf("读不到 web/app.js：%v", err)
 	}

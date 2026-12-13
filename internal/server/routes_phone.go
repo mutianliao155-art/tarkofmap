@@ -1,4 +1,10 @@
-package main
+package server
+
+// routes_phone.go —— 手机「行动面板」的接口与页面（T12 从根目录迁入本包）。
+//
+// 页面走 /phone/（带斜杠）：这样页面里所有 fetch 都能写成相对路径 board / snap / find，
+// 桌面端是 /phone/board，手机端是 /<token>/phone/board，同一份 HTML 两边都能用。
+// 别忘了 /phone/ 是子树匹配，具体接口要各自注册，Go 1.22 的 mux 会优先挑更长的模式。
 
 import (
 	"crypto/sha256"
@@ -12,19 +18,15 @@ import (
 	"sync"
 	"time"
 
+	"tarkovmap/internal/mapstate"
 	"tarkovmap/internal/phone"
+	"tarkovmap/internal/quest"
 )
-
-// routes_phone.go —— 手机「行动面板」的接口与页面。
-//
-// 页面走 /phone/（带斜杠）：这样页面里所有 fetch 都能写成相对路径 board / snap / find，
-// 桌面端是 /phone/board，手机端是 /<token>/phone/board，同一份 HTML 两边都能用。
-// 别忘了 /phone/ 是子树匹配，具体接口要各自注册，Go 1.22 的 mux 会优先挑更长的模式。
 
 // phoneBoardCache 是「一屏数据」的小 LRU（最多 4 个 key）。
 //
 // 手机每 3 秒轮询一次 /phone/board，而一屏要解析 tasks/items/guides 三份大 JSON，
-// 不缓存会让单核一直烧着。detectRaid 本来也是每 3 秒扫一次新日志，这个间隔对得上。
+// 不缓存会让单核一直烧着。DetectRaid 本来也是每 3 秒扫一次新日志，这个间隔对得上。
 //
 // 为什么要多槽：默认模式（不带 map）和指定 map 的请求会交替打进来，单槽时它们互相冲刷 ——
 // 每切一次就整份重建，缓存命中率接近 0。4 个槽足够放下默认模式 + 用户当天查的几张图，
@@ -50,27 +52,30 @@ var phoneBoardCache struct {
 // phoneBoardCacheTTL 是缓存有效期。抽成常量是为了测试能改小，生产仍是 3 秒。
 var phoneBoardCacheTTL = 3 * time.Second
 
-// invalidatePhoneBoardCache 立刻作废全部缓存。
+// InvalidatePhoneBoardCache 立刻作废全部缓存。
 //
 // 为什么要它：3 秒缓存本身只挡「同一屏连点刷新」，但**状态一变就必须立刻看到**。
 // 交了任务、勾了已带上、抓了一张图之后，如果还要等最多 3 秒才反映，用户会以为没生效
 // 再点一次 —— 那才是真正的「点了没反应」。所以凡是改动任务状态或战利品清单的地方，
 // 写完立刻清空（多槽时不能只清一个 key：不知道调用方之前命中的是哪张图）。
-func invalidatePhoneBoardCache() {
+func InvalidatePhoneBoardCache() {
 	phoneBoardCache.Lock()
 	phoneBoardCache.entries = nil
 	phoneBoardCache.Unlock()
 }
 
+// invalidatePhoneBoardCache 是包内短名（路由里的调用点保持迁移前的写法）。
+func invalidatePhoneBoardCache() { InvalidatePhoneBoardCache() }
+
 // init 把 phone 域的两个缓存失效挂到包级钩子上。
 //
-// 为什么放 init 而不是 main()：单测不经过 main()，直接调领域函数（parseQuestApply）、
-// 直接打 handler（/manual-map、/tasks-selected…）也要完整触发失效。
-// 注册一次、多方受益：状态变更（任务进度/藏身处等级/手动选图/战利品）走 registerStateMutatedHook，
-// /update-data 收尾走 registerDataUpdatedHook。
+// 为什么放 init 而不是 main()：单测不经过 main()，直接调领域函数、直接打 Handler
+// （/manual-map、/tasks-selected…）也要完整触发失效。
+// 注册一次、多方受益：状态变更（任务进度/藏身处等级/手动选图/战利品）走 RegisterStateMutatedHook，
+// /update-data 收尾走 RegisterDataUpdatedHook。
 func init() {
-	registerStateMutatedHook(invalidatePhoneBoardCache)
-	registerDataUpdatedHook(invalidatePhoneBoardCache)
+	RegisterStateMutatedHook(invalidatePhoneBoardCache)
+	RegisterDataUpdatedHook(invalidatePhoneBoardCache)
 }
 
 // phoneBoardCacheHit 判断能不能直接返回缓存（调用方与测试只问「热不热」的薄封装）。
@@ -127,7 +132,7 @@ func phoneBoardCachePut(e phoneBoardCacheEntry) {
 // phoneBoardFlight 是**按 key** 的单飞（singleflight）锁表。
 //
 // 只靠 3 秒缓存挡不住并发击穿：手机连点两下刷新、电脑和手机同时拉、或者开了多个标签页，
-// 都会在缓存写入前同时 miss，于是几份 buildPhoneBoard 并行跑（每份都要解析 tasks/items/guides
+// 都会在缓存写入前同时 miss，于是几份 phone.BuildBoard 并行跑（每份都要解析 tasks/items/guides
 // 三份大 JSON）。拿到 key 的锁之后再查一次缓存（double-checked locking）：等在门口的那些
 // 请求直接吃刚建好的结果。
 //
@@ -222,7 +227,7 @@ func phoneWriteBoardBody(w http.ResponseWriter, r *http.Request, e phoneBoardCac
 // 不会各自把整份 board 再建一遍。
 // defer 释放是必须的 —— 构建里要解析三份大 JSON，中途 panic 也得把锁放下，
 // 否则一次 panic 就让这个 key 永久卡死（Go 的 http 会 recover 单个请求，不会替你解锁）。
-func phoneBoardCachedBuild(env *appEnv, key, mapID string) phoneBoardCacheEntry {
+func phoneBoardCachedBuild(env *AppEnv, key, mapID string) phoneBoardCacheEntry {
 	release := phoneBoardFlightBegin(key)
 	defer release()
 	if e, ok := phoneBoardCached(key, time.Now()); ok {
@@ -230,7 +235,7 @@ func phoneBoardCachedBuild(env *appEnv, key, mapID string) phoneBoardCacheEntry 
 	}
 	body, err := json.Marshal(buildPhoneBoard(env, mapID))
 	if err != nil {
-		// 正常走不到：phoneBoard 全是基本类型和切片。真到了这一步也别把半份结果缓存下来。
+		// 正常走不到：phone.Board 全是基本类型和切片。真到了这一步也别把半份结果缓存下来。
 		body = []byte(`{"ok":false,"error":"board 序列化失败"}`)
 	}
 	e := phoneBoardCacheEntry{key: key, at: time.Now(), body: body, etag: phoneBoardETag(body)}
@@ -238,6 +243,15 @@ func phoneBoardCachedBuild(env *appEnv, key, mapID string) phoneBoardCacheEntry 
 		phoneBoardCachePut(e)
 	}
 	return e
+}
+
+// buildPhoneBoard 组装一屏数据。mapID 为空就用日志/最近一局识别到的图。
+func buildPhoneBoard(env *AppEnv, mapID string) phone.Board {
+	logs := ""
+	if env != nil {
+		logs = env.logsOf()
+	}
+	return phone.BuildBoard(logs, mapID)
 }
 
 // phoneIconSVG 是 PWA manifest 里 icons 的图形（ZIP 里不另存二进制图标）。
@@ -298,7 +312,7 @@ func phoneRejectCrossOrigin(w http.ResponseWriter) {
 }
 
 // phoneClampQuery 给搜索词做长度限制：先把首尾空白去掉，超过 maxRunes 个 rune 就截断。
-// 不截断的话，一个超长 q 会被原样回显进响应，还会让 normPhoneName 对每个别名做一次长串搜索。
+// 不截断的话，一个超长 q 会被原样回显进响应，还会让 catalog.NormName 对每个别名做一次长串搜索。
 func phoneClampQuery(q string, maxRunes int) string {
 	q = strings.TrimSpace(q)
 	if maxRunes <= 0 {
@@ -333,14 +347,14 @@ func phoneFindLimit(raw string) int {
 // 名字非空时按名字匹配（ID+Name 精确命中自然包含在内，同名的重复条目也一起删）；
 // 只给了 ID 才退化成按 ID 删。以前 handler 里是 `if !removed && … { continue }`，
 // 只删第一条 —— 同一件东西点两次 +1 会留下两条，删一次只少一条，手机上看着像没删掉。
-func phoneLootDeleteMatch(it phoneLootSaved, id, name string) bool {
+func phoneLootDeleteMatch(it phone.LootSaved, id, name string) bool {
 	if name != "" {
 		return it.Name == name
 	}
 	return id != "" && it.ID == id
 }
 
-func registerPhoneRoutes(mux *http.ServeMux, env *appEnv) {
+func RegisterPhoneRoutes(mux *http.ServeMux, env *AppEnv) {
 	mux.HandleFunc("/phone/", func(w http.ResponseWriter, r *http.Request) {
 		// 清单文件必须和页面同源同目录：手机「添加到主屏幕」后按 standalone 打开，
 		// 就没有地址栏那一条了。
@@ -414,16 +428,16 @@ func registerPhoneRoutes(mux *http.ServeMux, env *appEnv) {
 		}
 		// 传 r.Context()：页面关了 / 请求被取消时，等新截图和 OCR 都要立刻退出，
 		// 而不是让一个已经没人要的抓图占着「正在识别上一张」的锁。
-		path, rows, err := phoneSnapCtx(r.Context(), env.folder)
+		path, rows, err := phone.SnapCtx(r.Context(), env.folderOf())
 		if err != nil {
-			json.NewEncoder(w).Encode(phoneSnapReply{OK: false, Error: err.Error(), At: time.Now().Unix()})
+			json.NewEncoder(w).Encode(phone.SnapReply{OK: false, Error: err.Error(), At: time.Now().Unix()})
 			return
 		}
 		var raidID string
-		if active, err := detectRaid(env.logs); err == nil {
+		if active, err := mapstate.DetectRaid(env.logsOf()); err == nil {
 			raidID = active.Raid
 		}
-		reply := ingestPhoneRows(raidID, rows, parsePhoneTasks(), loadTaskState())
+		reply := phone.IngestRows(raidID, rows, phone.ParseTasks(), quest.LoadTaskState())
 		reply.File = path[strings.LastIndexAny(path, `\/`)+1:]
 		if reply.Total == 0 && reply.Rows > 0 {
 			reply.Error = "这张图上没有物品名：背包格子只显示图标。抓图请在能看到名字的界面用（改装、交易、查看物品），平时直接点清单里的「＋1」。"
@@ -443,7 +457,7 @@ func registerPhoneRoutes(mux *http.ServeMux, env *appEnv) {
 			return
 		}
 		if r.Method == http.MethodGet {
-			json.NewEncoder(w).Encode(loadPhoneLoot())
+			json.NewEncoder(w).Encode(phone.LoadLoot())
 			return
 		}
 		if r.Method != http.MethodPost {
@@ -461,18 +475,18 @@ func registerPhoneRoutes(mux *http.ServeMux, env *appEnv) {
 			http.Error(w, "Invalid body", 400)
 			return
 		}
-		// 全部写动作（add / del / clear / pack / unpack）都走 updatePhoneLoot：
+		// 全部写动作（add / del / clear / pack / unpack）都走 phone.UpdateLoot：
 		// 持同一把锁完成「读最新 → 改 → 写盘 → 更新缓存」。以前这里是
-		// loadPhoneLoot() 拿一份快照、改完 savePhoneLoot()，手机连点两下 +1
+		// LoadLoot() 拿一份快照、改完 SaveLoot()，手机连点两下 +1
 		// 或者「抓一张」同时在跑时，后写的那次会把前一次的改动整份盖掉。
-		data, err := updatePhoneLoot(func(data *phoneLootFile) error {
+		data, err := phone.UpdateLoot(func(data *phone.LootFile) error {
 			if data.Packed == nil {
 				data.Packed = map[string][]string{}
 			}
 			switch body.Action {
 			case "add":
 				if body.Name == "" {
-					return phoneLootBadRequest("缺少 name")
+					return phone.BadRequest("缺少 name")
 				}
 				n := body.Count
 				if n <= 0 {
@@ -488,7 +502,7 @@ func registerPhoneRoutes(mux *http.ServeMux, env *appEnv) {
 					}
 				}
 				if !found {
-					data.Items = append(data.Items, phoneLootSaved{ID: body.ID, Name: body.Name, Count: n, At: time.Now().Unix()})
+					data.Items = append(data.Items, phone.LootSaved{ID: body.ID, Name: body.Name, Count: n, At: time.Now().Unix()})
 				}
 			case "del":
 				// 删**所有**匹配的条目，不只是第一条。手机上手点是「这件不要了」，
@@ -502,11 +516,11 @@ func registerPhoneRoutes(mux *http.ServeMux, env *appEnv) {
 				}
 				data.Items = out
 			case "clear":
-				data.Items = []phoneLootSaved{}
+				data.Items = []phone.LootSaved{}
 				data.Baseline = false
 			case "pack", "unpack":
 				if body.TaskID == "" || body.Name == "" {
-					return phoneLootBadRequest("缺少 taskId/name")
+					return phone.BadRequest("缺少 taskId/name")
 				}
 				list := data.Packed[body.TaskID]
 				next := make([]string, 0, len(list)+1)
@@ -525,12 +539,12 @@ func registerPhoneRoutes(mux *http.ServeMux, env *appEnv) {
 				}
 				data.Packed[body.TaskID] = next
 			default:
-				return phoneLootBadRequest("未知 action")
+				return phone.BadRequest("未知 action")
 			}
 			return nil
 		})
 		if err != nil {
-			var bad phoneLootBadRequest
+			var bad phone.BadRequest
 			if errors.As(err, &bad) {
 				http.Error(w, string(bad), 400)
 				return
@@ -551,13 +565,13 @@ func registerPhoneRoutes(mux *http.ServeMux, env *appEnv) {
 		}
 		// q 限长：超长搜索词会原样进响应，还会拖慢逐别名匹配。
 		q := phoneClampQuery(r.URL.Query().Get("q"), 100)
-		rows := phoneFindItems(parsePhoneTasks(), loadTaskState(), q, phoneFindLimit(r.URL.Query().Get("limit")))
+		rows := phone.FindItems(phone.ParseTasks(), quest.LoadTaskState(), q, phoneFindLimit(r.URL.Query().Get("limit")))
 		if rows == nil {
-			rows = []phoneLootRow{}
+			rows = []phone.LootRow{}
 		}
 		json.NewEncoder(w).Encode(struct {
-			Query string         `json:"q"`
-			Rows  []phoneLootRow `json:"rows"`
+			Query string          `json:"q"`
+			Rows  []phone.LootRow `json:"rows"`
 		}{q, rows})
 	})
 
@@ -579,7 +593,7 @@ func registerPhoneRoutes(mux *http.ServeMux, env *appEnv) {
 			json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "没有可用的局域网地址（手机端地址还没算出来）"})
 			return
 		}
-		out, err := phoneOpenOnDevice(url)
+		out, err := phone.OpenOnDevice(url)
 		if err != nil {
 			json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error(), "output": out, "url": url})
 			return

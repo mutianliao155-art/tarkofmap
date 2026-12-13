@@ -3,10 +3,13 @@
 package main
 
 // Batch 4.2b 的 P2 体验打磨回归：
-//   1. clampMiniRect 在正/负坐标虚拟桌面里的边界（左/上副屏合法负坐标不能跳回主屏）
-//   2. flushShotMarks 退出前落盘、shotmarks 排序在时钟回拨下不丢新图
+//   1. ClampMiniRect 在正/负坐标虚拟桌面里的边界（左/上副屏合法负坐标不能跳回主屏）
+//   2. FlushShotMarks 退出前落盘、shotmarks 排序在时钟回拨下不丢新图
 //   3. 心跳日志「状态变化立即写、无变化 5 分钟一行」
 //   4. 热键动作异步派发：不阻塞轮询、同动作防重入、worker 不会被 panic 带走
+//
+// 迁移说明（T12）：winos_bridge.go / automation_bridge.go / fsutil_bridge.go 拆除后，
+// 这里直接 import 三个子包调导出符号。断言一个字没动 —— 桥接层本来就是同签名转发。
 
 import (
 	"encoding/json"
@@ -14,6 +17,11 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"tarkovmap/internal/automation"
+	"tarkovmap/internal/fsutil"
+	"tarkovmap/internal/mapstate"
+	"tarkovmap/internal/winos"
 )
 
 // withTempExeFolder 把程序目录换成本次临时目录（app.log / shotmarks.json 都落这里），
@@ -29,15 +37,15 @@ func withTempExeFolder(t *testing.T) string {
 
 // resetShotMarksForUX 清掉 shotmarks 的内存状态（含 dirty），让每条测试从零开始。
 //
-// shotmarks 的状态已经收口进 internal/automation，根目录只能经 automation_bridge.go
-// 的 resetShotMarks（→ automation.ResetShotMarksForTest）复位 —— 不再有第二份包级状态。
+// shotmarks 的状态已经收口进 internal/automation，根目录只能经
+// automation.ResetShotMarksForTest 复位 —— 不再有第二份包级状态。
 func resetShotMarksForUX() {
-	resetShotMarks()
+	automation.ResetShotMarksForTest()
 }
 
 func readShotMarkFile(t *testing.T) []int64 {
 	t.Helper()
-	raw, err := os.ReadFile(shotMarksPath())
+	raw, err := os.ReadFile(automation.ShotMarksPath())
 	if err != nil {
 		t.Fatalf("读 shotmarks.json 失败: %v", err)
 	}
@@ -74,9 +82,9 @@ func TestClampMiniRectVirtualDesktop(t *testing.T) {
 		{"窗口比桌面还宽也不丢坐标", -500, 100, 4000, 300, 0, 0, 1920, 1080, -500, 100},
 	}
 	for _, c := range cases {
-		gotX, gotY := clampMiniRect(c.x, c.y, c.w, c.h, c.vx, c.vy, c.vw, c.vh)
+		gotX, gotY := winos.ClampMiniRect(c.x, c.y, c.w, c.h, c.vx, c.vy, c.vw, c.vh)
 		if gotX != c.wantX || gotY != c.wantY {
-			t.Errorf("%s: clampMiniRect(%d,%d,%d,%d,%d,%d,%d,%d) = (%d,%d), want (%d,%d)",
+			t.Errorf("%s: winos.ClampMiniRect(%d,%d,%d,%d,%d,%d,%d,%d) = (%d,%d), want (%d,%d)",
 				c.name, c.x, c.y, c.w, c.h, c.vx, c.vy, c.vw, c.vh, gotX, gotY, c.wantX, c.wantY)
 		}
 	}
@@ -85,7 +93,7 @@ func TestClampMiniRectVirtualDesktop(t *testing.T) {
 // 右侧副屏：主屏 1920 宽、副屏接在右边时虚拟桌面是 (0,0,3840,1080)，
 // 副屏上的合法坐标是 1920+ 而不是负数 —— 两种方向都得放行。
 func TestClampMiniRectRightSideMonitor(t *testing.T) {
-	if x, y := clampMiniRect(2400, 300, 420, 300, 0, 0, 3840, 1080); x != 2400 || y != 300 {
+	if x, y := winos.ClampMiniRect(2400, 300, 420, 300, 0, 0, 3840, 1080); x != 2400 || y != 300 {
 		t.Fatalf("右侧副屏合法位置被夹: (%d,%d)", x, y)
 	}
 }
@@ -96,39 +104,39 @@ func TestFlushShotMarksPersistsPendingMarks(t *testing.T) {
 	withTempExeFolder(t)
 	resetShotMarksForUX()
 
-	if flushShotMarks() {
+	if automation.FlushShotMarks() {
 		t.Fatalf("一个标记都没有时不该写盘")
 	}
-	if _, err := os.Stat(shotMarksPath()); !os.IsNotExist(err) {
+	if _, err := os.Stat(automation.ShotMarksPath()); !os.IsNotExist(err) {
 		t.Fatalf("没有标记却创建了 shotmarks.json: %v", err)
 	}
 
 	first := time.Date(2026, 12, 8, 23, 15, 0, 0, time.Local)
-	markAutoShot(first) // 距上次落盘很久 → 立即写盘
+	automation.MarkAutoShot(first) // 距上次落盘很久 → 立即写盘
 	second := first.Add(5 * time.Second)
-	markAutoShot(second) // 10 秒内第二次 → 只留在内存里
+	automation.MarkAutoShot(second) // 10 秒内第二次 → 只留在内存里
 
 	if marks := readShotMarkFile(t); len(marks) != 1 || marks[0] != first.Unix() {
 		t.Fatalf("落盘内容不对: %v", marks)
 	}
-	if !flushShotMarks() {
+	if !automation.FlushShotMarks() {
 		t.Fatalf("内存里有新标记，flushShotMarks 必须写盘")
 	}
 	if marks := readShotMarkFile(t); len(marks) != 2 || marks[1] != second.Unix() {
 		t.Fatalf("flush 后应有两个标记，实际 %v", marks)
 	}
 	// 没有新标记时不该重复写：退出路径会调用，不能每次退出都重写文件。
-	if flushShotMarks() {
+	if automation.FlushShotMarks() {
 		t.Fatalf("没有新标记时 flushShotMarks 不该再写")
 	}
 }
 
 func TestSortShotsSurvivesClockRollback(t *testing.T) {
-	older := shotFile{Name: "2026-12-08[23-15]_a.png", Mod: time.Date(2026, 12, 8, 22, 30, 0, 0, time.Local)}
-	newer := shotFile{Name: "2026-12-08[23-20]_b.png", Mod: time.Date(2026, 12, 8, 22, 0, 0, 0, time.Local)} // mtime 被回拨到更早
+	older := mapstate.ShotFile{Name: "2026-12-08[23-15]_a.png", Mod: time.Date(2026, 12, 8, 22, 30, 0, 0, time.Local)}
+	newer := mapstate.ShotFile{Name: "2026-12-08[23-20]_b.png", Mod: time.Date(2026, 12, 8, 22, 0, 0, 0, time.Local)} // mtime 被回拨到更早
 
-	files := []shotFile{newer, older}
-	sortShots(files)
+	files := []mapstate.ShotFile{newer, older}
+	automation.SortShots(files)
 	if files[0].Name != older.Name || files[1].Name != newer.Name {
 		t.Fatalf("时钟回拨后仍应按文件名时间排旧→新，实际 %v", []string{files[0].Name, files[1].Name})
 	}
@@ -136,12 +144,12 @@ func TestSortShotsSurvivesClockRollback(t *testing.T) {
 
 func TestSortShotsSameMinuteDeterministic(t *testing.T) {
 	base := time.Date(2026, 12, 8, 23, 15, 0, 0, time.Local)
-	a := shotFile{Name: "2026-12-08[23-15]_a.png", Mod: base.Add(time.Second)}
-	b := shotFile{Name: "2026-12-08[23-15]_b.png", Mod: base.Add(5 * time.Second)}
+	a := mapstate.ShotFile{Name: "2026-12-08[23-15]_a.png", Mod: base.Add(time.Second)}
+	b := mapstate.ShotFile{Name: "2026-12-08[23-15]_b.png", Mod: base.Add(5 * time.Second)}
 
 	for run := 0; run < 3; run++ {
-		files := []shotFile{b, a}
-		sortShots(files)
+		files := []mapstate.ShotFile{b, a}
+		automation.SortShots(files)
 		if files[0].Name != a.Name {
 			t.Fatalf("同分钟应按 mtime 升序，实际 %v", []string{files[0].Name, files[1].Name})
 		}
@@ -149,8 +157,8 @@ func TestSortShotsSameMinuteDeterministic(t *testing.T) {
 
 	// mtime 完全并列（同秒）时按文件名兜底，顺序必须稳定。
 	a.Mod, b.Mod = base, base
-	files := []shotFile{b, a}
-	sortShots(files)
+	files := []mapstate.ShotFile{b, a}
+	automation.SortShots(files)
 	if files[0].Name != a.Name {
 		t.Fatalf("同秒并列应按文件名兜底，实际 %v", []string{files[0].Name, files[1].Name})
 	}
@@ -158,7 +166,7 @@ func TestSortShotsSameMinuteDeterministic(t *testing.T) {
 
 func TestAppendShotMarkKeepsAscendingOnRollback(t *testing.T) {
 	times := []int64{1000, 2000}
-	times = appendShotMark(times, 1500, 10) // 时钟回拨：比尾部小
+	times = automation.AppendShotMark(times, 1500, 10) // 时钟回拨：比尾部小
 	want := []int64{1000, 1500, 2000}
 	if len(times) != len(want) {
 		t.Fatalf("长度不对: %v", times)
@@ -169,8 +177,8 @@ func TestAppendShotMarkKeepsAscendingOnRollback(t *testing.T) {
 		}
 	}
 
-	times = appendShotMark(times, 2500, 10)
-	times = appendShotMark(times, 3000, 3)
+	times = automation.AppendShotMark(times, 2500, 10)
+	times = automation.AppendShotMark(times, 3000, 3)
 	want = []int64{2000, 2500, 3000}
 	for i := range want {
 		if times[i] != want[i] {
@@ -182,15 +190,15 @@ func TestAppendShotMarkKeepsAscendingOnRollback(t *testing.T) {
 func TestIsAutoShotFindsMarkAfterClockRollback(t *testing.T) {
 	withTempExeFolder(t)
 	resetShotMarksForUX()
-	setShotMarksLoaded(true)
+	automation.SetShotMarksLoadedForTest(true)
 
-	markAutoShot(time.Unix(2000, 0))
-	markAutoShot(time.Unix(1500, 0)) // 回拨：比上一个小
+	automation.MarkAutoShot(time.Unix(2000, 0))
+	automation.MarkAutoShot(time.Unix(1500, 0)) // 回拨：比上一个小
 
-	if !isAutoShot(time.Unix(1500, 0)) {
+	if !automation.IsAutoShot(time.Unix(1500, 0)) {
 		t.Fatalf("回拨那一次的标记必须能被 isAutoShot 的二分查找命中")
 	}
-	if !isAutoShot(time.Unix(2000, 0)) {
+	if !automation.IsAutoShot(time.Unix(2000, 0)) {
 		t.Fatalf("正常标记也必须命中")
 	}
 }
@@ -198,45 +206,45 @@ func TestIsAutoShotFindsMarkAfterClockRollback(t *testing.T) {
 // ===== 3. 心跳日志降噪 =====
 
 func TestLogThrottleRules(t *testing.T) {
-	var th logThrottle
+	var th fsutil.LogThrottle
 	at := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 	const five = 5 * time.Minute
 
-	if !th.allow("k", "same", at, five) {
+	if !th.Allow("k", "same", at, five) {
 		t.Fatalf("首次必须放行")
 	}
-	if th.allow("k", "same", at.Add(time.Minute), five) {
+	if th.Allow("k", "same", at.Add(time.Minute), five) {
 		t.Fatalf("指纹没变且不到 5 分钟，必须压掉")
 	}
-	if !th.allow("k", "other", at.Add(2*time.Minute), five) {
+	if !th.Allow("k", "other", at.Add(2*time.Minute), five) {
 		t.Fatalf("指纹变化必须立即放行")
 	}
-	if th.allow("k", "other", at.Add(6*time.Minute), five) {
+	if th.Allow("k", "other", at.Add(6*time.Minute), five) {
 		t.Fatalf("指纹没变、只过了 4 分钟，应继续压着")
 	}
-	if !th.allow("k", "other", at.Add(7*time.Minute+time.Second), five) {
+	if !th.Allow("k", "other", at.Add(7*time.Minute+time.Second), five) {
 		t.Fatalf("指纹没变但满 5 分钟，应放行")
 	}
-	if !th.allow("k", "other", at.Add(3*time.Minute), five) {
+	if !th.Allow("k", "other", at.Add(3*time.Minute), five) {
 		t.Fatalf("时钟回拨后不能把日志永久吞掉")
 	}
 }
 
 func TestHeartbeatLogThrottledAndImmediateOnChange(t *testing.T) {
 	withTempExeFolder(t)
-	appLogThrottle = &logThrottle{}
+	fsutil.ResetLogThrottle()
 
-	if !logEventWhenChanged("alive", "mini=off hotkeys=true", heartbeatQuietEvery, "alive %s", "mini=off hotkeys=true") {
+	if !fsutil.LogEventWhenChanged("alive", "mini=off hotkeys=true", fsutil.HeartbeatQuietEvery, "alive %s", "mini=off hotkeys=true") {
 		t.Fatalf("首次心跳必须写")
 	}
-	if logEventWhenChanged("alive", "mini=off hotkeys=true", heartbeatQuietEvery, "alive %s", "mini=off hotkeys=true") {
+	if fsutil.LogEventWhenChanged("alive", "mini=off hotkeys=true", fsutil.HeartbeatQuietEvery, "alive %s", "mini=off hotkeys=true") {
 		t.Fatalf("状态没变且不到 5 分钟，不该写")
 	}
-	if !logEventWhenChanged("alive", "mini=on hotkeys=true", heartbeatQuietEvery, "alive %s", "mini=on hotkeys=true") {
+	if !fsutil.LogEventWhenChanged("alive", "mini=on hotkeys=true", fsutil.HeartbeatQuietEvery, "alive %s", "mini=on hotkeys=true") {
 		t.Fatalf("小地图开起来属于状态变化，必须立即写")
 	}
 
-	raw, err := os.ReadFile(appLogPath())
+	raw, err := os.ReadFile(fsutil.AppLogPath())
 	if err != nil {
 		t.Fatalf("读 app.log 失败: %v", err)
 	}
@@ -246,7 +254,7 @@ func TestHeartbeatLogThrottledAndImmediateOnChange(t *testing.T) {
 }
 
 func TestHeartbeatFingerprintCoversState(t *testing.T) {
-	fp := probeHeartbeatStatus()
+	fp := winos.ProbeHeartbeatStatus()
 	for _, key := range []string{"mini=", "hotkeys=", "shotPurge="} {
 		if !strings.Contains(fp, key) {
 			t.Fatalf("心跳指纹缺 %s: %q", key, fp)
@@ -257,10 +265,10 @@ func TestHeartbeatFingerprintCoversState(t *testing.T) {
 // ===== 4. 热键异步派发 =====
 
 func TestHotkeyDispatchNonBlockingAndDedup(t *testing.T) {
-	d := newHotkeyDispatcher(1)
+	d := winos.NewHotkeyDispatcher(1)
 	started := make(chan string, 4)
 	release := make(chan struct{})
-	go d.Run(func(a hotkeyAction) {
+	go d.Run(func(a winos.HotkeyAction) {
 		started <- a.ID
 		<-release
 	})
@@ -274,17 +282,17 @@ func TestHotkeyDispatchNonBlockingAndDedup(t *testing.T) {
 	}()
 
 	begin := time.Now()
-	if !d.Submit(hotkeyAction{ID: "shot"}) {
+	if !d.Submit(winos.HotkeyAction{ID: "shot"}) {
 		t.Fatalf("队列空时应能排上")
 	}
 	if elapsed := time.Since(begin); elapsed > 100*time.Millisecond {
 		t.Fatalf("Submit 阻塞了 %s，轮询线程会被拖住", elapsed)
 	}
-	if d.Submit(hotkeyAction{ID: "shot"}) {
+	if d.Submit(winos.HotkeyAction{ID: "shot"}) {
 		t.Fatalf("同一动作还在执行，必须被防重入挡掉（长按不能堆 goroutine）")
 	}
 	<-started // worker 已取走并卡在 release 上
-	if !d.Submit(hotkeyAction{ID: "topmost"}) {
+	if !d.Submit(winos.HotkeyAction{ID: "topmost"}) {
 		t.Fatalf("worker 取走动作后队列应为空，另一个动作可以排上")
 	}
 	close(release)
@@ -300,18 +308,18 @@ func TestHotkeyDispatchNonBlockingAndDedup(t *testing.T) {
 
 // 队列满时 Submit 必须立刻回 false，不能阻塞轮询线程。
 func TestHotkeyDispatchQueueFullDoesNotBlock(t *testing.T) {
-	d := newHotkeyDispatcher(1)
-	if !d.Submit(hotkeyAction{ID: "a"}) {
+	d := winos.NewHotkeyDispatcher(1)
+	if !d.Submit(winos.HotkeyAction{ID: "a"}) {
 		t.Fatalf("队列空时应能排上")
 	}
 	begin := time.Now()
-	if d.Submit(hotkeyAction{ID: "b"}) {
+	if d.Submit(winos.HotkeyAction{ID: "b"}) {
 		t.Fatalf("队列已满，应拒绝")
 	}
 	if elapsed := time.Since(begin); elapsed > 100*time.Millisecond {
 		t.Fatalf("队列满时 Submit 阻塞了 %s", elapsed)
 	}
-	if d.Submit(hotkeyAction{ID: "a"}) {
+	if d.Submit(winos.HotkeyAction{ID: "a"}) {
 		t.Fatalf("被拒绝的动作不能残留重入占位")
 	}
 }
@@ -319,14 +327,14 @@ func TestHotkeyDispatchQueueFullDoesNotBlock(t *testing.T) {
 // 一个动作 panic 不能把 worker 带走：后面的快捷键（包括还原提亮）必须照常跑。
 func TestHotkeyDispatcherSurvivesPanic(t *testing.T) {
 	withTempExeFolder(t)
-	d := newHotkeyDispatcher(2)
-	go d.Run(runHotkeyAction)
+	d := winos.NewHotkeyDispatcher(2)
+	go d.Run(winos.RunHotkeyAction)
 
 	done := make(chan struct{})
-	if !d.Submit(hotkeyAction{ID: "boom", Run: func() { panic("boom") }}) {
+	if !d.Submit(winos.HotkeyAction{ID: "boom", Run: func() { panic("boom") }}) {
 		t.Fatalf("boom 应能排上")
 	}
-	if !d.Submit(hotkeyAction{ID: "ok", Run: func() { close(done) }}) {
+	if !d.Submit(winos.HotkeyAction{ID: "ok", Run: func() { close(done) }}) {
 		t.Fatalf("ok 应能排上")
 	}
 	select {

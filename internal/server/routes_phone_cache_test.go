@@ -1,4 +1,4 @@
-package main
+package server
 
 import (
 	"encoding/json"
@@ -13,7 +13,15 @@ import (
 	"unicode/utf8"
 
 	"tarkovmap/internal/mapstate"
+	"tarkovmap/internal/phone"
+	"tarkovmap/internal/quest"
+	"tarkovmap/internal/updater"
 )
+
+// 迁移说明（T12）：本文件从仓库根目录迁入 internal/server。桥接层拆除后，
+// 原先的 phoneLootSaved / phoneLootFile / phoneBoard / phoneLootRow / phoneKeep /
+// loadPhoneLoot / updatePhoneLoot / resetPhoneLootStore / loadHideoutLevels /
+// invalidateDataCaches 一律改成对应子包的导出符号；断言一个字没改。
 
 // resetPhoneBoardCache 把全局缓存恢复到「从没缓存过」的状态。
 // 这些测试改的是包级变量，必须自己收拾干净，否则后面的测试会拿到上一个用例的缓存。
@@ -34,7 +42,7 @@ func resetPhoneBoardCache(t *testing.T) {
 // seedPhoneBoardCache 往 LRU 里塞一条「预序列化好」的缓存项（和 handler 建出来的形状一致）。
 func seedPhoneBoardCache(t *testing.T, key, mapName string, at time.Time) {
 	t.Helper()
-	body, err := json.Marshal(phoneBoard{Map: mapName})
+	body, err := json.Marshal(phone.Board{Map: mapName})
 	if err != nil {
 		t.Fatalf("序列化测试数据失败：%v", err)
 	}
@@ -112,7 +120,7 @@ func TestPhoneBoardCacheLRUMultiKey(t *testing.T) {
 		if !ok {
 			t.Fatalf("key %q 应该命中（多槽时 4 个 key 必须共存）", k)
 		}
-		var b phoneBoard
+		var b phone.Board
 		if err := json.Unmarshal(e.body, &b); err != nil {
 			t.Fatalf("key %q 的缓存 body 不是合法 JSON：%v", k, err)
 		}
@@ -172,13 +180,13 @@ func TestInvalidatePhoneBoardCache(t *testing.T) {
 	if !phoneBoardCacheHit("", now) {
 		t.Fatal("前置条件：失效前应该命中")
 	}
-	invalidatePhoneBoardCache()
+	InvalidatePhoneBoardCache()
 	if phoneBoardCacheHit("", now) {
 		t.Fatal("失效后不该命中（交了任务/勾了已带上/抓了图之后要立刻看到新状态）")
 	}
 	// 多槽：别的 key 也必须一起失效，不能只清一个槽。
 	seedPhoneBoardCache(t, "bigmap", "bigmap", now)
-	invalidatePhoneBoardCache()
+	InvalidatePhoneBoardCache()
 	if phoneBoardCacheHit("bigmap", now) {
 		t.Fatal("失效必须清掉全部 key（多槽时不知道调用方之前命中的是哪张图）")
 	}
@@ -195,7 +203,7 @@ func TestPhoneBoardHandlerDefaultModeUsesCache(t *testing.T) {
 	defer func() { phoneBoardCacheTTL = oldTTL }()
 
 	mux := http.NewServeMux()
-	registerPhoneRoutes(mux, &appEnv{})
+	RegisterPhoneRoutes(mux, &AppEnv{})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
@@ -208,7 +216,7 @@ func TestPhoneBoardHandlerDefaultModeUsesCache(t *testing.T) {
 		if resp.StatusCode != 200 {
 			t.Fatalf("状态码 %d", resp.StatusCode)
 		}
-		var board phoneBoard
+		var board phone.Board
 		if err := json.NewDecoder(resp.Body).Decode(&board); err != nil {
 			t.Fatalf("响应不是合法 JSON：%v", err)
 		}
@@ -228,11 +236,11 @@ func TestPhoneBoardHandlerDefaultModeUsesCache(t *testing.T) {
 	}
 
 	// 失效之后必须重算：at 被刷成新时间。
-	invalidatePhoneBoardCache()
+	InvalidatePhoneBoardCache()
 	get()
 	third := phoneCacheEntryAt(t, "")
 	if third.Equal(first) {
-		t.Fatal("调过 invalidatePhoneBoardCache 之后应该重算并刷新时间戳")
+		t.Fatal("调过 InvalidatePhoneBoardCache 之后应该重算并刷新时间戳")
 	}
 }
 
@@ -245,7 +253,7 @@ func TestPhoneBoardHandlerETag304(t *testing.T) {
 	defer func() { phoneBoardCacheTTL = oldTTL }()
 
 	mux := http.NewServeMux()
-	registerPhoneRoutes(mux, &appEnv{})
+	RegisterPhoneRoutes(mux, &AppEnv{})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
@@ -271,7 +279,7 @@ func TestPhoneBoardHandlerETag304(t *testing.T) {
 	if cc := resp.Header.Get("Cache-Control"); !strings.Contains(cc, "no-cache") && !strings.Contains(cc, "no-store") {
 		t.Fatalf("Cache-Control 必须是 no-cache / no-store，实际 %q", cc)
 	}
-	var board phoneBoard
+	var board phone.Board
 	if err := json.Unmarshal(body1, &board); err != nil {
 		t.Fatalf("响应不是合法 JSON：%v", err)
 	}
@@ -322,7 +330,7 @@ func TestPhoneBoardHandlerETag304(t *testing.T) {
 func TestPhoneMethodNotAllowedReturnsJSON(t *testing.T) {
 	resetPhoneBoardCache(t)
 	mux := http.NewServeMux()
-	registerPhoneRoutes(mux, &appEnv{})
+	RegisterPhoneRoutes(mux, &AppEnv{})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
@@ -368,7 +376,7 @@ func TestPhoneMethodNotAllowedReturnsJSON(t *testing.T) {
 func TestPhoneCrossSiteBlocked(t *testing.T) {
 	resetPhoneBoardCache(t)
 	mux := http.NewServeMux()
-	registerPhoneRoutes(mux, &appEnv{})
+	RegisterPhoneRoutes(mux, &AppEnv{})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
@@ -416,7 +424,7 @@ func TestPhoneCrossSiteBlocked(t *testing.T) {
 func TestPhoneSameOriginAllowed(t *testing.T) {
 	resetPhoneBoardCache(t)
 	mux := http.NewServeMux()
-	registerPhoneRoutes(mux, &appEnv{})
+	RegisterPhoneRoutes(mux, &AppEnv{})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
@@ -481,7 +489,7 @@ func TestPhoneFindLimitAndQueryClamp(t *testing.T) {
 func TestPhoneFindHandlerClampsQuery(t *testing.T) {
 	resetPhoneBoardCache(t)
 	mux := http.NewServeMux()
-	registerPhoneRoutes(mux, &appEnv{})
+	RegisterPhoneRoutes(mux, &AppEnv{})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
@@ -495,8 +503,8 @@ func TestPhoneFindHandlerClampsQuery(t *testing.T) {
 		t.Fatalf("状态码 %d", resp.StatusCode)
 	}
 	var out struct {
-		Query string         `json:"q"`
-		Rows  []phoneLootRow `json:"rows"`
+		Query string          `json:"q"`
+		Rows  []phone.LootRow `json:"rows"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		t.Fatalf("响应不是合法 JSON：%v", err)
@@ -511,8 +519,8 @@ func TestPhoneFindHandlerClampsQuery(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // boardTestServer 起一个同时挂了任务/地图/手机三组路由的真 mux。
-// exeFolder 指到临时目录：/hideout-levels 会写盘，绝不能把 hideout-levels.json
-// 写进程序目录（那是真实运行态文件）。
+// 程序目录指到临时目录：/hideout-levels 会写盘，绝不能把 hideout-levels.json
+// 写进仓库根（那是真实运行态文件）。
 func boardTestServer(t *testing.T) (*httptest.Server, string) {
 	t.Helper()
 	resetPhoneBoardCache(t)
@@ -520,16 +528,13 @@ func boardTestServer(t *testing.T) (*httptest.Server, string) {
 	phoneBoardCacheTTL = 10 * time.Second
 	t.Cleanup(func() { phoneBoardCacheTTL = oldTTL })
 
-	oldFolder := exeFolder
-	dir := t.TempDir()
-	exeFolder = dir
-	t.Cleanup(func() { exeFolder = oldFolder })
+	dir := useTempExeFolder(t)
 
-	env := &appEnv{}
+	env := &AppEnv{}
 	mux := http.NewServeMux()
-	registerTaskRoutes(mux, env)
-	registerMapRoutes(mux, env)
-	registerPhoneRoutes(mux, env)
+	RegisterTaskRoutes(mux, env)
+	RegisterMapRoutes(mux, env)
+	RegisterPhoneRoutes(mux, env)
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 	return srv, dir
@@ -546,7 +551,7 @@ func primeBoardCache(t *testing.T, url string) {
 	if resp.StatusCode != 200 {
 		t.Fatalf("/phone/board 状态码 %d", resp.StatusCode)
 	}
-	var board phoneBoard
+	var board phone.Board
 	if err := json.NewDecoder(resp.Body).Decode(&board); err != nil {
 		t.Fatalf("/phone/board 响应不是合法 JSON：%v", err)
 	}
@@ -574,13 +579,13 @@ func postJSON(t *testing.T, url, body string) {
 // 手机上点「删」只少一条，看着像没删掉。
 func TestPhoneLootDeleteRemovesAllDuplicates(t *testing.T) {
 	srv, _ := boardTestServer(t)
-	// phoneLootStore 只有一个缓存槽、不带路径：boardTestServer 把 exeFolder 换到临时目录后
-	// 上一轮留下的数据仍会被 loadPhoneLoot 返回（写到临时目录、读的却是旧内存），必须显式清。
-	resetPhoneLootStore()
-	t.Cleanup(resetPhoneLootStore)
+	// phone 的清单缓存只有一个槽、不带路径：boardTestServer 把程序目录换到临时目录后
+	// 上一轮留下的数据仍会被 LoadLoot 返回（写到临时目录、读的却是旧内存），必须显式清。
+	phone.ResetLootStore()
+	t.Cleanup(phone.ResetLootStore)
 
-	if _, err := updatePhoneLoot(func(data *phoneLootFile) error {
-		data.Items = []phoneLootSaved{
+	if _, err := phone.UpdateLoot(func(data *phone.LootFile) error {
+		data.Items = []phone.LootSaved{
 			{ID: "id-screwdriver", Name: "螺丝刀", Count: 1},
 			{ID: "id-screwdriver", Name: "螺丝刀", Count: 2},
 			{ID: "id-screwdriver", Name: "螺丝刀", Count: 3, Text: "螺丝刀 x3"},
@@ -594,21 +599,21 @@ func TestPhoneLootDeleteRemovesAllDuplicates(t *testing.T) {
 
 	postJSON(t, srv.URL+"/phone/loot", `{"action":"del","id":"id-screwdriver","name":"螺丝刀"}`)
 
-	loot := loadPhoneLoot()
+	loot := phone.LoadLoot()
 	if len(loot.Items) != 1 || loot.Items[0].Name != "布带" {
 		t.Fatalf("del 应删掉全部 3 条同名条目、只留布带，实际 %+v", loot.Items)
 	}
 
 	// 只带名字（手机老按钮不传 id）也要删掉全部同名条目。
 	postJSON(t, srv.URL+"/phone/loot", `{"action":"del","name":"布带"}`)
-	if loot := loadPhoneLoot(); len(loot.Items) != 0 {
+	if loot := phone.LoadLoot(); len(loot.Items) != 0 {
 		t.Fatalf("按名字 del 应删掉全部同名条目，实际 %+v", loot.Items)
 	}
 
 	// 空 id + 空 name 不许把清单整份清掉（那是 clear 的语义）。
 	postJSON(t, srv.URL+"/phone/loot", `{"action":"add","name":"布带"}`)
 	postJSON(t, srv.URL+"/phone/loot", `{"action":"del"}`)
-	if loot := loadPhoneLoot(); len(loot.Items) != 1 {
+	if loot := phone.LoadLoot(); len(loot.Items) != 1 {
 		t.Fatalf("del 不带 id/name 时不该删任何东西，实际 %+v", loot.Items)
 	}
 }
@@ -624,17 +629,17 @@ func TestPhoneBoardCacheInvalidatedByHideoutLevels(t *testing.T) {
 	if phoneBoardCacheHit("", time.Now()) {
 		t.Fatal("POST /hideout-levels 写盘成功后 board 缓存必须作废（这是漏网的写路径之一）")
 	}
-	// 顺手证明真的写进了临时目录，而不是被 beforeEach 吞掉。
+	// 顺手证明真的写进了临时目录，而不是被别的东西吞掉。
 	if _, err := os.Stat(filepath.Join(dir, "hideout-levels.json")); err != nil {
 		t.Fatalf("藏身处等级没写到临时目录：%v", err)
 	}
-	if levels := loadHideoutLevels(); levels["武器架"] != 2 {
+	if levels := quest.LoadHideoutLevels(); levels["武器架"] != 2 {
 		t.Fatalf("藏身处等级没生效：%v", levels)
 	}
 }
 
 // TestPhoneBoardCacheInvalidatedByManualMap：桌面端手动选图之后，
-// 手机面板的「本局」要跟着换（buildPhoneBoard 读 pickedMap）。
+// 手机面板的「本局」要跟着换（BuildBoard 读 PickedMap）。
 func TestPhoneBoardCacheInvalidatedByManualMap(t *testing.T) {
 	srv, _ := boardTestServer(t)
 	// 手动选图是包级状态（现在收在 mapstate.DefaultManager 里）：用完还原，别影响别的用例。
@@ -651,8 +656,8 @@ func TestPhoneBoardCacheInvalidatedByManualMap(t *testing.T) {
 	if phoneBoardCacheHit("", time.Now()) {
 		t.Fatal("POST /manual-map 成功后 board 缓存必须作废（否则手机上要等最多 3 秒才换图）")
 	}
-	if got := pickedMap(""); got != "bigmap" {
-		t.Fatalf("手动选图没生效：pickedMap = %q", got)
+	if got := mapstate.DefaultManager.PickedMap(""); got != "bigmap" {
+		t.Fatalf("手动选图没生效：PickedMap = %q", got)
 	}
 }
 
@@ -664,21 +669,22 @@ func TestInvalidateDataCachesClearsEverything(t *testing.T) {
 
 	// 建一份「已经扫过」的攻略图清单：里面这件文件在临时目录里并不存在，
 	// 只要缓存被清掉，再查必然变成 false。
-	// 迁移说明（T10）：清单缓存已随 phone_board.go 迁进 internal/phone，用例只能经
-	// phone_bridge.go 的两个薄口子预置 / 读取（等价于原来那三行直接摸包级变量）。
-	seedPhoneGuideImgCache(map[string]bool{"存在的图.png": true})
-	if !phoneGuideImgExists("存在的图.png") {
+	phone.SetGuideImageCacheForTest(map[string]bool{"存在的图.png": true})
+	if !phone.GuideImageExists("存在的图.png") {
 		t.Fatal("前置条件：刚塞进去的名字应该命中")
 	}
 
 	seedPhoneBoardCache(t, "", "旧数据", time.Now())
 
-	invalidateDataCaches()
+	// updater.InvalidateDataCaches 是「数据变了，进程内的缓存全部作废」的唯一入口，
+	// 它经 SetOnDataUpdated 注入的钩子（本包 TestMain 里注册的是 NotifyDataUpdated）
+	// 调到本包的两个 dataHooks —— 所以这里直接走同一条链，别在用例里手抄一遍。
+	updater.InvalidateDataCaches()
 
 	if phoneBoardCacheHit("", time.Now()) {
-		t.Fatal("invalidateDataCaches 之后 board 缓存必须作废")
+		t.Fatal("数据失效之后 board 缓存必须作废")
 	}
-	if phoneGuideImgExists("存在的图.png") {
-		t.Fatalf("invalidateDataCaches 之后攻略图清单必须重扫（临时目录 %s 里没有这张图）", dir)
+	if phone.GuideImageExists("存在的图.png") {
+		t.Fatalf("数据失效之后攻略图清单必须重扫（临时目录 %s 里没有这张图）", dir)
 	}
 }
