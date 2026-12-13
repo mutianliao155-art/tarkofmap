@@ -1,11 +1,11 @@
 //go:build windows
 
-package main
+package peek
 
-// 鼠标取价的第二步：从局部截图的 OCR 行里挑出「鼠标旁边那一件」。
+// match.go —— 鼠标取价的第二步：从局部截图的 OCR 行里挑出「鼠标旁边那一件」（L2）。
 //
 // 中心优先是这条路和「手机抓一张」唯一的区别：
-//   - phoneMatchRows 面对的是一整张装备界面，物品清单越全越好；
+//   - 手机那条面对的是整张装备界面，物品清单越全越好；
 //   - 取价面对的是「鼠标指着哪个格子」，必须按**离光标有多近**来选。
 //
 // 于是排序判据改成 rank = dist - score*0.3（越小越优先）：
@@ -15,9 +15,13 @@ package main
 // 0.3 的权重刚好让「光标旁 0.03 处认残的」压过「0.30 处认全的」，又不会让
 // 光标旁随便一个噪声行抢走明显正确的那件。
 //
-// 距离超过 peekMaxDistance(0.36) 的行直接丢弃：那不是「鼠标旁的东西」，
+// 距离超过 MaxDistance(0.36) 的行直接丢弃：那不是「鼠标旁的东西」，
 // 而是画面边缘的另一件物品。0.36 归一化后约等于 520 宽图里 187px、360 高图里 130px
 // 的偏移 —— 覆盖鼠标所在的格子上下各一格，不再多。
+//
+// 名字匹配本身不在这里重造：全部复用 internal/catalog（NormName / BestMatch /
+// SlotLabelOf / LabelSegments），本包只做选址。造第二套匹配的下场是两处对同一件物品
+// 给出不同名字。
 
 import (
 	"image"
@@ -25,26 +29,29 @@ import (
 	"os"
 	"time"
 	"unsafe"
+
+	"tarkovmap/internal/catalog"
+	"tarkovmap/internal/ocr"
 )
 
 const (
-	// peekMaxDistance 是「算鼠标旁边」的归一化距离上限，超了就当画面边缘的无关物品。
-	peekMaxDistance = 0.36
-	// peekScoreWeight 是名字匹配得分在 rank 里的权重（见文件头说明）。
-	peekScoreWeight = 0.3
-	// peekOCRTimeout 是一次取价给 OCR 的总预算。取价要快：用户按完热键眼睛还盯着屏幕，
+	// MaxDistance 是「算鼠标旁边」的归一化距离上限，超了就当画面边缘的无关物品。
+	MaxDistance = 0.36
+	// scoreWeight 是名字匹配得分在 rank 里的权重（见文件头说明）。
+	scoreWeight = 0.3
+	// OCRTimeout 是一次取价给 OCR 的总预算。取价要快：用户按完热键眼睛还盯着屏幕，
 	// 超过两秒就开始怀疑是不是没生效。所以比手机抓图的 25s 短得多。
-	peekOCRTimeout = 15 * time.Second
+	OCRTimeout = 15 * time.Second
 )
 
-// peekResult 是一次取价的结果，直接序列化成 /peek 的 JSON 回包。
+// Result 是一次取价的结果，直接序列化成 /peek 的 JSON 回包。
 //
 // Err 非空时其余字段没有意义（Item 为 nil）：前端只显示 Err。
-type peekResult struct {
-	Item  *phoneItemInfo `json:"item,omitempty"`
-	Flea  int64          `json:"flea"`
-	Avg24 int64          `json:"avg24"`
-	Base  int64          `json:"base"`
+type Result struct {
+	Item  *catalog.ItemInfo `json:"item,omitempty"`
+	Flea  int64             `json:"flea"`
+	Avg24 int64             `json:"avg24"`
+	Base  int64             `json:"base"`
 	// Text 是认出来的那一行原文，给用户核「我认的是这几个字」。
 	Text string `json:"text,omitempty"`
 	// Lines 是这次 OCR 一共拿到多少行；Ms 是整次取价耗时（含抓图 + OCR）。
@@ -53,62 +60,61 @@ type peekResult struct {
 	Err   string `json:"error,omitempty"`
 }
 
-// peekCandidate 是排序用的中间结构：一行（或一个标签段）算出来的候选。
-type peekCandidate struct {
-	info  *phoneItemInfo
+// candidate 是排序用的中间结构：一行（或一个标签段）算出来的候选。
+type candidate struct {
+	info  *catalog.ItemInfo
 	text  string
 	dist  float64
 	score float64
 }
 
-// peekMatchRows 从一批 OCR 行里挑出鼠标旁边最可能是「当前指着的东西」的那件，
+// MatchRows 从一批 OCR 行里挑出鼠标旁边最可能是「当前指着的东西」的那件，
 // 同时返回它对应的那行原文。
 //
-// 复用 phone_snap.go 已有的全部匹配能力（loadPhoneItems / normPhoneName /
-// phoneLabelSegments / bestPhoneMatch / phoneSlotLabelOf），这里**只做选址**，
-// 不再造第二套名字匹配 —— 造第二套的下场是两处对同一件物品给出不同名字。
+// 复用 internal/catalog 的全部匹配能力（loadItems / NormName / LabelSegments /
+// BestMatch / SlotLabelOf），这里**只做选址**。
 //
 // imgW / imgH 是截图的像素尺寸，curX / curY 是光标在那张图里的坐标（同单位）。
-func peekMatchRows(rows []ocrRow, imgW, imgH, curX, curY float64) (*phoneItemInfo, string) {
-	idx := loadPhoneItems()
+func MatchRows(rows []ocr.Row, imgW, imgH, curX, curY float64) (*catalog.ItemInfo, string) {
+	idx := loadItems()
 	if idx == nil {
 		return nil, ""
 	}
-	initPhoneSlotLabels()
+	catalog.InitSlotLabels()
 	// 除零必须先挡住：拿 0 当除数会让每个 dist 都是 NaN，而 NaN 参与比较恒为 false，
 	// 表现是「所有行都被丢掉」，且不报错。
 	if imgW <= 0 || imgH <= 0 {
 		return nil, ""
 	}
 
-	var best *peekCandidate
+	var best *candidate
 	consider := func(text string, cx, cy float64) {
-		norm := normPhoneName(text)
-		if runeLen(norm) < 2 || phoneDigitsOnly(norm) {
+		norm := catalog.NormName(text)
+		if runeLen(norm) < 2 || catalog.DigitsOnly(norm) {
 			return
 		}
-		// 槽位标签（「战术胸挂」「背包」）不是物品，phoneMatchRows 同样跳过它们。
+		// 槽位标签（「战术胸挂」「背包」）不是物品，手机那条链路同样跳过它们。
 		// 取价时尤其重要：光标常常停在某个槽位名上，那行字的距离分最高，
 		// 不挡掉就会把「战术胸挂」当物品报出去。
-		if phoneSlotLabelOf(text) != "" {
+		if catalog.SlotLabelOf(text) != "" {
 			return
 		}
 		dist := math.Hypot((cx-curX)/imgW, (cy-curY)/imgH)
-		if dist > peekMaxDistance {
+		if dist > MaxDistance {
 			return
 		}
-		info := bestPhoneMatch(idx, norm)
+		info := catalog.BestMatch(idx, norm)
 		if info == nil {
 			return
 		}
-		score := peekNameScore(norm, info)
+		score := nameScore(norm, info)
 		// 严格小于才替换：同分时保留**先到的那一条**（按 OCR 行的原始顺序），
 		// 这就是「同分按确定性顺序」——否则光标左右各一件同价物品时，
 		// 同一处按两次会换一个结果。
-		if best != nil && peekRank(score, dist) >= peekRank(best.score, best.dist) {
+		if best != nil && rank(score, dist) >= rank(best.score, best.dist) {
 			return
 		}
-		best = &peekCandidate{info: info, text: text, dist: dist, score: score}
+		best = &candidate{info: info, text: text, dist: dist, score: score}
 	}
 
 	for _, row := range rows {
@@ -118,7 +124,7 @@ func peekMatchRows(rows []ocrRow, imgW, imgH, curX, curY float64) (*phoneItemInf
 		// 同一行里并排画着两个标签时（「绳索 | 螺钉」），整行原文在库里必然对不上。
 		// 拆开逐段试；段的位置用整行中心近似 —— 词框相对行框只偏几个像素，
 		// 而距离上限是 0.36，这点误差不影响选址判断。
-		segs := phoneLabelSegments(row)
+		segs := catalog.LabelSegments(row)
 		if len(segs) < 2 {
 			continue
 		}
@@ -132,18 +138,18 @@ func peekMatchRows(rows []ocrRow, imgW, imgH, curX, curY float64) (*phoneItemInf
 	return best.info, best.text
 }
 
-// peekNameScore 算「这一行名字和认出来的物品有多贴合」，0~1。
+// nameScore 算「这一行名字和认出来的物品有多贴合」，0~1。
 //
-// 按 bestPhoneMatch 的命中路径分两档，而不是再算一次编辑距离：
+// 按 BestMatch 的命中路径分两档，而不是再算一次编辑距离：
 //   - 归一化名正好是库里的某个名字（全名或简称）→ 1.0，最可信；
 //   - 只是库名的一段（OCR 读残、或物品名在格子里被截短）→ 0.4 + 0.45×字数比，
 //     读得越少越不可信。
-func peekNameScore(norm string, info *phoneItemInfo) float64 {
+func nameScore(norm string, info *catalog.ItemInfo) float64 {
 	if info == nil {
 		return 0
 	}
 	longest := 0
-	for _, cand := range info.norms() {
+	for _, cand := range info.Norms() {
 		if cand.Text == "" {
 			continue
 		}
@@ -161,87 +167,87 @@ func peekNameScore(norm string, info *phoneItemInfo) float64 {
 	if ratio > 1 {
 		ratio = 1
 	}
-	// 0.4 是地板：能走到 bestPhoneMatch 的命中都是库里确实存在的名字，
+	// 0.4 是地板：能走到 BestMatch 的命中都是库里确实存在的名字，
 	// 再低就会输给一个距离更近的纯噪声行。
 	return 0.4 + 0.45*ratio
 }
 
-// peekRank 是排序键：越小越优先。score 越高、dist 越小，rank 越小。
-func peekRank(score, dist float64) float64 {
-	return dist - score*peekScoreWeight
+// rank 是排序键：越小越优先。score 越高、dist 越小，rank 越小。
+func rank(score, dist float64) float64 {
+	return dist - score*scoreWeight
 }
 
-// peekAtCursor 是整条链路：抓图 → OCR → 选件 → 清理临时文件。
-// 只有 HTTP 版 /peek 用它（不弹浮层）；热键版见 peekInteractive。
+// AtCursor 是整条链路：抓图 → OCR → 选件 → 清理临时文件。
+// 只有 HTTP 版 /peek 用它（不弹浮层）；热键版见 Interactive。
 //
-// 临时 PNG 一律 defer os.Remove：peekTempDir() 落在程序目录（火绒只让写那里），
+// 临时 PNG 一律 defer os.Remove：TempDir() 落在程序目录（火绒只让写那里），
 // 每次取价留一张 520×360 的图，一天下来能把程序目录堆满。
-func peekAtCursor() peekResult {
+func AtCursor() Result {
 	start := time.Now()
-	dir := peekTempDir()
+	dir := TempDir()
 	// 上次被强杀留下的孤儿先清掉，避免一天下来几百张。
-	peekCleanupStale(dir)
+	cleanupStale(dir)
 
-	done := func(res peekResult) peekResult {
+	done := func(res Result) Result {
 		res.Ms = time.Since(start).Milliseconds()
 		return res
 	}
 
-	pngPath, relX, relY, err := captureAroundCursor(peekCaptureW, peekCaptureH)
+	pngPath, relX, relY, err := captureAroundCursor(CaptureW, CaptureH)
 	if err != nil {
-		return done(peekResult{Err: err.Error()})
+		return done(Result{Err: err.Error()})
 	}
 	defer os.Remove(pngPath)
 
-	res := peekRecognize(pngPath, relX, relY)
+	res := recognize(pngPath, relX, relY)
 	return done(res)
 }
 
-// peekInteractive 是热键那条链路：收起旧浮层 → 抓屏 → **立刻**亮「识别中…」→
+// Interactive 是热键那条链路：收起旧浮层 → 抓屏 → **立刻**亮「识别中…」→
 // OCR 与匹配 → 换成结果卡。返回值同时给调用方打日志用。
 //
 // 三处顺序都是必需的，不能挪：
-//  1. hidePeekCard 必须在抓屏之前 —— 上一次的卡片还挂在屏幕上的话，
+//  1. hideCard 必须在抓屏之前 —— 上一次的卡片还挂在屏幕上的话，
 //     BitBlt(CAPTUREBLT) 会把「跳蚤 12,000」这些字一起抓进图里，
 //     OCR 认到的就不是游戏里的物品名了。它还顺手等了一帧合成时间。
-//  2. showPeekLoading 必须在抓屏**之后** —— 同一条理由，只是方向相反：
+//  2. showLoading 必须在抓屏**之后** —— 同一条理由，只是方向相反：
 //     卡片一出现就也不能进图。这两条挤出的时间窗就是「抓完屏的那一瞬间」。
-//  3. showPeekResult 在识别之后无条件调用（失败也调）：用户按完热键眼睛还盯着准星，
+//  3. showResult 在识别之后无条件调用（失败也调）：用户按完热键眼睛还盯着准星，
 //     没有卡片就分不清「没认出来」和「热键没生效」。
-func peekInteractive() peekResult {
+func Interactive() Result {
 	start := time.Now()
-	dir := peekTempDir()
-	peekCleanupStale(dir)
+	dir := TempDir()
+	cleanupStale(dir)
 
 	// 光标位置要在抓屏前取一次：它决定卡片贴哪儿，也决定 loading 卡片贴哪儿。
-	cx, cy, haveCursor := peekCursorPos()
+	cx, cy, haveCursor := cursorPos()
 	if !haveCursor {
 		cx, cy = 0, 0
 	}
 
-	hidePeekCard()
+	hideCard()
 
-	done := func(res peekResult) peekResult {
+	done := func(res Result) Result {
 		res.Ms = time.Since(start).Milliseconds()
-		showPeekResult(cx, cy, res)
+		showResult(cx, cy, res)
 		return res
 	}
 
-	pngPath, relX, relY, err := captureAroundCursor(peekCaptureW, peekCaptureH)
+	pngPath, relX, relY, err := captureAroundCursor(CaptureW, CaptureH)
 	if err != nil {
-		return done(peekResult{Err: err.Error()})
+		return done(Result{Err: err.Error()})
 	}
 	defer os.Remove(pngPath)
 
 	// 屏幕已经抓完，浮层现在出现不会污染这张图。
-	showPeekLoading(cx, cy)
+	showLoading(cx, cy)
 
-	res := peekRecognize(pngPath, relX, relY)
+	res := recognize(pngPath, relX, relY)
 	return done(res)
 }
 
-// peekCursorPos 取光标在虚拟桌面里的坐标。取不到返回 ok=false（卡片落在主屏左上角）。
-func peekCursorPos() (int, int, bool) {
+// cursorPos 取光标在虚拟桌面里的坐标。取不到返回 ok=false（卡片落在主屏左上角）。
+func cursorPos() (int, int, bool) {
 	var pt winPoint
 	if ok, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt))); ok == 0 {
 		return 0, 0, false
@@ -249,28 +255,30 @@ func peekCursorPos() (int, int, bool) {
 	return int(pt.X), int(pt.Y), true
 }
 
-// peekRecognize 在已经落盘的局部截图上跑 OCR 与选件。
+// recognize 在已经落盘的局部截图上跑 OCR 与选件。
 // pngPath 的生命周期由调用方负责（两个入口都是 defer os.Remove）。
 //
 // relX / relY 是光标在这张图里的相对位置（0~1），由 captureAroundCursor 给出。
-func peekRecognize(pngPath string, relX, relY float64) peekResult {
-	rows, err := ocrRowsMulti(pngPath, peekOCRTimeout)
+func recognize(pngPath string, relX, relY float64) Result {
+	rows, err := ocr.RowsMulti(pngPath, OCRTimeout, func(s string) int {
+		return runeLen(catalog.NormName(s))
+	})
 	if err != nil {
-		return peekResult{Err: "OCR 失败：" + err.Error()}
+		return Result{Err: "OCR 失败：" + err.Error()}
 	}
-	res := peekResult{Lines: len(rows)}
+	res := Result{Lines: len(rows)}
 	if len(rows) == 0 {
 		res.Err = "鼠标旁边没认出字：把准星移到物品名字上再按一次"
 		return res
 	}
 
-	// 截图真实尺寸要在读图时拿 —— 贴边夹取后实际宽高比 peekCaptureW/H 小，
+	// 截图真实尺寸要在读图时拿 —— 贴边夹取后实际宽高比 CaptureW/H 小，
 	// 用常量算相对坐标会让光标位置整体偏移。
-	imgW, imgH := peekImageSize(pngPath)
+	imgW, imgH := imageSize(pngPath)
 	if imgW <= 0 || imgH <= 0 {
-		imgW, imgH = peekCaptureW, peekCaptureH
+		imgW, imgH = CaptureW, CaptureH
 	}
-	info, text := peekMatchRows(rows, float64(imgW), float64(imgH), relX*float64(imgW), relY*float64(imgH))
+	info, text := MatchRows(rows, float64(imgW), float64(imgH), relX*float64(imgW), relY*float64(imgH))
 	if info == nil {
 		res.Err = "鼠标旁边没认出可识别的物品"
 		return res
@@ -279,9 +287,9 @@ func peekRecognize(pngPath string, relX, relY float64) peekResult {
 	return res
 }
 
-// peekImageSize 读 PNG 头拿宽高（DecodeConfig 只解头，不解整张位图）。
+// imageSize 读 PNG 头拿宽高（DecodeConfig 只解头，不解整张位图）。
 // 读失败返回 0,0，调用方退回常量尺寸。
-func peekImageSize(path string) (int, int) {
+func imageSize(path string) (int, int) {
 	f, err := os.Open(path)
 	if err != nil {
 		return 0, 0

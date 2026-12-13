@@ -171,7 +171,7 @@ func TestTaskNeedReverseIndexMatchesByTask(t *testing.T) {
 func TestPhoneJudgeCtxMatchesPhoneJudge(t *testing.T) {
 	tf, state := phoneJudgeFixture(t)
 	idx := loadPhoneItems()
-	if idx == nil || idx.byID[fixtureEagle] == nil {
+	if idx == nil || idx.ByID[fixtureEagle] == nil {
 		t.Fatal("前置条件：测试用的物品没进物品库")
 	}
 

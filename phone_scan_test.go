@@ -89,7 +89,7 @@ func TestPhoneScanRealShot(t *testing.T) {
 		seen[name] = true
 		tag := ""
 		if idxs != nil {
-			if info := idxs.byID[first.ids[i]]; info != nil {
+			if info := idxs.ByID[first.ids[i]]; info != nil {
 				tag = fmt.Sprintf(" 价 %d", info.Price)
 			}
 		}

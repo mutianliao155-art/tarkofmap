@@ -33,7 +33,7 @@ func optJudgeCtx() *phoneJudgeCtx {
 			"pending": {"opt-item": {ID: "opt-item", Count: 1, FIR: true}},
 			"active":  {"opt-item": {ID: "opt-item", Count: 2}},
 		},
-		items: &phoneItemIndex{byID: map[string]*phoneItemInfo{"opt-item": info}},
+		items: &phoneItemIndex{ByID: map[string]*phoneItemInfo{"opt-item": info}},
 	}
 }
 
@@ -184,13 +184,13 @@ func TestPhoneFindHitsRelevanceOrdering(t *testing.T) {
 		return &phoneItemInfo{ID: id, Name: name, Norm: norm, NormLen: utf8.RuneCountInString(norm)}
 	}
 	idx := &phoneItemIndex{
-		byID: map[string]*phoneItemInfo{
+		ByID: map[string]*phoneItemInfo{
 			"contains": alias("contains", "超级 Eagle 包"),
 			"prefix":   alias("prefix", "Eagle 弹药"),
 			"exact":    alias("exact", "Eagle"),
 		},
 		// 模拟建库后的顺序：别名长的在前（contains > prefix > exact）。
-		sorted: []*phoneItemInfo{
+		Sorted: []*phoneItemInfo{
 			alias("contains", "超级 Eagle 包"),
 			alias("prefix", "Eagle 弹药"),
 			alias("exact", "Eagle"),
@@ -222,7 +222,7 @@ func slowItemInDesc(idx *phoneItemIndex, desc string) *phoneItemInfo {
 	if runeLen(nd) < 3 {
 		return nil
 	}
-	for _, it := range idx.sorted {
+	for _, it := range idx.Sorted {
 		nn := it.Norm
 		if it.NormLen < 3 {
 			continue
@@ -234,7 +234,7 @@ func slowItemInDesc(idx *phoneItemIndex, desc string) *phoneItemInfo {
 			continue
 		}
 		if strings.Contains(nd, nn) {
-			if full, ok := idx.byID[it.ID]; ok {
+			if full, ok := idx.ByID[it.ID]; ok {
 				return full
 			}
 			return it
@@ -251,8 +251,8 @@ func TestPhoneItemInDescPrefilterMatchesFullScan(t *testing.T) {
 		t.Fatal("拿不到内置 items.json")
 	}
 	idx, ok := buildPhoneItems(raw)
-	if !ok || len(idx.sorted) < 1000 {
-		t.Fatalf("内置 items.json 建库失败：ok=%v sorted=%d", ok, len(idx.sorted))
+	if !ok || len(idx.Sorted) < 1000 {
+		t.Fatalf("内置 items.json 建库失败：ok=%v sorted=%d", ok, len(idx.Sorted))
 	}
 	descs := []string{
 		"在森林找到并获取第一个单轴光纤陀螺仪",
@@ -264,8 +264,8 @@ func TestPhoneItemInDescPrefilterMatchesFullScan(t *testing.T) {
 		"取得物品：青铜怀表",
 	}
 	// 再加一批用真实别名拼出来的句子（分配 step 采样，覆盖长名/短名/英文名）。
-	for i := 0; i < len(idx.sorted); i += 173 {
-		descs = append(descs, "在海关找到并获取"+idx.sorted[i].Name)
+	for i := 0; i < len(idx.Sorted); i += 173 {
+		descs = append(descs, "在海关找到并获取"+idx.Sorted[i].Name)
 	}
 	diff := 0
 	for _, d := range descs {
@@ -334,7 +334,7 @@ func TestPhoneValueRankingCached(t *testing.T) {
 	key := it("k1", "宿舍钥匙", "钥匙", 1, 900000, true)
 	cheap := it("c1", "便宜货", "杂项", 1, 1000, true)
 	unpickable := it("u1", "鲨鱼匕首", "近战武器", 1, 900000, false)
-	idx := &phoneItemIndex{byID: map[string]*phoneItemInfo{
+	idx := &phoneItemIndex{ByID: map[string]*phoneItemInfo{
 		"v1": v1, "v2": v2, "m1": melee, "k1": key, "c1": cheap, "u1": unpickable,
 	}}
 	rank := phoneValueRanking(idx)

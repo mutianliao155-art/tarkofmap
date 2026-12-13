@@ -559,9 +559,9 @@ var (
 	phoneNoiseSet  map[string]bool
 )
 
-// phoneDescIndex 是 phoneItemInDesc 的预筛表：别名前两个字 → idx.sorted 下标。
+// phoneDescIndex 是 phoneItemInDesc 的预筛表：别名前两个字 → idx.Sorted 下标。
 //
-// 为什么需要它：idx.sorted 有 1.5 万条别名，一条任务目标就要把 1.5 万个字符串各扫一遍
+// 为什么需要它：idx.Sorted 有 1.5 万条别名，一条任务目标就要把 1.5 万个字符串各扫一遍
 // strings.Contains（每条目标都扫，一屏几十条就是几十万次）。而「某个别名是不是描述的子串」
 // 有一个便宜的必要条件：**别名的前两个字符必然在描述里相邻出现**（子串的头部当然也在原文里）。
 // 于是按「别名前两字」建倒排表，查的时候把描述的所有相邻两字取出来合并，候选就只剩几百条，
@@ -584,8 +584,8 @@ func phoneDescIndexFor(idx *phoneItemIndex) *phoneDescIndex {
 	if cur := phoneDescIndexStore.cur; cur != nil && cur.idx == idx {
 		return cur
 	}
-	head := make(map[[2]rune][]int32, len(idx.sorted)/4)
-	for i, it := range idx.sorted {
+	head := make(map[[2]rune][]int32, len(idx.Sorted)/4)
+	for i, it := range idx.Sorted {
 		var key [2]rune
 		n := 0
 		for _, r := range it.Norm {
@@ -605,7 +605,7 @@ func phoneDescIndexFor(idx *phoneItemIndex) *phoneDescIndex {
 	return cur
 }
 
-// phoneDescCandidateIdx 返回可能与 nd 匹配的 idx.sorted 下标（升序，即原扫描顺序）。
+// phoneDescCandidateIdx 返回可能与 nd 匹配的 idx.Sorted 下标（升序，即原扫描顺序）。
 // 必要条件：命中项是 nd 的子串 → 它的前两字必是 nd 的某个相邻两字 → 一定在候选里。
 func phoneDescCandidateIdx(idx *phoneItemIndex, nd string) []int32 {
 	cur := phoneDescIndexFor(idx)
@@ -643,7 +643,7 @@ func phoneItemInDescIdx(idx *phoneItemIndex, desc string) *phoneItemInfo {
 	}
 	// 先过预筛表把不可能命中的别名挡掉，再按原顺序对候选做真正的字符串比对。
 	for _, i := range phoneDescCandidateIdx(idx, nd) {
-		it := idx.sorted[i]
+		it := idx.Sorted[i]
 		// 归一化名建库时算好了（it.Norm / it.NormLen），这里不再对全库现算。
 		nn := it.Norm
 		if it.NormLen < 3 {
@@ -660,7 +660,7 @@ func phoneItemInDescIdx(idx *phoneItemIndex, desc string) *phoneItemInfo {
 		}
 		if strings.Contains(nd, nn) {
 			// sorted 里同时存了 n/e/s 三种别名，命中别名要换回官方名（「摄像头」→「WIFI摄像头」）
-			if full, ok := idx.byID[it.ID]; ok {
+			if full, ok := idx.ByID[it.ID]; ok {
 				return full
 			}
 			return it
@@ -679,8 +679,8 @@ func phoneItemByName(name string) *phoneItemInfo {
 	if runeLen(nn) < 2 {
 		return nil
 	}
-	if it, ok := idx.exact[nn]; ok {
-		if full, ok2 := idx.byID[it.ID]; ok2 {
+	if it, ok := idx.Exact[nn]; ok {
+		if full, ok2 := idx.ByID[it.ID]; ok2 {
 			return full
 		}
 		return it
@@ -689,7 +689,7 @@ func phoneItemByName(name string) *phoneItemInfo {
 	if runeLen(nn) < 3 {
 		return nil
 	}
-	for _, it := range idx.sorted {
+	for _, it := range idx.Sorted {
 		lib := it.Norm
 		if it.NormLen < runeLen(nn) {
 			break
@@ -698,7 +698,7 @@ func phoneItemByName(name string) *phoneItemInfo {
 			continue
 		}
 		if strings.Contains(lib, nn) {
-			if full, ok := idx.byID[it.ID]; ok {
+			if full, ok := idx.ByID[it.ID]; ok {
 				return full
 			}
 			return it

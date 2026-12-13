@@ -335,10 +335,10 @@ func TestPhoneBestMatchUsesPrecomputedLen(t *testing.T) {
 	a := &phoneItemInfo{ID: "a", Name: "甲"}
 	b := &phoneItemInfo{ID: "b", Name: "乙"}
 	idx := &phoneItemIndex{
-		byID:    map[string]*phoneItemInfo{"a": a, "b": b},
-		exact:   map[string]*phoneItemInfo{},
-		aliases: map[string][]string{},
-		sorted: []*phoneItemInfo{
+		ByID:    map[string]*phoneItemInfo{"a": a, "b": b},
+		Exact:   map[string]*phoneItemInfo{},
+		Aliases: map[string][]string{},
+		Sorted: []*phoneItemInfo{
 			// Short 4 字，但预计算长度 6。
 			{ID: "a", Short: "abcd", NormLen: 6},
 			// Short 6 字，但预计算长度 4。

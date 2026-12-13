@@ -3,6 +3,8 @@ package main
 import (
 	"testing"
 	"unicode/utf8"
+
+	"tarkovmap/internal/catalog"
 )
 
 // 这组测试锁的是 P1-A4 的「预计算」那一半：
@@ -11,6 +13,12 @@ import (
 //
 // 只要这四组字段和「现算」逐件一致，那些函数的语义就和改造前一模一样；
 // 一旦哪天改了 normPhoneName 却忘了同步建库，这里会立刻红，而不是等某张截图认错物品。
+//
+// 物品索引本体已迁进 internal/catalog（catalog.ItemInfo / catalog.BuildItems），
+// 但这条用例刻意仍留在根目录：它验证的正是「根包读到的字段与根包的 normPhoneName 一致」，
+// 也就是桥接别名 type phoneItemInfo = catalog.ItemInfo 没有丢掉任何东西。
+//
+// TestPhoneItemNormsWeirdNames 已随索引本体迁进 internal/catalog/items_test.go。
 
 // TestPhoneItemNormsPrecomputed 用**内置的完整 items.json**（走 embed 兜底，不读根目录的真实文件）
 // 逐件对账：预计算值必须等于现算值，且字数必须是按 rune 数的。
@@ -20,16 +28,16 @@ func TestPhoneItemNormsPrecomputed(t *testing.T) {
 	if len(raw) == 0 {
 		t.Fatal("拿不到内置 items.json")
 	}
-	idx, ok := buildPhoneItems(raw)
+	idx, ok := catalog.BuildItems(raw)
 	if !ok {
 		t.Fatal("内置 items.json 解析失败")
 	}
-	if len(idx.byID) < 1000 || len(idx.sorted) < 1000 {
-		t.Fatalf("前置条件：库里应该有上千件物品，实际 byID=%d sorted=%d", len(idx.byID), len(idx.sorted))
+	if len(idx.ByID) < 1000 || len(idx.Sorted) < 1000 {
+		t.Fatalf("前置条件：库里应该有上千件物品，实际 byID=%d sorted=%d", len(idx.ByID), len(idx.Sorted))
 	}
 
 	differs := 0
-	check := func(label string, info *phoneItemInfo) {
+	check := func(label string, info *catalog.ItemInfo) {
 		t.Helper()
 		wantName := normPhoneName(info.Name)
 		wantShort := normPhoneName(info.Short)
@@ -45,10 +53,10 @@ func TestPhoneItemNormsPrecomputed(t *testing.T) {
 			differs++
 		}
 	}
-	for id, info := range idx.byID {
+	for id, info := range idx.ByID {
 		check("byID["+id+"]", info)
 	}
-	for _, info := range idx.sorted {
+	for _, info := range idx.Sorted {
 		check("sorted["+info.ID+"]", info)
 	}
 	// 归一化必须真的动过刀：全库里有大量名字带空格/连字符/大写，
@@ -56,49 +64,5 @@ func TestPhoneItemNormsPrecomputed(t *testing.T) {
 	if differs < 100 {
 		t.Fatalf("只有 %d 件物品的归一化名与原名不同，看着像没做归一化", differs)
 	}
-	t.Logf("物品 %d 件 / 别名 %d 条，其中 %d 件的归一化名与原名不同", len(idx.byID), len(idx.sorted), differs)
-}
-
-// TestPhoneItemNormsWeirdNames 专挑归一化会改字的几种写法：空格、全角数字、
-// 被 OCR 认成汉字「一」的连字符、点号。
-func TestPhoneItemNormsWeirdNames(t *testing.T) {
-	raw := []byte(`{"items":{
-		"a1":{"n":"车 载 急 救 包","s":"急救包"},
-		"a2":{"n":"PR-MK2突击型","s":""},
-		"a3":{"n":"车载急救包 ２","s":"·"},
-		"a4":{"n":"SanDisk Extreme PRO","e":"SSD"}
-	}}`)
-	idx, ok := buildPhoneItems(raw)
-	if !ok {
-		t.Fatal("合成 items.json 解析失败")
-	}
-	cases := map[string]string{
-		"a1": "车载急救包",    // 空格全去掉
-		"a2": "prmk2突击型", // 大写降下来、连字符去掉
-		"a3": "车载急救包2",   // 全角 ２ 折成半角 2
-	}
-	for id, want := range cases {
-		info := idx.byID[id]
-		if info == nil {
-			t.Fatalf("合成数据里缺 %s", id)
-		}
-		if info.Norm != want {
-			t.Fatalf("%s 的归一化名应该是 %q，实际 %q", id, want, info.Norm)
-		}
-		if info.NormLen != utf8.RuneCountInString(want) {
-			t.Fatalf("%s 的字数不对：%d vs %d", id, info.NormLen, utf8.RuneCountInString(want))
-		}
-	}
-	if got := idx.byID["a4"].Norm; got != "sandiskextremepro" {
-		t.Fatalf("英文名归一化不对：%q", got)
-	}
-	// 别名条目也必须有 Norm：phoneItemInDesc / phoneFindItems 遍历的就是这张表。
-	for _, info := range idx.sorted {
-		if info.Norm == "" {
-			t.Fatalf("别名条目 %s/%q 没有 Norm", info.ID, info.Name)
-		}
-		if info.NormLen != utf8.RuneCountInString(info.Norm) {
-			t.Fatalf("别名条目 %s 的字数不对：%d", info.ID, info.NormLen)
-		}
-	}
+	t.Logf("物品 %d 件 / 别名 %d 条，其中 %d 件的归一化名与原名不同", len(idx.ByID), len(idx.Sorted), differs)
 }

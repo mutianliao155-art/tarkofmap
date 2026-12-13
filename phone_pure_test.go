@@ -162,7 +162,7 @@ func pureJudgeCtx() *phoneJudgeCtx {
 			},
 		},
 		items: &phoneItemIndex{
-			byID: map[string]*phoneItemInfo{
+			ByID: map[string]*phoneItemInfo{
 				pureItemTask:  taskInfo,
 				pureItemFir:   info(pureItemFir, "必交品"),
 				pureItemPend:  info(pureItemPend, "未接物品"),
@@ -172,7 +172,7 @@ func pureJudgeCtx() *phoneJudgeCtx {
 				pureItemNone:  info(pureItemNone, "没人要的"),
 			},
 			// 只放一条无歧义别名，验证「id 查不到时按归一化名回退」。
-			exact: map[string]*phoneItemInfo{
+			Exact: map[string]*phoneItemInfo{
 				normPhoneName("任务物品"): taskInfo,
 			},
 		},

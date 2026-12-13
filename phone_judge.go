@@ -110,9 +110,9 @@ func phoneJudgeWithCtx(ctx *phoneJudgeCtx, id, name string) phoneLootRow {
 	if items == nil {
 		items = loadPhoneItems()
 	}
-	info := items.byID[id]
+	info := items.ByID[id]
 	if info == nil && name != "" {
-		info = items.exact[normPhoneName(name)]
+		info = items.Exact[normPhoneName(name)]
 		if info != nil {
 			row.ID = info.ID
 		}

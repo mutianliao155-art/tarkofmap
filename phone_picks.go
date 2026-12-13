@@ -125,7 +125,7 @@ func buildPhonePicks(mapID string, needSeen map[string]*phoneNeed) []phonePick {
 			limit = 20
 		}
 		for _, r := range rows[:limit] {
-			it := idx.byID[r.id]
+			it := idx.ByID[r.id]
 			if it == nil {
 				continue
 			}
@@ -230,7 +230,7 @@ func phoneValueRanking(idx *phoneItemIndex) *phoneValueRank {
 		return cur
 	}
 	var vals, melee []phoneValueItem
-	for _, it := range idx.byID {
+	for _, it := range idx.ByID {
 		if it.Slot <= 0 {
 			continue
 		}
@@ -284,7 +284,7 @@ func phoneValueRanking(idx *phoneItemIndex) *phoneValueRank {
 }
 
 // phoneFindHit 是搜索命中的一件候选：rank 越小越相关
-// （完全匹配 0 / 前缀匹配 1 / 仅包含 2），seq 是它在 idx.sorted 里首次出现的顺序。
+// （完全匹配 0 / 前缀匹配 1 / 仅包含 2），seq 是它在 idx.Sorted 里首次出现的顺序。
 // seq 保留「别名长名优先」的旧顺序，用来给同档候选定序。
 type phoneFindHit struct {
 	info *phoneItemInfo
@@ -294,7 +294,7 @@ type phoneFindHit struct {
 
 // phoneFindItems 搜索框：按名字找物品并直接给判决。
 //
-// 排序按相关性而不是别名长度：以前遍历 idx.sorted（按别名长度降序）边扫边收，
+// 排序按相关性而不是别名长度：以前遍历 idx.Sorted（按别名长度降序）边扫边收，
 // 搜「eagle」时「Eagle 弹药」可能排在一条名字更长、只是碰巧包含 eagle 的别名后面。
 // 现在把全部命中收齐，按 完全匹配 > 前缀匹配 > 包含匹配 排，同档再按旧顺序。
 func phoneFindItems(tf *tasksFile, state taskState, query string, limit int) []phoneLootRow {
@@ -323,12 +323,12 @@ func phoneFindItems(tf *tasksFile, state taskState, query string, limit int) []p
 func phoneFindHits(idx *phoneItemIndex, q string) []*phoneFindHit {
 	seen := map[string]*phoneFindHit{}
 	seq := 0
-	for _, cand := range idx.sorted {
+	for _, cand := range idx.Sorted {
 		cn := cand.Norm
 		if cn == "" || !strings.Contains(cn, q) {
 			continue
 		}
-		info := idx.byID[cand.ID]
+		info := idx.ByID[cand.ID]
 		if info == nil {
 			continue
 		}
