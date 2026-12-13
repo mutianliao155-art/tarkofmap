@@ -340,12 +340,9 @@ func saveShotCleanConfig(cfg shotCleanConfig) error {
 	return writeFileAtomic(shotCleanPath(), data)
 }
 
-// shotFile 是截图目录里的一个 PNG。
-type shotFile struct {
-	Name string
-	Mod  time.Time
-	Size int64
-}
+// shotFile 的定义已迁到 internal/mapstate（`type shotFile = mapstate.ShotFile`，
+// 见 mapstate_bridge.go 的类型别名）：autoshot.go、phone_snap.go、taskscan_all.go
+// 等所有调用 listShotFiles 的文件签名一个字都没动。
 
 func listShotFiles(dir string) ([]shotFile, error) {
 	entries, err := os.ReadDir(dir)

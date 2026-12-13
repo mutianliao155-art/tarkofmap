@@ -1,10 +1,9 @@
-package main
+package mapstate
 
 import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 )
@@ -16,8 +15,8 @@ func TestNormalizeSide(t *testing.T) {
 		"": "", "boss": "",
 	}
 	for in, want := range cases {
-		if got := normalizeSide(in); got != want {
-			t.Fatalf("normalizeSide(%q) = %q, want %q", in, got, want)
+		if got := NormalizeSide(in); got != want {
+			t.Fatalf("NormalizeSide(%q) = %q, want %q", in, got, want)
 		}
 	}
 }
@@ -31,12 +30,12 @@ func TestScanRaidSide(t *testing.T) {
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	got, err := scanRaid(path)
+	got, err := ScanRaid(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got.ID != "bigmap" || got.Side != "scav" {
-		t.Fatalf("scanRaid = {ID:%q Side:%q}, want {bigmap scav}", got.ID, got.Side)
+		t.Fatalf("ScanRaid = {ID:%q Side:%q}, want {bigmap scav}", got.ID, got.Side)
 	}
 }
 
@@ -49,7 +48,7 @@ func TestScanRaidSideFromMatching(t *testing.T) {
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	got, err := scanRaid(path)
+	got, err := ScanRaid(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -61,13 +60,7 @@ func TestScanRaidSideFromMatching(t *testing.T) {
 // 增量读：同一份文件分三次追加，每次都只解析新行，状态要一路接得上。
 // 这同时证明「开着程序边玩边读」和「重启后整份重扫」结果一致。
 func TestTailRaidPhasesIncremental(t *testing.T) {
-	raidTail = struct {
-		sync.Mutex
-		path   string
-		offset int64
-		rest   string
-		state  raid
-	}{}
+	ResetRaidTail()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "application.log")
 	appendLines := func(lines ...string) {
@@ -86,11 +79,11 @@ func TestTailRaidPhasesIncremental(t *testing.T) {
 		"2026-11-30 23:17:09.100|1.3.5.1.48982|Info|application|scene preset path:maps/customs_preset.bundle rcid:bigmap.scenespreset.asset",
 		"2026-11-30 23:17:35.721|1.3.5.1.48982|Info|application|LocationLoaded:20.6 real:26.53 diff:5.93",
 	)
-	got, err := tailRaid(path)
+	got, err := TailRaid(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.ID != "bigmap" || got.Session != "Pve" || got.Phase != phaseLoading {
+	if got.ID != "bigmap" || got.Session != "Pve" || got.Phase != PhaseLoading {
 		t.Fatalf("after preset: {ID:%q Session:%q Phase:%q}, want {bigmap Pve loading}",
 			got.ID, got.Session, got.Phase)
 	}
@@ -100,11 +93,11 @@ func TestTailRaidPhasesIncremental(t *testing.T) {
 		"2026-11-30 23:18:20.769|1.3.5.1.48982|Info|application|GameRunned:56.38(12.6) real:71.58(18.34) diff:15.2",
 		"2026-11-30 23:18:20.769|1.3.5.1.48982|Info|application|GameStarted:56.38(0) real:71.58(0) diff:15.2",
 	)
-	got, err = tailRaid(path)
+	got, err = TailRaid(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Phase != phaseRaid || got.Raid != "6b0d9391d739d8cfc6050adc" {
+	if got.Phase != PhaseRaid || got.Raid != "6b0d9391d739d8cfc6050adc" {
 		t.Fatalf("after GameStarted: {Phase:%q Raid:%q}, want {raid 6b0d...}", got.Phase, got.Raid)
 	}
 	if got.Started.IsZero() {
@@ -114,11 +107,11 @@ func TestTailRaidPhasesIncremental(t *testing.T) {
 	appendLines(
 		"2026-11-30 23:41:10.315|1.3.5.1.48982|Info|application|PrepareSelectedProfileLocally ProfileId:670f22650dc91bbd690e2b0a AccountId:7492594",
 	)
-	got, err = tailRaid(path)
+	got, err = TailRaid(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Phase != phaseMenu || got.Ended.IsZero() {
+	if got.Phase != PhaseMenu || got.Ended.IsZero() {
 		t.Fatalf("after back to menu: {Phase:%q Ended:%v}, want {menu non-zero}", got.Phase, got.Ended)
 	}
 	if got.ID != "bigmap" {
@@ -126,7 +119,7 @@ func TestTailRaidPhasesIncremental(t *testing.T) {
 	}
 
 	// 整份重扫必须和增量读出一模一样的结果。
-	full, err := scanRaid(path)
+	full, err := ScanRaid(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,13 +130,7 @@ func TestTailRaidPhasesIncremental(t *testing.T) {
 
 // 登录时也会打 PrepareSelectedProfileLocally，不能把它当成「本局结束」。
 func TestTailRaidMenuLineBeforeRaid(t *testing.T) {
-	raidTail = struct {
-		sync.Mutex
-		path   string
-		offset int64
-		rest   string
-		state  raid
-	}{}
+	ResetRaidTail()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "application.log")
 	body := "" +
@@ -152,11 +139,11 @@ func TestTailRaidMenuLineBeforeRaid(t *testing.T) {
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	got, err := tailRaid(path)
+	got, err := TailRaid(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !got.Ended.IsZero() || got.Phase == phaseMenu {
+	if !got.Ended.IsZero() || got.Phase == PhaseMenu {
 		t.Fatalf("login-time profile line should not end a raid: %+v", got)
 	}
 }
@@ -165,7 +152,7 @@ func TestTailRaidMenuLineBeforeRaid(t *testing.T) {
 // 新局必须按自己的 GameStarted 重新计时，上一局的 Ended 不能残留
 // （等价于 v1.3.11 审查报告里的 TestAuditNextRaid）。
 func TestApplyLogLineNextRaidResetsTiming(t *testing.T) {
-	var r raid
+	var r Raid
 	for _, line := range []string{
 		"2026-11-14 16:40:00.000|[Transit] Flag:Common, RaidId:abcdef123, Count:0, Locations:bigmap -> ",
 		"2026-11-14 16:41:00.000|GameStarted",
@@ -173,10 +160,10 @@ func TestApplyLogLineNextRaidResetsTiming(t *testing.T) {
 		"2026-11-14 16:57:00.000|[Transit] Flag:Common, RaidId:facdef456, Count:0, Locations:woods -> ",
 		"2026-11-14 16:58:00.000|GameStarted",
 	} {
-		r = applyLogLine(r, line)
+		r = ApplyLogLine(r, line)
 	}
 	want := time.Date(2026, 11, 14, 16, 58, 0, 0, time.Local)
-	if r.ID != "woods" || r.Phase != phaseRaid || !r.Started.Equal(want) || !r.Ended.IsZero() {
+	if r.ID != "woods" || r.Phase != PhaseRaid || !r.Started.Equal(want) || !r.Ended.IsZero() {
 		t.Fatalf("新局应从 16:58 开始且没有结束时间，实际地图 %s，阶段 %s，开始 %s，结束 %s",
 			r.ID, r.Phase, r.Started, r.Ended)
 	}
@@ -187,42 +174,42 @@ func TestApplyLogLineNextRaidResetsTiming(t *testing.T) {
 
 // 同一局内的转图（[Transit] 换了地图和 RaidId，但没回菜单）不能重置本局计时。
 func TestApplyLogLineTransitWithinRaidKeepsTiming(t *testing.T) {
-	var r raid
+	var r Raid
 	for _, line := range []string{
 		"2026-11-14 16:40:00.000|[Transit] Flag:Common, RaidId:aaa111, Count:0, Locations:bigmap -> ",
 		"2026-11-14 16:41:00.000|GameStarted",
 		"2026-11-14 16:50:00.000|[Transit] Flag:Common, RaidId:bbb222, Count:0, Locations:bigmap -> woods -> ",
 		"2026-11-14 16:50:30.000|GameStarted",
 	} {
-		r = applyLogLine(r, line)
+		r = ApplyLogLine(r, line)
 	}
 	want := time.Date(2026, 11, 14, 16, 41, 0, 0, time.Local)
-	if r.ID != "woods" || r.Phase != phaseRaid || !r.Started.Equal(want) || !r.Ended.IsZero() {
+	if r.ID != "woods" || r.Phase != PhaseRaid || !r.Started.Equal(want) || !r.Ended.IsZero() {
 		t.Fatalf("局内转图应保留 16:41 的开局时间，实际地图 %s，开始 %s，结束 %s", r.ID, r.Started, r.Ended)
 	}
 }
 
 // 上一局回菜单后，新局只打了 scene preset（没有 [Transit]）也要清掉旧的结束时间。
 func TestApplyLogLinePresetAfterMenuStartsNewRaid(t *testing.T) {
-	var r raid
+	var r Raid
 	for _, line := range []string{
 		"2026-11-14 16:40:00.000|scene preset path:maps/customs_preset.bundle rcid:bigmap.scenespreset.asset",
 		"2026-11-14 16:41:00.000|GameStarted",
 		"2026-11-14 16:52:00.000|PrepareSelectedProfileLocally",
 		"2026-11-14 16:57:00.000|scene preset path:maps/woods_preset.bundle rcid:woods.scenespreset.asset",
 	} {
-		r = applyLogLine(r, line)
+		r = ApplyLogLine(r, line)
 	}
-	if r.ID != "woods" || r.Phase != phaseLoading {
+	if r.ID != "woods" || r.Phase != PhaseLoading {
 		t.Fatalf("新局加载阶段应为 woods/loading，实际 %s/%s", r.ID, r.Phase)
 	}
 	if !r.Started.IsZero() || !r.Ended.IsZero() {
 		t.Fatalf("新局加载阶段不应带着上一局的起止时间：开始 %s，结束 %s", r.Started, r.Ended)
 	}
 	// 接着开局：计时从这条 GameStarted 起算，而不是沿用上一局的 16:41。
-	r = applyLogLine(r, "2026-11-14 16:58:00.000|GameStarted")
+	r = ApplyLogLine(r, "2026-11-14 16:58:00.000|GameStarted")
 	want := time.Date(2026, 11, 14, 16, 58, 0, 0, time.Local)
-	if r.Phase != phaseRaid || !r.Started.Equal(want) || !r.Ended.IsZero() {
+	if r.Phase != PhaseRaid || !r.Started.Equal(want) || !r.Ended.IsZero() {
 		t.Fatalf("新局开局应是 16:58/raid，实际 %s/%s（结束 %s）", r.Phase, r.Started, r.Ended)
 	}
 }
@@ -230,23 +217,23 @@ func TestApplyLogLinePresetAfterMenuStartsNewRaid(t *testing.T) {
 // 回菜单后紧跟的加载行（LocationLoaded）也要把上一局的结束时间清掉，
 // 否则界面在 loading 阶段还挂着「上一局 xx:xx」。
 func TestApplyLogLineLocationLoadedAfterMenuClearsEnded(t *testing.T) {
-	var r raid
+	var r Raid
 	for _, line := range []string{
 		"2026-11-14 16:40:00.000|[Transit] Flag:Common, RaidId:aaa111, Count:0, Locations:bigmap -> ",
 		"2026-11-14 16:41:00.000|GameStarted",
 		"2026-11-14 16:52:00.000|PrepareSelectedProfileLocally",
 		"2026-11-14 16:57:00.000|LocationLoaded:20.6 real:26.53 diff:5.93",
 	} {
-		r = applyLogLine(r, line)
+		r = ApplyLogLine(r, line)
 	}
-	if r.Phase != phaseLoading || !r.Ended.IsZero() || !r.Started.IsZero() || r.Raid != "" {
+	if r.Phase != PhaseLoading || !r.Ended.IsZero() || !r.Started.IsZero() || r.Raid != "" {
 		t.Fatalf("新局加载阶段应清掉上一局的结束时间与 RaidId，实际 %+v", r)
 	}
 }
 
 // 增量读与整份重扫在多局连续对战下必须一致：三次追加各覆盖一局的边界。
 func TestTailRaidMultiRaidMatchesFullScan(t *testing.T) {
-	resetRaidTail(t)
+	ResetRaidTail()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "application.log")
 	batches := [][]string{
@@ -265,15 +252,15 @@ func TestTailRaidMultiRaidMatchesFullScan(t *testing.T) {
 			"2026-11-14 17:20:00.000|1|Info|application|PrepareSelectedProfileLocally ProfileId:670f22650dc91bbd690e2b0a",
 		},
 	}
-	var got raid
+	var got Raid
 	for i, lines := range batches {
 		appendLogLines(t, path, lines)
-		state, err := tailRaid(path)
+		state, err := TailRaid(path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		got = state
-		full, err := scanRaid(path)
+		full, err := ScanRaid(path)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -283,24 +270,12 @@ func TestTailRaidMultiRaidMatchesFullScan(t *testing.T) {
 	}
 	wantStart := time.Date(2026, 11, 14, 16, 58, 0, 0, time.Local)
 	wantEnd := time.Date(2026, 11, 14, 17, 20, 0, 0, time.Local)
-	if got.Phase != phaseMenu || got.ID != "woods" || !got.Started.Equal(wantStart) || !got.Ended.Equal(wantEnd) {
+	if got.Phase != PhaseMenu || got.ID != "woods" || !got.Started.Equal(wantStart) || !got.Ended.Equal(wantEnd) {
 		t.Fatalf("第二局应是 woods/16:58 → 17:20/menu，实际 %+v", got)
 	}
 	if got.Session != "Pve" || got.Raid != "bbb222" {
 		t.Fatalf("跨局应保留会话模式、RaidId 属于第二局，实际 Session=%q Raid=%q", got.Session, got.Raid)
 	}
-}
-
-// resetRaidTail 清掉增量读的全局状态，测试之间不能互相看见对方的进度。
-func resetRaidTail(t *testing.T) {
-	t.Helper()
-	raidTail = struct {
-		sync.Mutex
-		path   string
-		offset int64
-		rest   string
-		state  raid
-	}{}
 }
 
 // appendLogLines 往日志尾部追加若干整行。
@@ -317,7 +292,7 @@ func appendLogLines(t *testing.T, path string, lines []string) {
 }
 
 // sameRaidState 逐字段比较两份战局状态（时间用 Equal，避免单调时钟位不同）。
-func sameRaidState(a, b raid) bool {
+func sameRaidState(a, b Raid) bool {
 	return a.ID == b.ID && a.Raid == b.Raid && a.Side == b.Side &&
 		a.Phase == b.Phase && a.Session == b.Session &&
 		a.Since.Equal(b.Since) && a.Started.Equal(b.Started) && a.Ended.Equal(b.Ended)
@@ -325,19 +300,13 @@ func sameRaidState(a, b raid) bool {
 
 // 半行（还没写换行）不能吃掉：下一次追加要接上。
 func TestTailRaidPartialLine(t *testing.T) {
-	raidTail = struct {
-		sync.Mutex
-		path   string
-		offset int64
-		rest   string
-		state  raid
-	}{}
+	ResetRaidTail()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "application.log")
 	if err := os.WriteFile(path, []byte("2026-11-30 23:13:17.800|1|Info|application|Session mo"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	got, err := tailRaid(path)
+	got, err := TailRaid(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,7 +321,7 @@ func TestTailRaidPartialLine(t *testing.T) {
 		t.Fatal(err)
 	}
 	file.Close()
-	got, err = tailRaid(path)
+	got, err = TailRaid(path)
 	if err != nil {
 		t.Fatal(err)
 	}

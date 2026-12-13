@@ -28,9 +28,11 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"tarkovmap/internal/mapstate"
 )
 
-// syncShot 在 dir 里放一张带 (x, y, z) 的截图，文件名格式与 main.go 的 filename 正则一致。
+// syncShot 在 dir 里放一张带 (x, y, z) 的截图，文件名格式与 mapstate.ShotFilename 的正则一致。
 func syncShot(t *testing.T, dir string, x, y, z float64) string {
 	t.Helper()
 	name := fmt.Sprintf("2026-12-13[12-00]_%.6f, %.6f, %.6f_0.00000, 0.74010, 0.00000, 0.67249_16.54 (0).png", x, y, z)
@@ -56,23 +58,19 @@ type positionResponse struct {
 }
 
 // withMapChoice 把「手动选图」固定成 id，并清掉手动楼层，测试结束后原样还回去。
+//
+// 这两组状态已迁进 internal/mapstate.Manager，这里走它的并发安全方法，
+// 不再直接对匿名全局变量加解锁（旧写法在迁移后已经不存在了）。
 func withMapChoice(t *testing.T, id string) {
 	t.Helper()
-	mapChoice.Lock()
-	oldID, oldRaid := mapChoice.ID, mapChoice.Raid
-	mapChoice.ID, mapChoice.Raid = id, ""
-	mapChoice.Unlock()
-	floorChoice.Lock()
-	oldMap, oldRaid, oldImage := floorChoice.Map, floorChoice.Raid, floorChoice.Image
-	floorChoice.Map, floorChoice.Raid, floorChoice.Image = "", "", ""
-	floorChoice.Unlock()
+	manager := mapstate.DefaultManager
+	oldID, oldRaid := manager.ManualMapState()
+	oldMap, oldRaid2, oldImage := manager.ManualFloorState()
+	manager.RestoreManualMap(id, "")
+	manager.ClearManualFloor()
 	t.Cleanup(func() {
-		mapChoice.Lock()
-		mapChoice.ID, mapChoice.Raid = oldID, oldRaid
-		mapChoice.Unlock()
-		floorChoice.Lock()
-		floorChoice.Map, floorChoice.Raid, floorChoice.Image = oldMap, oldRaid, oldImage
-		floorChoice.Unlock()
+		manager.RestoreManualMap(oldID, oldRaid)
+		manager.SetManualFloor(oldMap, oldRaid2, oldImage)
 	})
 }
 
@@ -151,9 +149,9 @@ func TestFloorKeyUniquePerFloor(t *testing.T) {
 					id, prev.Name, f.Name, key)
 			}
 			seen[key] = f
-			back, ok := m.floorByKey(key)
+			back, ok := m.FloorByKey(key)
 			if !ok {
-				t.Errorf("%s：floorByKey(%q) 查不到", id, key)
+				t.Errorf("%s：FloorByKey(%q) 查不到", id, key)
 				continue
 			}
 			if back.Key != f.Key || back.Group != f.Group || back.Image != f.Image {
@@ -181,7 +179,7 @@ func TestFloorKeyUniquePerFloor(t *testing.T) {
 					break
 				}
 			}
-			if p, ok := m.floorByKey(image); ok && len(m.Floors) > 1 {
+			if p, ok := m.FloorByKey(image); ok && len(m.Floors) > 1 {
 				t.Errorf("%s：裸路径 %q 仍被当成合法楼层（查回 %q）", id, image, p.Name)
 			}
 		}
@@ -224,10 +222,10 @@ func TestPositionRouteUsesFloorAt(t *testing.T) {
 	withMapChoice(t, id)
 
 	// 前置条件（负控）：旧判层在 y=4 上命中的是「一层」，与 floorAt 不同。
-	if got := probe.floor(4); got.Key != "1" {
+	if got := probe.Floor(4); got.Key != "1" {
 		t.Fatalf("前置条件不成立：floor(4) 应命中一层，实际 %q", got.Key)
 	}
-	want := probe.floorAt(4, 10, 10)
+	want := probe.FloorAt(4, 10, 10)
 	if want.Key != "2" {
 		t.Fatalf("前置条件不成立：floorAt(4,10,10) 应命中二层，实际 %q", want.Key)
 	}
@@ -279,7 +277,7 @@ func TestPositionRouteMatchesFloorAtOnRealData(t *testing.T) {
 			if got.ID != id || got.Position == nil {
 				t.Fatalf("%s 第 %d 条样本：/position 无效（ID=%q pos=%v）", id, i, got.ID, got.Position)
 			}
-			expect := m.floorAt(s.Y, s.X, s.Z)
+			expect := m.FloorAt(s.Y, s.X, s.Z)
 			if got.Map.Key != expect.Key {
 				bad++
 				if bad == 1 {
@@ -362,12 +360,12 @@ func TestFloorByNumberStillMatchesKey(t *testing.T) {
 	for _, id := range []string{"rezervbase", "tarkovstreets"} {
 		m := maps[id]
 		for _, s := range m.FloorSamples {
-			got, ok := m.floorByNumber(s.Key)
+			got, ok := m.FloorByNumber(s.Key)
 			if !ok {
-				t.Fatalf("%s：floorByNumber(%q) 失败", id, s.Key)
+				t.Fatalf("%s：FloorByNumber(%q) 失败", id, s.Key)
 			}
 			if got.Key != s.Key {
-				t.Errorf("%s：floorByNumber(%q) 查回 %q", id, s.Key, got.Key)
+				t.Errorf("%s：FloorByNumber(%q) 查回 %q", id, s.Key, got.Key)
 			}
 			// 反过来：楼层号不是楼层标识，别把两者混成同一个字段。
 			if floorKey(got) == s.Key {
@@ -378,7 +376,7 @@ func TestFloorByNumberStillMatchesKey(t *testing.T) {
 }
 
 // TestFrontendFloorKeyOfMatchesGo 是前后端标识规则的静态契约：
-// web/app.js 的 floorKeyOf(f) 必须与 raid.go 的 floorKey(p) 同构。
+// web/app.js 的 floorKeyOf(f) 必须与 mapstate.FloorKey / floorKey(p) 同构。
 // 两边分叉时按钮高亮与手动切层会静默错位，不会报错 —— 所以在这里挡。
 func TestFrontendFloorKeyOfMatchesGo(t *testing.T) {
 	src, err := os.ReadFile(filepath.Join("web", "app.js"))

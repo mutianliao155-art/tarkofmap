@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"tarkovmap/internal/mapstate"
 )
 
 func registerMapRoutes(mux *http.ServeMux, env *appEnv) {
@@ -23,13 +25,10 @@ func registerMapRoutes(mux *http.ServeMux, env *appEnv) {
 			http.Error(w, "Unknown map", 400)
 			return
 		}
-		mapChoice.Lock()
-		mapChoice.ID = id
-		mapChoice.Raid = ""
-		mapChoice.Unlock()
-		floorChoice.Lock()
-		floorChoice.Map, floorChoice.Raid, floorChoice.Image = "", "", ""
-		floorChoice.Unlock()
+		// 手动选图 / 清手动楼层 / 记当前局：全部走 mapstate.DefaultManager 的并发安全方法，
+		// 根目录不再有任何需要调用方自己拿锁的匿名全局状态。
+		mapstate.DefaultManager.SetManualMap(id)
+		mapstate.DefaultManager.ClearManualFloor()
 		// 手机面板的「本局」是跟着手动选图走的（buildPhoneBoard 里读 pickedMap）：
 		// 不作废这 3 秒缓存的话，桌面上点了「海关」，手机上还得等最多 3 秒才换过去 ——
 		// 用户会以为没生效，反复点。走钩子喊一声，不直接依赖 phone 域。
@@ -43,23 +42,19 @@ func registerMapRoutes(mux *http.ServeMux, env *appEnv) {
 			return
 		}
 		image := r.URL.Query().Get("id")
-		activeState.RLock()
-		mapID, raidID := activeState.Map, activeState.Raid
-		activeState.RUnlock()
+		mapID, raidID := mapstate.DefaultManager.Active()
 		if image != "" {
 			m, ok := maps[mapID]
 			if !ok {
 				http.Error(w, "No active map", 400)
 				return
 			}
-			if _, ok := m.floorByKey(image); !ok {
+			if _, ok := m.FloorByKey(image); !ok {
 				http.Error(w, "Unknown floor", 400)
 				return
 			}
 		}
-		floorChoice.Lock()
-		floorChoice.Map, floorChoice.Raid, floorChoice.Image = mapID, raidID, image
-		floorChoice.Unlock()
+		mapstate.DefaultManager.SetManualFloor(mapID, raidID, image)
 		w.WriteHeader(204)
 	})
 
@@ -80,7 +75,7 @@ func registerMapRoutes(mux *http.ServeMux, env *appEnv) {
 			}
 		}
 		// 手动选的图只对选时那一局有效：pickedMap 内部记下这局的 RaidId，换局自动交还给日志识别。
-		// 「记 RaidId / 换局作废」这两步和手机面板共用 main.go 的 pickedMap，别再写第二份。
+		// 「记 RaidId / 换局作废」这两步和手机面板共用 mapstate.DefaultManager.PickedMap，别再写第二份。
 		manual := pickedMap(active.Raid)
 		if manual != "" {
 			// 只换图，别把战局阶段/会话模式/time 一起丢掉（那几项只由日志决定）。
@@ -102,30 +97,22 @@ func registerMapRoutes(mux *http.ServeMux, env *appEnv) {
 			position, shotAt, err = latestWithTime(env.folder, m, active.Since)
 			if position != nil {
 				// 必须走三维判层，不能只看高度：储备站/街区同一 x/z 上叠着 6 层，
-				// floor(y) 只按高度带命中，同一栋楼的一楼与二楼、以及负一层管道与地面
-				// 分不开（v1.3.11 审查实测：储备站 14/95、街区 3/14 个标定点与 floorAt 不一致）。
-				// floorAt 内部在没有 FloorSamples 时原样退回 floor(y)，所以无样本图零回归；
-				// 与 main.go 的 parse() 用的是同一个函数，箭头投影与接口报的楼层不会再分叉。
-				m.Projection = m.floorAt(position.Y, position.X, position.Z)
+				// Floor(y) 只按高度带命中，同一栋楼的一楼与二楼、以及负一层管道与地面
+				// 分不开（v1.3.11 审查实测：储备站 14/95、街区 3/14 个标定点与 FloorAt 不一致）。
+				// FloorAt 内部在没有 FloorSamples 时原样退回 Floor(y)，所以无样本图零回归；
+				// 与 mapstate.ParsePosition 用的是同一个方法，箭头投影与接口报的楼层不会再分叉。
+				m.Projection = m.FloorAt(position.Y, position.X, position.Z)
 				updateLatestShot(position.Name)
 			}
 		}
-		activeState.Lock()
-		activeState.Map, activeState.Raid = active.ID, active.Raid
-		activeState.Unlock()
+		mapstate.DefaultManager.SetActive(active.ID, active.Raid)
 		manualFloor := ""
 		if supported {
 			// 手动选的楼层按「地图」记忆：换图才交还给按高度判断。
 			// 不跟着 RaidId 走 —— 日志里的 RaidId 偶尔会抖动，跟着它会让选择无故丢失。
-			floorChoice.Lock()
-			if floorChoice.Map != "" && floorChoice.Map != active.ID {
-				floorChoice.Map, floorChoice.Raid, floorChoice.Image = "", "", ""
-			} else if floorChoice.Image != "" && floorChoice.Map == active.ID {
-				manualFloor = floorChoice.Image
-			}
-			floorChoice.Unlock()
+			manualFloor = mapstate.DefaultManager.ResolveManualFloor(active.ID)
 			if manualFloor != "" {
-				if floor, ok := m.floorByKey(manualFloor); ok {
+				if floor, ok := m.FloorByKey(manualFloor); ok {
 					m.Projection = floor
 				} else {
 					manualFloor = ""

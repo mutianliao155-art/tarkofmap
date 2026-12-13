@@ -1,4 +1,4 @@
-package main
+package mapstate
 
 import (
 	"fmt"
@@ -15,7 +15,7 @@ import (
 // 快路径一旦少找一张，位置就会停在上一张截图上，界面上看不出任何区别。
 // 全部在 t.TempDir() 里跑，不碰真实截图目录。
 
-// testShotMap 是一张最小可用的图：parse 只要求 floor(y) 不 panic、A..F 有值。
+// testShotMap 是一张最小可用的图：ParsePosition 只要求 Floor(y) 不 panic、A..F 有值。
 func testShotMap() Map {
 	return Map{Projection: Projection{Image: "test.png", Width: 1000, Height: 1000, A: 1, D: 1}}
 }
@@ -23,15 +23,8 @@ func testShotMap() Map {
 // resetLatestShotCache 清掉 200ms 快照，让下一次调用真的去扫目录。
 func resetLatestShotCache(t *testing.T) {
 	t.Helper()
-	clearLatestShotCache()
-	t.Cleanup(clearLatestShotCache)
-}
-
-func clearLatestShotCache() {
-	latestShotCache.Lock()
-	latestShotCache.valid = false
-	latestShotCache.entry = latestShotResult{}
-	latestShotCache.Unlock()
+	ClearLatestShotCache()
+	t.Cleanup(ClearLatestShotCache)
 }
 
 // writeShot 写一张名字合法的截图，并把 mtime 设成 when。
@@ -84,7 +77,7 @@ func posText(p *Position) string {
 
 // TestLatestShotScanFastPathEqualsFullScan 是本轮改造的核心判据：
 // 普通目录、混杂非坐标文件名、空目录、全部早于 since 这四种情形下，
-// scanLatestShot（逆序快路径 + 自动回退）必须和 scanLatestShotAll（原来的全量扫描）给出同一个答案。
+// ScanLatestShot（逆序快路径 + 自动回退）必须和 ScanLatestShotAll（原来的全量扫描）给出同一个答案。
 func TestLatestShotScanFastPathEqualsFullScan(t *testing.T) {
 	dir := t.TempDir()
 	m := testShotMap()
@@ -107,8 +100,8 @@ func TestLatestShotScanFastPathEqualsFullScan(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s：读目录失败 %v", label, err)
 		}
-		wantPos, wantAt, wantErr := scanLatestShotAll(entries, m, since)
-		gotPos, gotAt, gotErr := scanLatestShot(dir, m, since)
+		wantPos, wantAt, wantErr := ScanLatestShotAll(entries, m, since)
+		gotPos, gotAt, gotErr := ScanLatestShot(dir, m, since)
 		if (gotErr == nil) != (wantErr == nil) {
 			t.Fatalf("%s：错误不一致 %v vs %v", label, gotErr, wantErr)
 		}
@@ -137,8 +130,8 @@ func TestLatestShotScanFastPathEqualsFullScan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantPos, _, _ := scanLatestShotAll(entries, m, base.Add(-time.Hour))
-	gotPos, _, err := scanLatestShot(empty, m, base.Add(-time.Hour))
+	wantPos, _, _ := ScanLatestShotAll(entries, m, base.Add(-time.Hour))
+	gotPos, _, err := ScanLatestShot(empty, m, base.Add(-time.Hour))
 	if err != nil {
 		t.Fatalf("全部是废名字的目录不该报错：%v", err)
 	}
@@ -173,7 +166,7 @@ func TestLatestShotSameMinuteDescendingX(t *testing.T) {
 			fmt.Sprintf("%.6f", float64(119-i)), fmt.Sprintf("s%02d", i))
 	}
 
-	pos, at, err := scanLatestShot(dir, m, time.Time{})
+	pos, at, err := ScanLatestShot(dir, m, time.Time{})
 	if err != nil || pos == nil {
 		t.Fatalf("同分钟递减：取不到位置 err=%v pos=%v", err, pos)
 	}
@@ -187,7 +180,7 @@ func TestLatestShotSameMinuteDescendingX(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantPos, wantAt, wantErr := scanLatestShotAll(entries, m, time.Time{})
+	wantPos, wantAt, wantErr := ScanLatestShotAll(entries, m, time.Time{})
 	if wantErr != nil {
 		t.Fatal(wantErr)
 	}
@@ -237,8 +230,8 @@ func TestLatestShotSameMinuteScrambledEqualsFullScan(t *testing.T) {
 
 	check := func(label string, since time.Time) {
 		t.Helper()
-		wantPos, wantAt, wantErr := scanLatestShotAll(entries, m, since)
-		gotPos, gotAt, gotErr := scanLatestShot(dir, m, since)
+		wantPos, wantAt, wantErr := ScanLatestShotAll(entries, m, since)
+		gotPos, gotAt, gotErr := ScanLatestShot(dir, m, since)
 		if (gotErr == nil) != (wantErr == nil) {
 			t.Fatalf("%s：错误不一致 %v vs %v", label, gotErr, wantErr)
 		}
@@ -253,7 +246,7 @@ func TestLatestShotSameMinuteScrambledEqualsFullScan(t *testing.T) {
 
 	// 显式钉住选中的是 mtime 最新那张（上一分钟、X=-300），
 	// 而不是字典序最大的那张 —— 否则「相等」可能只是两边一起选错。
-	pos, at, err := scanLatestShot(dir, m, time.Time{})
+	pos, at, err := ScanLatestShot(dir, m, time.Time{})
 	if err != nil || pos == nil {
 		t.Fatalf("同分钟乱序：取不到位置 err=%v", err)
 	}
@@ -281,7 +274,7 @@ func TestLatestWithTimeSnapshotWindow(t *testing.T) {
 	first := writeShot(t, dir, base, "s00")
 	since := base.Add(-time.Minute)
 
-	pos, at, err := latestWithTime(dir, m, since)
+	pos, at, err := LatestWithTime(dir, m, since)
 	if err != nil || pos == nil {
 		t.Fatalf("前置条件：第一张截图应该被找到，pos=%v err=%v", pos, err)
 	}
@@ -294,7 +287,7 @@ func TestLatestWithTimeSnapshotWindow(t *testing.T) {
 
 	// 窗口内新落一张更新的截图：期望命中快照（证明缓存真的生效）。
 	second := writeShot(t, dir, base.Add(time.Minute), "s01")
-	pos2, _, err := latestWithTime(dir, m, since)
+	pos2, _, err := LatestWithTime(dir, m, since)
 	if err != nil || pos2 == nil {
 		t.Fatalf("第二次调用失败：%v", err)
 	}
@@ -307,7 +300,7 @@ func TestLatestWithTimeSnapshotWindow(t *testing.T) {
 	latestShotCache.entry.built = time.Now().Add(-2 * latestShotCacheTTL)
 	latestShotCache.Unlock()
 
-	pos3, at3, err := latestWithTime(dir, m, since)
+	pos3, at3, err := LatestWithTime(dir, m, since)
 	if err != nil || pos3 == nil {
 		t.Fatalf("窗口过期后的调用失败：%v", err)
 	}
@@ -321,7 +314,7 @@ func TestLatestWithTimeSnapshotWindow(t *testing.T) {
 	// 换图必须立刻穿透缓存：同一张截图在不同底图上的 u/v 不一样，
 	// 键里不带图的话手动换图后的 200ms 内会拿到按旧图投影算出来的坐标。
 	other := Map{Projection: Projection{Image: "other.png", Width: 1000, Height: 1000, A: 2, D: 2}}
-	pos5, _, err := latestWithTime(dir, other, since)
+	pos5, _, err := LatestWithTime(dir, other, since)
 	if err != nil || pos5 == nil {
 		t.Fatalf("换图后调用失败：%v", err)
 	}
@@ -333,7 +326,7 @@ func TestLatestWithTimeSnapshotWindow(t *testing.T) {
 	}
 
 	// since 变了（换局）必须立刻穿透缓存：两个不同局不能共用同一份结果。
-	pos4, _, err := latestWithTime(dir, m, base.Add(30*time.Second))
+	pos4, _, err := LatestWithTime(dir, m, base.Add(30*time.Second))
 	if err != nil {
 		t.Fatalf("换局后调用失败：%v", err)
 	}

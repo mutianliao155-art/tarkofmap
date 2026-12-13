@@ -481,16 +481,16 @@ func pickFloorKey(m Map, y float64) string {
 
 // pickFloorImageAt / pickFloorKeyAt 是 pickFloorImage / pickFloorKey 的「带平面坐标」版本：
 // 储备站、街区这种同一 x/z 上叠着 5~6 层的图，只给 y 无法区分「同一栋楼的一楼与二楼」，
-// 必须把 x/z 一起交给 m.floorAt 走楼层标定样本。
+// 必须把 x/z 一起交给 m.FloorAt 走楼层标定样本。
 //
-// 关键是「没有 FloorSamples 就整段退回老函数」，不是「走 floorAt 再看结果对不对」：
+// 关键是「没有 FloorSamples 就整段退回老函数」，不是「走 FloorAt 再看结果对不对」：
 // 老函数有两处 floor(y) 没有的语义 —— 跳过 Low==0&&High==0 的占位层、无命中时用
 // nearestFloor 取中点最近的真实层。无样本图必须原样继承这两条，否则就是回归。
 func pickFloorImageAt(m Map, y, x, z float64) string {
 	if len(m.FloorSamples) == 0 {
 		return pickFloorImage(m, y)
 	}
-	return m.floorAt(y, x, z).Image
+	return m.FloorAt(y, x, z).Image
 }
 
 func pickFloorKeyAt(m Map, y, x, z float64) string {
@@ -501,7 +501,7 @@ func pickFloorKeyAt(m Map, y, x, z float64) string {
 	// （"1" / "-1"）：F 字段的消费方是前端 `p.f === floorKey`，而 floorKey 由
 	// `floorKeyOf(f)` = Image + ("#"+Group) 生成。返回裸编号会让储备站/街区的全部
 	// 门、资源、刷怪、任务区块一次性静默消失（不报错，只是图上什么都没有）。
-	return floorKey(m.floorAt(y, x, z))
+	return floorKey(m.FloorAt(y, x, z))
 }
 
 // roundTo 按十进制四舍六入五取偶（和 Python 的 round 一致），

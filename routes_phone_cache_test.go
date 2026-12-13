@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"tarkovmap/internal/mapstate"
 )
 
 // resetPhoneBoardCache 把全局缓存恢复到「从没缓存过」的状态。
@@ -635,15 +637,11 @@ func TestPhoneBoardCacheInvalidatedByHideoutLevels(t *testing.T) {
 // 手机面板的「本局」要跟着换（buildPhoneBoard 读 pickedMap）。
 func TestPhoneBoardCacheInvalidatedByManualMap(t *testing.T) {
 	srv, _ := boardTestServer(t)
-	// 手动选图是包级状态：用完还原，别影响别的用例。
-	mapChoice.Lock()
-	oldID, oldRaid := mapChoice.ID, mapChoice.Raid
-	mapChoice.ID, mapChoice.Raid = "", ""
-	mapChoice.Unlock()
+	// 手动选图是包级状态（现在收在 mapstate.DefaultManager 里）：用完还原，别影响别的用例。
+	oldID, oldRaid := mapstate.DefaultManager.ManualMapState()
+	mapstate.DefaultManager.RestoreManualMap("", "")
 	t.Cleanup(func() {
-		mapChoice.Lock()
-		mapChoice.ID, mapChoice.Raid = oldID, oldRaid
-		mapChoice.Unlock()
+		mapstate.DefaultManager.RestoreManualMap(oldID, oldRaid)
 	})
 
 	primeBoardCache(t, srv.URL)
