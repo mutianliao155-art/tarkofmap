@@ -75,7 +75,7 @@ $env:GOPROXY="https://goproxy.cn,direct"
 
 ## 版本
 
-`version.go` 的 `appVersion` 是版本的唯一来源（当前 **1.3.13**），由 `build.ps1` 统一同步到
+`version.go` 的 `appVersion` 是版本的唯一来源（当前 **1.3.14**），由 `build.ps1` 统一同步到
 `versioninfo.json` 与 `rsrc_windows_amd64.syso` 三个落点，**不要手改单个文件**。
 每版改动说明见 `CHANGELOG.md` 索引与 `docs/releases/v1.x/v*.md`。
 
