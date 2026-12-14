@@ -7,9 +7,12 @@ package updater
 // 三条都是纯本地逻辑（不联网、不碰根目录真实数据），全部跑在 t.TempDir() 里。
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -798,4 +801,216 @@ func TestPointLayersMatchOnRealMaps(t *testing.T) {
 		t.Fatalf("一共核对了 %d 条样本，want 109", total)
 	}
 	t.Logf("生成路径核对 %d 条标定样本 × 7 个点图层：差异 0", total)
+}
+
+// ---- 储备站 / 街区资源点楼层标识（清单 03）----
+//
+// 这两张图的 6 层共用一张底图（FloorKey = Image + "#key=" + Key），前端 `floorMatch(p)`
+// 对**已知层**做的是 `p.f === floorKey` 精确比对。loot.json 是这套比对的唯一数据源，
+// 它的 f 一旦退回空串或写成裸楼层号（"1"/"-1"），储备站 770 个、街区 980 个资源点会
+// 一次性静默消失 —— 不报错，只是切层时图上一个点都没有。
+//
+// 所以这条用例读仓库里真实的 loot.json / maps.json / web/app.js 三个文件：
+// 数据文件被重生成错、被手改成非法标识、或前端把未知层兜底删了，都会红在这里。
+
+// lootFixture 是读出来的那一份真实 loot.json。
+type lootFixture struct {
+	maps map[string]mapstate.Map
+	loot map[string][]lootPoint
+}
+
+// readLootFixture 读仓库根目录（本包在 internal/updater 下，退两层）的 loot.json + maps.json。
+func readLootFixture(t *testing.T) lootFixture {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join("..", "..", "loot.json"))
+	if err != nil {
+		t.Fatalf("读仓库根目录的 loot.json 失败：%v", err)
+	}
+	var loot map[string][]lootPoint
+	if err := json.Unmarshal(raw, &loot); err != nil {
+		t.Fatalf("解析 loot.json 失败：%v", err)
+	}
+	return lootFixture{maps: loadRealMapsForTest(t), loot: loot}
+}
+
+// legalKeys 把合法楼层标识集合摊成有序切片，只用于失败信息（让报错能直接看出合法值）。
+func legalKeys(set map[string]bool) []string {
+	out := make([]string, 0, len(set))
+	for k := range set {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// TestLootJSONReserveAndStreetsFloorKeysValid 锁「储备站 / 街区资源点已按三维判层补齐楼层」。
+//
+// 判据四条，缺一条就会出现「改了也没人发现」：
+//  1. 两个键都在、点数非空（整键被删掉时下面的循环会空转成绿）；
+//  2. 每一个非空 f 都是该图 maps.json 里真实存在的 FloorKey —— 杜绝拼写错误、
+//     裸楼层号（"1"/"-1"）与别的图的底图路径混进来；
+//  3. 已知层覆盖率 ≥ 90%，且至少铺满 4 个不同楼层（只往一层糊满也会「覆盖率 100%」，
+//     但那等于没有切层）；
+//  4. 同一 (u, v, f) 不重复 —— 与 Run 里那条去重规则（%.3f|%.3f|%s）同构。
+//
+// 判别力（负控）：同一条数据把 f 换成二维判层（PickFloorKey(m, y) 没有 x/z 可喂，
+// 直接用楼层号当 f）立刻会在第 2 条上红；把 f 清空则第 3 条红。
+func TestLootJSONReserveAndStreetsFloorKeysValid(t *testing.T) {
+	fx := readLootFixture(t)
+	// 点数下限是实测基线的零头（储备站 770 / 街区 980）：数据被换掉一半时会先红。
+	wantMin := map[string]int{"rezervbase": 700, "tarkovstreets": 900}
+
+	for _, id := range []string{"rezervbase", "tarkovstreets"} {
+		rows, ok := fx.loot[id]
+		if !ok {
+			t.Fatalf("loot.json 里没有 %s", id)
+		}
+		if len(rows) < wantMin[id] {
+			t.Fatalf("%s：loot.json 只有 %d 个资源点，至少 %d（数据被换掉或生成失败）",
+				id, len(rows), wantMin[id])
+		}
+		m, ok := fx.maps[id]
+		if !ok {
+			t.Fatalf("maps.json 里没有 %s", id)
+		}
+		if len(m.Floors) < 2 || len(m.FloorSamples) == 0 {
+			t.Fatalf("%s：Floors %d 层、FloorSamples %d 条 —— 前置条件不成立（这张图本该是多层图）",
+				id, len(m.Floors), len(m.FloorSamples))
+		}
+		// 合法标识集合：本图每一条楼层条目的 FloorKey（前端 floorMatch 的 floorKey 同一套）。
+		legal := make(map[string]bool, len(m.Floors))
+		for _, f := range m.Floors {
+			legal[mapstate.FloorKey(f)] = true
+		}
+
+		known, unknown := 0, 0
+		perFloor := map[string]int{}
+		seen := make(map[string]bool, len(rows))
+		for i, p := range rows {
+			sig := fmt.Sprintf("%.3f|%.3f|%s", p.U, p.V, p.F)
+			if seen[sig] {
+				t.Errorf("%s 第 %d 个资源点：(%g, %g) 楼层 %q 重复（生成期 %.3f|%.3f|%s 去重漏了）",
+					id, i, p.U, p.V, p.F, p.U, p.V, p.F)
+			}
+			seen[sig] = true
+			if p.U < -0.08 || p.U > 1.08 || p.V < -0.08 || p.V > 1.08 {
+				t.Errorf("%s 第 %d 个资源点：(%g, %g) 落在底图范围外（生成期 InsideBase 应当已滤掉）",
+					id, i, p.U, p.V)
+			}
+			if p.F == "" {
+				// 未知层是合法兜底（官方源里匹配不到坐标的点），前端 `if (!p.f) return true` 让它始终可见。
+				unknown++
+				continue
+			}
+			if !legal[p.F] {
+				t.Errorf("%s 第 %d 个资源点 (%g, %g)：f = %q 不是本图 maps.json 里的楼层标识（合法值 %v）",
+					id, i, p.U, p.V, p.F, legalKeys(legal))
+			}
+			known++
+			perFloor[p.F]++
+		}
+		total := known + unknown
+		if total != len(rows) {
+			t.Fatalf("%s：统计 %d 条与点数 %d 不一致", id, total, len(rows))
+		}
+		// 覆盖率门槛：已知层 ≥ 90%（清单 03 实测储备站 100%、街区 100%）。
+		if known*100 < total*90 {
+			t.Errorf("%s：已知层 %d/%d = %d%%，低于 90%%（楼层信息没补齐；未知层 %d 个）",
+				id, known, total, known*100/total, unknown)
+		}
+		// 至少铺满 4 个不同楼层：只往一层糊满同样能到 100%，但那就等于没有切层。
+		if len(perFloor) < 4 {
+			t.Errorf("%s：只有 %d 个楼层有资源点（%v），多层图至少该有 4 层",
+				id, len(perFloor), perFloor)
+		}
+		t.Logf("%s：%d 个资源点，已知层 %d（%d%%）、未知层 %d，分布 %v",
+			id, total, known, known*100/total, unknown, perFloor)
+	}
+}
+
+// TestLootJSONFloorDistributionBaseline 钉住两张图的逐层点数基线（清单 03 重算结果）。
+//
+// 为什么要把具体数字写死：上一层用例只查「f 合法 + 覆盖率 ≥ 90%」。把整张图的 f 全写成
+// 同一层（比如都写 "#key=1"）同样合法、覆盖率也 100%，但那样等于完全没切层 ——
+// 而切层正是这张单子的目的。逐层点数一变，说明生成时的判层规则（三维 vs 二维、
+// 有没有 FloorSamples、样本半径）被换过，必须人工复核一遍再更新基线。
+//
+// 基线来源：2026-12-14 按 internal/updater 的 PickFloorKeyAt 从官方
+// https://json.tarkov.dev/regular/maps 重算（储备站 770 点、街区 980 点）。
+func TestLootJSONFloorDistributionBaseline(t *testing.T) {
+	fx := readLootFixture(t)
+	want := map[string]map[string]int{
+		// 地下 + 1~5 层（储备站没有四层资源点，这是数据本身如此，不是漏算）。
+		"rezervbase": {
+			"maps/Reserve.svg#key=-1": 10,
+			"maps/Reserve.svg#key=1":  732,
+			"maps/Reserve.svg#key=2":  18,
+			"maps/Reserve.svg#key=3":  7,
+			"maps/Reserve.svg#key=5":  3,
+		},
+		"tarkovstreets": {
+			"maps/StreetsOfTarkov.svg#key=-1": 15,
+			"maps/StreetsOfTarkov.svg#key=1":  758,
+			"maps/StreetsOfTarkov.svg#key=2":  145,
+			"maps/StreetsOfTarkov.svg#key=3":  37,
+			"maps/StreetsOfTarkov.svg#key=4":  22,
+			"maps/StreetsOfTarkov.svg#key=5":  3,
+		},
+	}
+	for _, id := range []string{"rezervbase", "tarkovstreets"} {
+		rows := fx.loot[id]
+		got := map[string]int{}
+		for _, p := range rows {
+			got[p.F]++
+		}
+		for key, n := range want[id] {
+			if got[key] != n {
+				t.Errorf("%s 楼层 %q：%d 个资源点，基线是 %d（判层规则被换过？）", id, key, got[key], n)
+			}
+		}
+		for key, n := range got {
+			if _, ok := want[id][key]; !ok {
+				t.Errorf("%s：多出楼层键 %q（%d 个点），基线里没有这一层", id, key, n)
+			}
+		}
+		sum := 0
+		for _, n := range got {
+			sum += n
+		}
+		if sum != len(rows) {
+			t.Fatalf("%s：逐层合计 %d 与点数 %d 不一致", id, sum, len(rows))
+		}
+		t.Logf("%s：%d 个资源点按层分布 %v", id, len(rows), got)
+	}
+}
+
+// TestWebFloorMatchKeepsUnknownVisible 静态核对前端 web/app.js 的未知层兜底还在。
+//
+// 判据是源码里的那一行 `if (!p.f) return true;`：它让「没有楼层信息的点位」在任何楼层都可见。
+// 删掉它，储备站/街区里将来重新出现的未知层点位就会在切层时静默消失（不报错），
+// 而这正是清单 03 要保留的兜底语义。同时确认已知层走的是与 FloorKey 同构的精确比对。
+func TestWebFloorMatchKeepsUnknownVisible(t *testing.T) {
+	path := filepath.Join("..", "..", "web", "app.js")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("读 %s 失败：%v", path, err)
+	}
+	src := string(raw)
+	start := strings.Index(src, "function floorMatch(p)")
+	if start < 0 {
+		t.Fatal("web/app.js 里找不到 function floorMatch(p)")
+	}
+	end := strings.Index(src[start:], "\nfunction ")
+	if end < 0 {
+		t.Fatal("web/app.js 的 floorMatch 没有闭合（找不到下一个函数声明）")
+	}
+	body := src[start : start+end]
+	for _, want := range []string{
+		"if (!p.f) return true;", // 未知层始终可见
+		"if (floors.some(f => floorKeyOf(f) === p.f)) return p.f === floorKey;", // 已知层精确匹配
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("web/app.js 的 floorMatch 里缺少 %q（当前实现：\n%s）", want, body)
+		}
+	}
 }
