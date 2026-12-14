@@ -295,4 +295,5 @@ func RegisterSystemRoutes(mux *http.ServeMux, env *AppEnv) {
 		})
 	})
 	RegisterGammaRoutes(mux, env)
+	RegisterDiagnoseRoute(mux, env)
 }

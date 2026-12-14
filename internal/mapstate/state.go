@@ -49,6 +49,10 @@ type Manager struct {
 
 	appDirMu sync.RWMutex
 	appDir   func() string
+
+	// floorStab 是楼层切换防抖状态（清单 07）：跨 mapID / raidID 自动清空，
+	// 手动锁层不经过它（ResolveManualFloor 永远最后覆盖）。
+	floorStab floorStabState
 }
 
 // DefaultManager 是包级默认实例：根目录所有旧调用点都转发到它。

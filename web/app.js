@@ -1913,6 +1913,62 @@ updateBtn.onclick = () => {
 fetch('update-status', {cache:'no-store'}).then(r => r.ok ? r.json() : null).then(s => {
   if (s && s.running) { updatePaint(s); pollUpdate(); }
 }).catch(() => {});
+// 一键运行诊断（清单 56）：GET /diagnose 只给本机桌面，返回 6 项检查与脱敏报告文本。
+const diagBtn = document.querySelector('#diagrun');
+const diagCopy = document.querySelector('#diagcopy');
+const diagStatus = document.querySelector('#diagstatus');
+const diagList = document.querySelector('#diaglist');
+let diagReportText = '';
+function paintDiagnose(report) {
+  if (!diagList) return;
+  diagList.replaceChildren();
+  const checks = (report && report.checks) || [];
+  for (const c of checks) {
+    const row = document.createElement('div');
+    row.className = 'diagrow ' + (c.status || 'warn');
+    const head = document.createElement('b');
+    head.textContent = (c.status === 'ok' ? '✓ ' : c.status === 'error' ? '✗ ' : '! ') + (c.name || c.id);
+    const sum = document.createElement('span');
+    sum.textContent = '：' + (c.summary || '');
+    row.append(head, sum);
+    if (c.detail) {
+      const det = document.createElement('div');
+      det.className = 'duhint';
+      det.textContent = c.detail;
+      row.append(det);
+    }
+    if (c.hint) {
+      const hint = document.createElement('div');
+      hint.className = 'duhint';
+      hint.textContent = '建议：' + c.hint;
+      row.append(hint);
+    }
+    diagList.append(row);
+  }
+  diagReportText = (report && report.reportText) || '';
+  if (diagStatus) diagStatus.textContent = '诊断完成：' + checks.length + ' 项检查';
+}
+async function runDiagnose() {
+  if (diagStatus) diagStatus.textContent = '正在诊断…';
+  try {
+    const r = await fetch('diagnose', {cache:'no-store'});
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    paintDiagnose(await r.json());
+  } catch (e) {
+    if (diagStatus) diagStatus.textContent = '诊断失败：' + e.message;
+  }
+}
+if (diagBtn) diagBtn.onclick = runDiagnose;
+if (diagCopy) diagCopy.onclick = async () => {
+  if (!diagReportText) { if (diagStatus) diagStatus.textContent = '请先点「一键诊断」生成报告。'; return; }
+  try {
+    await navigator.clipboard.writeText(diagReportText);
+    if (diagStatus) diagStatus.textContent = '已复制脱敏报告到剪贴板。';
+  } catch (e) {
+    if (diagStatus) diagStatus.textContent = '复制失败：' + e.message + '（报告内容见下方诊断列表）';
+  }
+};
+
 const tasksBox = document.querySelector('#tasks');
 const taskList = document.querySelector('#tasklist');
 const questsSvg = document.querySelector('#quests');
@@ -4376,7 +4432,7 @@ function render(position, message, folder = '', map = {}, id = '') {
   if (position) marker.removeAttribute('hidden');
   else marker.setAttribute('hidden', '');
   let note = message;
-  if (off) {
+  if (off && !String(message).startsWith('截图异常：')) {
     const su = Math.max(Math.abs(map.A || 0), Math.abs(map.B || 0)) || 1;
     const sv = Math.max(Math.abs(map.D || 0), Math.abs(map.E || 0)) || 1;
     const overU = position.U < 0 ? -position.U : Math.max(0, position.U - 1);
@@ -4896,8 +4952,14 @@ async function refresh() {
     else if (!data.ID) render(null, '等待进入战局…', data.Logs);
     else if (data.Previous) render(null, '上一局的地图（' + (data.Map.Title || '') + '）· 开一局后自动切图。', data.Folder, data.Map, data.ID);
     else if (!data.Map.Image) render(null, '已识别地图，但这一版还没有它的定位底图。', data.ID);
-    else render(data.Position, data.Error ? '无法读取截图文件夹，请检查路径。' :
-      data.Position ? (data.Manual ? '手动选图 · 最新截图位置（请确认截图属于此地图）' : '当前战局 · 最新截图位置') : '已切图，等待本局截图…', data.Folder, data.Map, data.ID);
+    else {
+      let msg;
+      if (data.ShotIssue) msg = '截图异常：' + data.ShotIssue + (data.ShotHint ? '（' + data.ShotHint + '）' : '');
+      else if (data.Error) msg = '无法读取截图文件夹，请检查路径。';
+      else if (data.Position) msg = data.Manual ? '手动选图 · 最新截图位置（请确认截图属于此地图）' : '当前战局 · 最新截图位置';
+      else msg = '已切图，等待本局截图…';
+      render(data.Position, msg, data.Folder, data.Map, data.ID);
+    }
   } catch {
     if (request === generation) render(null, '连接中断，请检查程序窗口是否仍在运行。');
   }

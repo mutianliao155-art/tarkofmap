@@ -94,6 +94,8 @@ func RegisterMapRoutes(mux *http.ServeMux, env *AppEnv) {
 		}
 		m, supported := mapstate.Maps()[active.ID]
 		var shotAt time.Time
+		var shotDiag mapstate.ShotDiagnostic
+		now := time.Now()
 		if supported && logError == nil && !previous {
 			position, shotAt, err = mapstate.LatestWithTime(env.folderOf(), m, active.Since)
 			if position != nil {
@@ -102,8 +104,15 @@ func RegisterMapRoutes(mux *http.ServeMux, env *AppEnv) {
 				// 分不开（v1.3.11 审查实测：储备站 14/95、街区 3/14 个标定点与 FloorAt 不一致）。
 				// FloorAt 内部在没有 FloorSamples 时原样退回 Floor(y)，所以无样本图零回归；
 				// 与 mapstate.ParsePosition 用的是同一个方法，箭头投影与接口报的楼层不会再分叉。
-				m.Projection = m.FloorAt(position.Y, position.X, position.Z)
+				//
+				// 再经楼层稳定器（清单 07）过一遍滞回容差与切层防抖：楼梯/坡道边界处
+				// 一两厘米的高度抖动不会再让自动楼层来回跳。手动锁层在下面最后覆盖。
+				m.Projection = mapstate.DefaultManager.StabilizeFloor(active.ID, active.Raid, m, *position, now)
 				automation.UpdateLatestShot(position.Name)
+			}
+			// 定位失败或投影越界（地图不匹配）时给出细分原因与恢复建议（清单 08）。
+			if position == nil || position.U < 0 || position.U > 1 || position.V < 0 || position.V > 1 {
+				shotDiag = mapstate.InspectShotStatus(env.folderOf(), m, active.Since)
 			}
 		}
 		mapstate.DefaultManager.SetActive(active.ID, active.Raid)
@@ -139,8 +148,12 @@ func RegisterMapRoutes(mux *http.ServeMux, env *AppEnv) {
 			Phase, Session                            string
 			RaidStarted, RaidEnded                    int64
 			ShotAt                                    int64
+			ShotIssue                                 string `json:"ShotIssue,omitempty"`
+			ShotCode                                  string `json:"ShotCode,omitempty"`
+			ShotHint                                  string `json:"ShotHint,omitempty"`
 		}{position, m, active.ID, message, VisiblePath(env.folderOf(), env.isMobile()), VisiblePath(env.logsOf(), env.isMobile()), logMessage, manual, m.Image, mapstate.FloorKey(m.Projection), manualFloor, m.Floors, active.Raid, previous, active.Side,
-			active.Phase, active.Session, mapstate.UnixMilli(active.Started), mapstate.UnixMilli(active.Ended), mapstate.UnixMilli(shotAt)})
+			active.Phase, active.Session, mapstate.UnixMilli(active.Started), mapstate.UnixMilli(active.Ended), mapstate.UnixMilli(shotAt),
+			shotDiag.Message, shotDiag.Code, shotDiag.Hint})
 	})
 
 	// /route 只做转发：主页面把算好的路线折线 POST 上来，小地图 GET 同一份画出来（手机也一样）。
