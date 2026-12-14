@@ -1,0 +1,99 @@
+# 云端 Windows 检查门禁（清单 38）。
+#
+# 边界（别随手扩）：
+#   * 只做「检查」—— 契约检查 / go vet / go test / 无黑框 GUI 编译自检；
+#   * **不部署**：不调 build.ps1（它会 bump 版本、生成 syso、停旧进程、起新进程），
+#     不启动 TarkovLocalMap.exe，不改 version.go / versioninfo.json / rsrc_windows_amd64.syso；
+#   * 只读仓库：permissions 只给 contents: read，没有 push/token 写入动作。
+#
+# 为什么必须是 windows-latest：项目是 Windows 桌面 Go 应用，internal/winos 引用
+# windows 原生包，Linux runner 上 `go build .` 直接编不过。
+
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+# 连续推送时取消同一 ref 上的旧任务，别让过期的绿/红挡住最新的那次。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  check:
+    name: Windows 检查（契约 / vet / test / GUI 编译）
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Go 1.23.4
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.23.4"
+          cache: true
+
+      - name: 安装 Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 前端契约检查
+        run: |
+          python tools/contract_check.py
+          if ($LASTEXITCODE -ne 0) { throw "contract_check 失败（exit $LASTEXITCODE）" }
+
+      - name: Go 静态检查（go vet）
+        run: |
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { throw "go vet 失败（exit $LASTEXITCODE）" }
+
+      - name: 全仓单元测试（go test）
+        run: |
+          go test -count=1 ./...
+          if ($LASTEXITCODE -ne 0) { throw "go test 失败（exit $LASTEXITCODE）" }
+
+      - name: Windows GUI 编译与 PE 子系统校验
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = 'TarkovLocalMap.ci.exe'
+          try {
+            # 与 build.ps1 的编译参数一致（-H windowsgui 不能省：省了编成控制台子系统，
+            # 双击会挂黑框）。这里只编检查产物，不动版本三件套。
+            go build -trimpath -ldflags "-H windowsgui -s -w" -o $out .
+            if ($LASTEXITCODE -ne 0) { throw "go build 失败（exit $LASTEXITCODE）" }
+            if (-not (Test-Path -LiteralPath $out)) { throw "编译产物 $out 不存在" }
+
+            # 与 build.ps1 相同的 PE 自检：0x3C 取 PE 头偏移，再按 +0x5C 读 Subsystem。
+            $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $out).Path)
+            $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+            if ($pe -le 0 -or ($pe + 0x5C + 2) -gt $bytes.Length) {
+              throw "PE 头偏移 0x$('{0:X}' -f $pe) 越界，不是有效的 PE 文件"
+            }
+            $sub = [BitConverter]::ToInt16($bytes, $pe + 0x5C)
+            Write-Host ("PE offset = 0x{0:X}；Subsystem = {1}" -f $pe, $sub)
+            if ($sub -ne 2) {
+              throw "Subsystem 是 $sub，不是 2（GUI）—— -H windowsgui 没生效，双击会挂黑框"
+            }
+            Write-Host "Subsystem = 2 (GUI) ✓"
+          }
+          finally {
+            # 校验后清理临时产物：既不留大文件，也不让残留 exe 混进后续步骤。
+            if (Test-Path -LiteralPath $out) {
+              Remove-Item -LiteralPath $out -Force
+              Write-Host "已清理临时产物 $out"
+            }
+          }
