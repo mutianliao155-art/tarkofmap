@@ -120,6 +120,7 @@ var allowedExact = map[string]bool{
 	// 页面本身：/phone 会 302 到 /phone/，两者经 path.Clean 都是 "/phone"。
 	"/phone":                      true,
 	"/phone/board":                true,
+	"/phone/map":                  true, // 手机端局域网「只读实时地图」（清单 54）
 	"/phone/snap":                 true,
 	"/phone/loot":                 true,
 	"/phone/find":                 true,
@@ -135,10 +136,13 @@ var allowedExact = map[string]bool{
 // allowedPrefixes 是手机页会用到的静态资源目录。
 // phone.html 里写的是相对页面 "../item-icons/"、"../guide-images/"（页面在 /<token>/phone/），
 // 剥掉令牌前缀之后正好是 "/item-icons/"、"/guide-images/"。
+// "/maps/" 只给手机地图加载只读底图（SVG / PNG）；它仍是静态资源目录，
+// 不含任何桌面控制端点。
 var allowedPrefixes = []string{
 	"/item-icons/",
 	"/guide-images/",
 	"/voice/",
+	"/maps/",
 }
 
 // PathAllowed 判断剥离令牌前缀后的路径要不要放行。

@@ -354,6 +354,292 @@ func phoneLootDeleteMatch(it phone.LootSaved, id, name string) bool {
 	return id != "" && it.ID == id
 }
 
+// phoneMapFloor / phoneMapExtract / phoneMapTask / phoneMapPosition / phoneMapReply
+// 是 GET /phone/map 的回包形状（清单 54：手机端局域网只读实时地图）。
+// 字段刻意只带展示所需的数据：不含 Folder / Logs / 截图文件名等本机路径信息。
+type phoneMapFloor struct {
+	Name     string `json:"name"`
+	Image    string `json:"image"`
+	Svg      string `json:"svg,omitempty"`
+	Key      string `json:"key"`
+	Group    string `json:"group"`
+	SvgGroup string `json:"svgGroup,omitempty"`
+	FloorKey string `json:"floorKey"`
+}
+
+type phoneMapExtract struct {
+	Name    string   `json:"name"`
+	Image   string   `json:"image"`
+	U       float64  `json:"u"`
+	V       float64  `json:"v"`
+	Faction string   `json:"faction"`
+	Need    []string `json:"need,omitempty"`
+}
+
+type phoneMapTask struct {
+	TaskID string  `json:"taskId,omitempty"`
+	Name   string  `json:"name"`
+	Desc   string  `json:"desc,omitempty"`
+	U      float64 `json:"u"`
+	V      float64 `json:"v"`
+	Floor  string  `json:"floor"`
+}
+
+type phoneMapPosition struct {
+	U     float64 `json:"u"`
+	V     float64 `json:"v"`
+	Angle float64 `json:"angle"`
+	X     float64 `json:"x"`
+	Y     float64 `json:"y"`
+	Z     float64 `json:"z"`
+	Out   bool    `json:"out,omitempty"`
+}
+
+type phoneMapReply struct {
+	HasMap     bool              `json:"hasMap"`
+	MapID      string            `json:"mapId,omitempty"`
+	MapName    string            `json:"mapName,omitempty"`
+	Raid       string            `json:"raid,omitempty"`
+	Side       string            `json:"side,omitempty"`
+	Phase      string            `json:"phase,omitempty"`
+	InRaid     bool              `json:"inRaid"`
+	Previous   bool              `json:"previous,omitempty"`
+	Message    string            `json:"message,omitempty"`
+	Image      string            `json:"image,omitempty"`
+	FloorKey   string            `json:"floorKey,omitempty"`
+	FloorName  string            `json:"floorName,omitempty"`
+	FloorImage string            `json:"floorImage,omitempty"`
+	FloorSvg   string            `json:"floorSvg,omitempty"`
+	Position   *phoneMapPosition `json:"position,omitempty"`
+	ShotAt     int64             `json:"shotAt"`
+	Floors     []phoneMapFloor   `json:"floors"`
+	Extracts   []phoneMapExtract `json:"extracts"`
+	Tasks      []phoneMapTask    `json:"tasks"`
+}
+
+// buildPhoneMap 组装手机端只读实时地图的一屏数据。
+//
+// **纯只读**：不写盘、不调 StabilizeFloor / UpdateLatestShot / SetActive / RememberMap。
+// 地图识别顺序与 /position 一致：日志识别 → 手动选图 → 上一局记忆（previous，不采样位置）。
+func buildPhoneMap(env *AppEnv) phoneMapReply {
+	reply := phoneMapReply{Floors: []phoneMapFloor{}, Extracts: []phoneMapExtract{}, Tasks: []phoneMapTask{}}
+	var active mapstate.Raid
+	if logs := env.logsOf(); logs != "" {
+		if found, err := mapstate.DetectRaid(logs); err == nil {
+			active = found
+		}
+	}
+	manual := mapstate.DefaultManager.PickedMap(active.Raid)
+	if manual != "" {
+		active.ID = manual
+	}
+	previous := false
+	if active.ID == "" && manual == "" {
+		if lastID, _ := mapstate.DefaultManager.RememberedMap(); lastID != "" {
+			if _, ok := mapstate.Maps()[lastID]; ok {
+				active.ID, previous = lastID, true
+			}
+		}
+	}
+	reply.Raid, reply.Side, reply.Phase = active.Raid, active.Side, active.Phase
+	reply.InRaid = active.ID != "" && active.Phase == mapstate.PhaseRaid
+	m, supported := mapstate.Maps()[active.ID]
+	if active.ID == "" || !supported {
+		if active.ID == "" {
+			reply.Message = "还没有识别到本局地图（没有游戏日志或还没进战局）"
+		} else {
+			reply.Message = "这张地图当前不可用"
+		}
+		return reply
+	}
+	reply.HasMap = true
+	reply.MapID = active.ID
+	reply.Previous = previous
+	reply.MapName = m.Title
+	if reply.MapName == "" {
+		reply.MapName = m.Name
+	}
+	reply.Image = m.Image
+
+	// 实时采样位置：上一局兜底不做实时扫描（那不是本局的坐标）。
+	var position *mapstate.Position
+	var shotAt time.Time
+	if !previous {
+		if pos, at, err := mapstate.LatestWithTime(env.folderOf(), m, active.Since); err == nil && pos != nil {
+			position, shotAt = pos, at
+			reply.Position = &phoneMapPosition{
+				U: pos.U, V: pos.V, Angle: pos.Angle,
+				X: pos.X, Y: pos.Y, Z: pos.Z,
+				Out: pos.U < 0 || pos.U > 1 || pos.V < 0 || pos.V > 1,
+			}
+			reply.ShotAt = mapstate.UnixMilli(shotAt)
+		}
+	}
+	if previous {
+		reply.Message = "上一局的地图（本局还没开始，暂无实时位置）"
+	}
+
+	// 楼层：手动锁层优先；否则用无状态 FloorAt 按 (y, x, z) 判层（不写稳定器状态）。
+	floorProj := m.Projection
+	manualFloor := mapstate.DefaultManager.ResolveManualFloor(active.ID)
+	if manualFloor != "" {
+		if f, ok := m.FloorByKey(manualFloor); ok {
+			floorProj = f
+		} else {
+			manualFloor = ""
+		}
+	}
+	if manualFloor == "" && position != nil {
+		floorProj = m.FloorAt(position.Y, position.X, position.Z)
+	}
+	reply.FloorKey = mapstate.FloorKey(floorProj)
+	reply.FloorName = floorProj.Name
+	reply.FloorImage = floorProj.Image
+	if reply.FloorImage == "" {
+		reply.FloorImage = m.Image
+	}
+	reply.FloorSvg = floorProj.Svg
+	if reply.FloorSvg == "" {
+		reply.FloorSvg = m.Svg
+	}
+	for _, f := range m.Floors {
+		merged := m.Merge(f)
+		name := f.Name
+		if name == "" {
+			name = merged.Name
+		}
+		reply.Floors = append(reply.Floors, phoneMapFloor{
+			Name:     name,
+			Image:    merged.Image,
+			Svg:      merged.Svg,
+			Key:      f.Key,
+			Group:    f.Group,
+			SvgGroup: f.SvgGroup,
+			FloorKey: mapstate.FloorKey(merged),
+		})
+	}
+
+	// 撤离点：该图全部出口（前端按当前楼层的 image 过滤）。
+	if raw := loadLayerFile(appDir(), "extracts.json"); len(raw) > 0 {
+		var all map[string][]struct {
+			Name    string   `json:"name"`
+			Image   string   `json:"image"`
+			U       float64  `json:"u"`
+			V       float64  `json:"v"`
+			Faction string   `json:"faction"`
+			Need    []string `json:"need"`
+		}
+		if json.Unmarshal(raw, &all) == nil {
+			for _, e := range all[active.ID] {
+				facet := strings.ToLower(strings.TrimSpace(e.Faction))
+				switch facet {
+				case "pmc", "scav", "shared":
+				default:
+					facet = "pmc"
+				}
+				need := make([]string, 0, len(e.Need))
+				for _, n := range e.Need {
+					if s := strings.TrimSpace(n); s != "" {
+						need = append(need, s)
+					}
+				}
+				reply.Extracts = append(reply.Extracts, phoneMapExtract{
+					Name: e.Name, Image: e.Image, U: e.U, V: e.V, Faction: facet, Need: need,
+				})
+			}
+		}
+	}
+
+	// 进行中任务点：task-points.json 为主，没有点位的任务退回 tasks.json 的 zone 中心。
+	reply.Tasks = phoneMapTaskPoints(active.ID)
+	return reply
+}
+
+// phoneMapTaskPoints 收集当前地图上的进行中任务点（轻量只读）。
+func phoneMapTaskPoints(mapID string) []phoneMapTask {
+	out := []phoneMapTask{}
+	state := quest.LoadTaskState()
+	if len(state.IDs) == 0 {
+		return out
+	}
+	active := make(map[string]bool, len(state.IDs))
+	for _, id := range state.IDs {
+		active[id] = true
+	}
+	for _, id := range state.Done {
+		delete(active, id)
+	}
+	if len(active) == 0 {
+		return out
+	}
+	names := map[string]string{}
+	tf := phone.ParseTasks()
+	if tf != nil {
+		for _, task := range tf.Tasks {
+			names[task.ID] = task.Name
+		}
+	}
+	tp := quest.LoadTaskPoints()
+	if tp != nil {
+		for id, name := range tp.Tasks {
+			if names[id] == "" {
+				names[id] = name
+			}
+		}
+	}
+	seen := map[string]bool{}
+	add := func(rec phoneMapTask) {
+		key := rec.TaskID + "|" + rec.Floor + "|" + strconv.FormatFloat(rec.U, 'f', 3, 64) + "," + strconv.FormatFloat(rec.V, 'f', 3, 64)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, rec)
+	}
+	taskHasPoint := map[string]bool{}
+	if tp != nil {
+		for _, p := range tp.PointsOn(mapID) {
+			if p == nil || !active[p.Task] {
+				continue
+			}
+			name := names[p.Task]
+			if name == "" {
+				name = p.Desc
+			}
+			if name == "" {
+				name = p.Task
+			}
+			add(phoneMapTask{TaskID: p.Task, Name: name, Desc: p.Desc, U: p.U, V: p.V, Floor: p.Floor})
+			taskHasPoint[p.Task] = true
+		}
+	}
+	if tf != nil {
+		for _, task := range tf.Tasks {
+			if !active[task.ID] || taskHasPoint[task.ID] {
+				continue
+			}
+			for _, obj := range task.Objectives {
+				for _, z := range obj.Zones {
+					if z.Map != mapID {
+						continue
+					}
+					u, v := z.C[0], z.C[1]
+					if u == 0 && v == 0 && len(z.Poly) > 0 {
+						var su, sv float64
+						for _, pt := range z.Poly {
+							su += pt[0]
+							sv += pt[1]
+						}
+						u, v = su/float64(len(z.Poly)), sv/float64(len(z.Poly))
+					}
+					add(phoneMapTask{TaskID: task.ID, Name: task.Name, Desc: obj.Desc, U: u, V: v, Floor: z.Floor})
+				}
+			}
+		}
+	}
+	return out
+}
+
 func RegisterPhoneRoutes(mux *http.ServeMux, env *AppEnv) {
 	mux.HandleFunc("/phone/", func(w http.ResponseWriter, r *http.Request) {
 		// 清单文件必须和页面同源同目录：手机「添加到主屏幕」后按 standalone 打开，
@@ -412,6 +698,26 @@ func RegisterPhoneRoutes(mux *http.ServeMux, env *AppEnv) {
 			return
 		}
 		phoneWriteBoardBody(w, r, phoneBoardCachedBuild(env, key, mapID))
+	})
+
+	// 手机端局域网只读实时地图（清单 54）：GET /phone/map。
+	// 只读聚合：不写盘、不改任何内存状态，响应里不带本机目录路径。
+	mux.HandleFunc("/phone/map", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		if !phoneAllowOrigin(r) {
+			phoneRejectCrossOrigin(w)
+			return
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			phoneMethodNotAllowed(w)
+			return
+		}
+		reply := buildPhoneMap(env)
+		if r.Method == http.MethodHead {
+			return
+		}
+		json.NewEncoder(w).Encode(reply)
 	})
 
 	// 「抓一张」：按一次游戏截图键 → OCR → 判留不留。整条链路在电脑上跑，手机只拿结果。

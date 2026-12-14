@@ -257,6 +257,84 @@
   body.loot-busy [data-add], body.loot-busy [data-del], body.loot-busy [data-pack] {
     opacity: .55; pointer-events: none;
   }
+  /* ===== 手机端实时地图（清单 54）：只读、纯本地预览楼层 ===== */
+  #tab-map { margin: -12px -12px 0; padding: 0; }
+  .mstatus {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px;
+    padding: 8px 12px; border-bottom: 1px solid var(--line);
+    background: var(--panel); font-size: 12.5px; color: var(--dim);
+  }
+  .mstatus b { color: var(--text); font-size: 13.5px; }
+  .mstatus .fresh { color: var(--keep); }
+  .mstatus .stale { color: var(--accent); }
+  .mstatus .wait { color: var(--dim); }
+  .mstatus .side { color: #9fd7ff; }
+  .floorcaps {
+    display: flex; gap: 6px; padding: 8px 12px; overflow-x: auto;
+    border-bottom: 1px solid var(--line); background: var(--panel);
+  }
+  .floorcaps .ptab { display: inline-flex; align-items: center; gap: 4px; }
+  .mviewport {
+    position: relative; width: 100%; height: 62vh; min-height: 300px;
+    overflow: hidden; background: #0a0f12; touch-action: none;
+    -webkit-user-select: none; user-select: none;
+  }
+  .mstage {
+    position: absolute; left: 0; top: 0; transform-origin: 0 0;
+    will-change: transform;
+  }
+  .mstage .mbase { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  .mstage .mbase svg { width: 100%; height: 100%; display: block; }
+  .mmark {
+    position: absolute; width: 28px; height: 28px; margin: 0; pointer-events: none;
+    transform-origin: 50% 50%; filter: drop-shadow(0 0 4px rgba(255,43,43,.85));
+    z-index: 4;
+  }
+  .mmark svg { width: 100%; height: 100%; display: block; }
+  .mmark.out { opacity: .45; }
+  .mexit {
+    position: absolute; transform: translate(-50%, -50%) scale(var(--mInv,1));
+    display: inline-flex; align-items: center; gap: 3px;
+    padding: 2px 6px; border-radius: 999px; font-size: 11px; line-height: 1.2;
+    white-space: nowrap; color: #d9ffe6; background: rgba(18,43,34,.92);
+    border: 1px solid #66c68d; z-index: 3; pointer-events: auto;
+    max-width: 42vw; overflow: hidden; text-overflow: ellipsis;
+  }
+  .mexit.scav { color: #ffe9c8; background: rgba(58,38,9,.92); border-color: #f0a63c; }
+  .mexit.shared { color: #d6f4fb; background: rgba(13,42,53,.92); border-color: #58c8e0; }
+  .mexit .dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: #66c68d; }
+  .mexit.scav .dot { background: #f0a63c; }
+  .mexit.shared .dot { background: #58c8e0; }
+  .mexit.on { outline: 2px solid #fff3c4; z-index: 5; }
+  .mtask {
+    position: absolute; width: 14px; height: 14px; border-radius: 50%;
+    transform: translate(-50%, -50%) scale(var(--mInv,1));
+    background: #f0b429; border: 2px solid #2b2415;
+    box-shadow: 0 0 6px rgba(240,180,41,.8); z-index: 2; pointer-events: none;
+  }
+  .mhint {
+    position: absolute; left: 12px; right: 66px; bottom: 12px; z-index: 6;
+    padding: 8px 10px; border-radius: 10px; font-size: 12.5px; line-height: 1.45;
+    background: rgba(13,17,20,.92); border: 1px solid var(--line); color: var(--text);
+    display: none;
+  }
+  .mhint.on { display: block; }
+  .mhint .mh-title { color: #ffd9a0; font-weight: 700; margin-bottom: 4px; }
+  .mhint .mh-close { float: right; color: var(--dim); font-size: 14px; padding: 0 4px; }
+  .mctrl {
+    position: absolute; right: 12px; bottom: 12px; z-index: 7;
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .mctrl button {
+    width: 42px; height: 42px; border-radius: 50%;
+    background: rgba(27,34,41,.94); border: 1px solid var(--line);
+    color: var(--text); font-size: 18px; display: flex; align-items: center; justify-content: center;
+  }
+  .mctrl button:active { transform: scale(.95); }
+  .mempty {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    padding: 28px 16px; text-align: center; color: var(--dim); font-size: 14px;
+  }
 </style>
 </head>
 <body>
@@ -314,6 +392,36 @@
     </section>
   </div>
 
+  <!-- 实时地图（清单 54）：局域网只读，不写任何状态 -->
+  <div id="tab-map" style="display:none">
+    <div class="mstatus" id="mstatus">
+      <b id="mMapName">—</b>
+      <span id="mFloorName"></span>
+      <span class="side" id="mSidePhase"></span>
+      <span class="wait" id="mFresh">等待本局截图</span>
+    </div>
+    <div class="floorcaps" id="floorCaps" style="display:none"></div>
+    <div class="mviewport" id="mViewport">
+      <div class="mstage" id="mStage">
+        <div class="mbase" id="mBase"></div>
+        <div id="mOverlay" style="position:absolute;inset:0"></div>
+        <div id="mExits"></div>
+        <div id="mTasks"></div>
+        <div class="mmark" id="mMark" style="display:none">
+          <svg viewBox="0 0 26 26" aria-label="我的位置与朝向"><path d="M13 2 22 22 13 17 4 22Z" fill="#ff2b2b" stroke="#fff3f3" stroke-width="2"/></svg>
+        </div>
+      </div>
+      <div class="mhint" id="mHint"></div>
+      <div class="mctrl">
+        <button id="mZoomIn" title="放大">＋</button>
+        <button id="mZoomOut" title="缩小">－</button>
+        <button id="mLocate" title="定位到我">◎</button>
+        <button id="mReset" title="复位">⟲</button>
+      </div>
+      <div class="mempty" id="mEmpty" style="display:none"></div>
+    </div>
+  </div>
+
   <!-- 任务详情 -->
   <div id="tab-task" style="display:none">
     <div class="empty" id="taskEmpty">从「本局」里点一个任务</div>
@@ -339,6 +447,7 @@
   <button data-tab="board" class="on"><span class="ico">🎒</span>本局</button>
   <button data-tab="task"><span class="ico">📋</span>任务</button>
   <button data-tab="got"><span class="ico">🔍</span>拿到</button>
+  <button data-tab="map"><span class="ico">🗺️</span>地图</button>
 </nav>
 
 <div id="zoom">
@@ -352,7 +461,7 @@
 <script>
 'use strict';
 const $ = id => document.getElementById(id);
-const state = { board: null, tab: 'board', taskID: '', snapped: null, fullscreen: false, pickExpanded: false };
+const state = { board: null, tab: 'board', taskID: '', snapped: null, fullscreen: false, pickExpanded: false, pickTab: 'all', mapFloor: '', mapExit: '' };
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmtMoney = v => v >= 10000 ? (v / 10000).toFixed(1) + ' 万' : String(v || 0);
 
@@ -779,6 +888,603 @@ document.addEventListener('click', ev => {
   }
 });
 
+// ---------------- 实时地图（清单 54） ----------------
+// 纯只读：只打 GET map，切楼层只是本地预览，不发任何写请求。
+const MAP_POLL_MS = 1700;
+const MAP_FAIL_SHOW = 2;
+let mapFail = 0;
+let mapSeq = 0;
+let mapBaseGen = 0;
+const mapSvgCache = new Map();
+const mapView = { z: 1, x: 0, y: 0, w: 0, h: 0, cw: 0, ch: 0, aspect: 1.35, start: null, pinch: null, moved: false, lastTap: 0 };
+
+function mapData() { return state.mapData || null; }
+
+// 与桌面端 app.js 的 suffixOfGroup 同构：从 SVG 组名判断属于哪一层。
+function mapSuffixOfGroup(id) {
+  let s = (id || '').replace(/-locked$/, '').replace(/-(up|down)$/, '');
+  const m = s.match(/-(U|b|[1-5])f?$/);
+  if (m) return m[1] === 'U' ? 'b' : m[1];
+  if (/_(Level|Floor)$/.test(s) || s === 'Basement') return null;
+  return '';
+}
+const MAP_OFF_FLOOR_RE = /^(Underground_Level|First_Floor|Second_Floor|Third_Floor|Fourth_Floor|Fifth_Floor)$/;
+
+function mapSufOf(group) {
+  const g = String(group || '').toLowerCase();
+  if (g.startsWith('basement')) return 'b';
+  if (g.startsWith('ground')) return '';
+  const m = g.match(/^(second|third|fourth|fifth)_floor$/);
+  return m ? {second: '2', third: '3', fourth: '4', fifth: '5'}[m[1]] : null;
+}
+
+const MAP_FLOOR_ALIAS = {
+  '1': ['一层', '地面', 'ground', 'ground_floor', '1'],
+  '0': ['地面', '一层', 'ground', 'ground_floor'],
+  '2': ['二层', '二楼', 'second', 'second_floor', '2'],
+  '3': ['三层', '三楼', 'third', 'third_floor', '3'],
+  '4': ['四层', '四楼', 'fourth', '4'],
+  '5': ['五层', '五楼', 'fifth', '5'],
+  '-1': ['地下', '地下一层', '地下技术层', 'basement', '-1'],
+  '-2': ['地下二层', '地下', 'basement', '-2'],
+  '-3': ['地下三层', '地下', 'basement', '-3'],
+};
+
+function mapFloorMatches(taskFloor, floorKey, floors) {
+  const want = String(taskFloor || '').trim();
+  if (!want) return true;
+  if (!floorKey) return true;
+  if ((floors || []).length < 2) return true;
+  if (want === floorKey) return true;
+  if (floors.some(f => f.floorKey === want)) return false;
+  const floor = floors.find(f => f.floorKey === floorKey);
+  if (!floor) return false;
+  const hay = ((floor.name || '') + ' ' + (floor.group || '') + ' ' + (floor.svgGroup || '')).toLowerCase();
+  const aliases = MAP_FLOOR_ALIAS[want] || [want];
+  return aliases.some(a => hay.indexOf(String(a).toLowerCase()) >= 0);
+}
+
+function mapCurrentFloor() {
+  const d = mapData();
+  const floors = (d && d.floors) || [];
+  if (state.mapFloor) {
+    const f = floors.find(x => x.floorKey === state.mapFloor);
+    if (f) return f;
+  }
+  if (d && d.floorKey) {
+    return floors.find(x => x.floorKey === d.floorKey) || null;
+  }
+  return null;
+}
+
+function mapBaseSrcOf(d, floor) {
+  if (floor) return floor.svg || d.floorSvg || floor.image || d.image || '';
+  return d.floorSvg || d.image || d.floorImage || '';
+}
+
+function mapFloorImageOf(d, floor) {
+  if (floor) return floor.image || d.image || '';
+  return d.floorImage || d.image || '';
+}
+
+function mapFloorLabelOf(d, floor) {
+  if (floor && floor.name) return floor.name;
+  return d.floorName || '';
+}
+
+// 把内联 SVG 的楼层组切成当前楼层（与 app.js 的 setSvgGroups 同一套规则）。
+function applyMapSvgGroups(node, floor, floors, autoKey) {
+  const curKey = floor ? floor.floorKey : autoKey;
+  const groups = (floors || []).filter(f => f.group || f.svgGroup);
+  if (!groups.length) {
+    for (const g of node.querySelectorAll('g[id]')) {
+      const s = mapSuffixOfGroup(g.id);
+      if (MAP_OFF_FLOOR_RE.test(g.id) || ['b', '1', '2', '3', '4', '5'].includes(s)) g.style.display = 'none';
+    }
+    return;
+  }
+  const curFloor = floor || (floors || []).find(f => f.floorKey === curKey) || null;
+  const curSuf = curFloor ? mapSufOf(curFloor.group) : null;
+  for (const g of node.querySelectorAll('g[id]')) {
+    const f = groups.find(x => x.svgGroup === g.id || x.group === g.id);
+    if (f) {
+      g.style.display = f.floorKey === curKey ? '' : 'none';
+      continue;
+    }
+    const s = mapSuffixOfGroup(g.id);
+    if (s === null || curSuf === null) continue;
+    g.style.display = s === curSuf ? '' : 'none';
+  }
+}
+
+function mapAspectFromSvg(node) {
+  const vb = (node.getAttribute('viewBox') || '').trim().split(/[\s,]+/).map(Number);
+  if (vb.length === 4 && vb[2] > 0 && vb[3] > 0) return vb[2] / vb[3];
+  const w = parseFloat(node.getAttribute('width') || '0');
+  const h = parseFloat(node.getAttribute('height') || '0');
+  if (w > 0 && h > 0) return w / h;
+  return mapView.aspect;
+}
+
+function fitMapStage(recenter) {
+  const vp = $('mViewport');
+  const stage = $('mStage');
+  if (!vp || !stage) return;
+  const cw = vp.clientWidth || window.innerWidth;
+  const ch = vp.clientHeight || Math.round(window.innerHeight * 0.6);
+  let cu = 0.5, cv = 0.5;
+  if (!recenter && mapView.w > 0 && mapView.cw > 0) {
+    cu = (mapView.cw / 2 - mapView.x) / (mapView.w * mapView.z);
+    cv = (mapView.ch / 2 - mapView.y) / (mapView.h * mapView.z);
+  }
+  const aspect = mapView.aspect > 0 ? mapView.aspect : 1.35;
+  let w, h;
+  if (cw / ch > aspect) { h = ch; w = ch * aspect; }
+  else { w = cw; h = cw / aspect; }
+  mapView.cw = cw; mapView.ch = ch; mapView.w = w; mapView.h = h;
+  if (recenter || !Number.isFinite(cu) || !Number.isFinite(cv)) { cu = 0.5; cv = 0.5; }
+  stage.style.width = w + 'px';
+  stage.style.height = h + 'px';
+  mapView.x = cw / 2 - cu * w * mapView.z;
+  mapView.y = ch / 2 - cv * h * mapView.z;
+  clampMapView();
+  applyMapView();
+}
+
+function clampMapView() {
+  const sw = mapView.w * mapView.z, sh = mapView.h * mapView.z;
+  if (sw <= mapView.cw) mapView.x = (mapView.cw - sw) / 2;
+  else mapView.x = Math.min(0, Math.max(mapView.cw - sw, mapView.x));
+  if (sh <= mapView.ch) mapView.y = (mapView.ch - sh) / 2;
+  else mapView.y = Math.min(0, Math.max(mapView.ch - sh, mapView.y));
+}
+
+function applyMapView() {
+  const stage = $('mStage');
+  if (!stage) return;
+  stage.style.transform = 'translate(' + mapView.x + 'px, ' + mapView.y + 'px) scale(' + mapView.z + ')';
+  stage.style.setProperty('--mInv', String(1 / mapView.z));
+}
+
+function mapZoomAt(z, cx, cy) {
+  const z0 = mapView.z;
+  const z1 = Math.max(1, Math.min(4, z));
+  if (z1 === z0) return;
+  const vp = $('mViewport');
+  const r = vp.getBoundingClientRect();
+  const fx = cx - r.left, fy = cy - r.top;
+  mapView.x = fx - (fx - mapView.x) * (z1 / z0);
+  mapView.y = fy - (fy - mapView.y) * (z1 / z0);
+  mapView.z = z1;
+  clampMapView();
+  applyMapView();
+}
+
+function mapCenterOn(u, v, z) {
+  const vp = $('mViewport');
+  if (!vp || !mapView.w) return;
+  const target = Math.max(1, Math.min(4, z || mapView.z));
+  const cu = Math.min(1, Math.max(0, Number.isFinite(u) ? u : 0.5));
+  const cv = Math.min(1, Math.max(0, Number.isFinite(v) ? v : 0.5));
+  mapView.z = target;
+  mapView.x = mapView.cw / 2 - cu * mapView.w * target;
+  mapView.y = mapView.ch / 2 - cv * mapView.h * target;
+  clampMapView();
+  applyMapView();
+}
+
+async function renderMapBase(src, floor, floors, autoKey) {
+  const gen = ++mapBaseGen;
+  const base = $('mBase');
+  if (!base) return;
+  if (!src) { base.textContent = ''; return; }
+  const url = '../' + String(src).replace(/^\/+/, '');
+  if (/\.svg(\?|$)/i.test(src)) {
+    let node = mapSvgCache.get(url);
+    if (!node) {
+      try {
+        const ctl = new AbortController();
+        const timer = setTimeout(() => ctl.abort(), 8000);
+        let text = '';
+        try {
+          const resp = await fetch(url, {signal: ctl.signal});
+          if (!resp.ok) throw new Error('HTTP ' + resp.status);
+          text = await resp.text();
+        } finally { clearTimeout(timer); }
+        const doc = new DOMParser().parseFromString(text, 'image/svg+xml');
+        node = doc.documentElement;
+        if (!node || node.nodeName.toLowerCase() !== 'svg') throw new Error('bad svg');
+        node.removeAttribute('width');
+        node.removeAttribute('height');
+        mapSvgCache.set(url, node);
+      } catch (e) {
+        if (gen !== mapBaseGen) return;
+        // SVG 取不到就退回 <img> 直接加载同一地址。
+        const img = new Image();
+        img.className = 'mbase';
+        img.alt = '';
+        img.onload = () => {
+          if (gen !== mapBaseGen) return;
+          mapView.aspect = (img.naturalWidth && img.naturalHeight) ? img.naturalWidth / img.naturalHeight : mapView.aspect;
+          fitMapStage(false);
+        };
+        img.src = url;
+        base.textContent = '';
+        base.appendChild(img);
+        return;
+      }
+    }
+    if (gen !== mapBaseGen) return;
+    if (base.firstElementChild !== node) {
+      base.textContent = '';
+      base.appendChild(node);
+    }
+    mapView.aspect = mapAspectFromSvg(node);
+    applyMapSvgGroups(node, floor, floors, autoKey);
+    fitMapStage(false);
+    return;
+  }
+  const img = new Image();
+  img.className = 'mbase';
+  img.alt = '';
+  img.onload = () => {
+    if (gen !== mapBaseGen) return;
+    mapView.aspect = (img.naturalWidth && img.naturalHeight) ? img.naturalWidth / img.naturalHeight : mapView.aspect;
+    fitMapStage(false);
+  };
+  img.onerror = () => { if (gen === mapBaseGen && base.firstElementChild === img) base.textContent = ''; };
+  img.src = url;
+  base.textContent = '';
+  base.appendChild(img);
+}
+
+function renderMapStatus() {
+  const d = mapData();
+  const mapName = $('mMapName'), floorName = $('mFloorName'), sidePhase = $('mSidePhase'), fresh = $('mFresh');
+  if (!d) return;
+  const floor = mapCurrentFloor();
+  const floors = d.floors || [];
+  if (mapName) mapName.textContent = d.hasMap ? (d.mapName || d.mapId || '地图') : '未识别到地图';
+  if (floorName) {
+    const fl = mapFloorLabelOf(d, floor);
+    const preview = state.mapFloor && floors.some(f => f.floorKey === state.mapFloor);
+    floorName.textContent = d.hasMap && fl ? '· ' + fl + '（' + (preview ? '预览' : '自动') + '）' : '';
+  }
+  if (sidePhase) {
+    const side = d.side === 'scav' ? 'Scav' : d.side === 'pmc' ? 'PMC' : '';
+    const phaseMap = {raid: '战局中', loading: '加载中', menu: '菜单'};
+    const bits = [side, phaseMap[d.phase] || d.phase || ''].filter(Boolean);
+    sidePhase.textContent = bits.join(' · ');
+  }
+  if (fresh) {
+    if (!d.hasMap) { fresh.textContent = ''; fresh.className = 'wait'; }
+    else if (!d.position) { fresh.textContent = '等待本局截图'; fresh.className = 'wait'; }
+    else { tickMapFresh(); }
+  }
+}
+
+function tickMapFresh() {
+  const d = mapData();
+  const fresh = $('mFresh');
+  if (!d || !fresh) return;
+  if (!d.hasMap) return;
+  if (!d.position || !d.shotAt) { fresh.textContent = '等待本局截图'; fresh.className = 'wait'; return; }
+  const age = Math.max(0, Date.now() - Number(d.shotAt));
+  const sec = Math.round(age / 1000);
+  if (sec <= 8) { fresh.textContent = '刚刚更新'; fresh.className = 'fresh'; }
+  else { fresh.textContent = '已 ' + sec + ' 秒未更新'; fresh.className = 'stale'; }
+}
+
+function renderFloorCaps(d) {
+  const bar = $('floorCaps');
+  if (!bar) return;
+  const floors = d.floors || [];
+  if (!d.hasMap || floors.length < 2) { bar.style.display = 'none'; bar.textContent = ''; return; }
+  // 只有「跟随自动」= 不预览任何楼层；点了某个楼层才是本地预览高亮。
+  const curKey = state.mapFloor && floors.some(f => f.floorKey === state.mapFloor) ? state.mapFloor : '';
+  const sig = floors.map(f => f.floorKey + '|' + f.name).join(',') + '#' + curKey;
+  if (bar.dataset.sig !== sig) {
+    bar.dataset.sig = sig;
+    bar.textContent = '';
+    const mk = (label, key) => {
+      const b = document.createElement('button');
+      b.className = 'ptab' + (key === curKey ? ' on' : '');
+      b.dataset.floor = key;
+      b.textContent = label;
+      b.onclick = () => {
+        state.mapFloor = key;
+        state.mapExit = '';
+        renderMap(true);
+      };
+      return b;
+    };
+    bar.appendChild(mk('跟随自动', ''));
+    for (const f of floors) bar.appendChild(mk(f.name || f.image || '楼层', f.floorKey));
+  }
+  bar.style.display = '';
+}
+
+function showMapExitHint(name) {
+  const hint = $('mHint');
+  const d = mapData();
+  if (!hint) return;
+  if (!name || !d) { hint.classList.remove('on'); hint.textContent = ''; return; }
+  const ex = (d.extracts || []).find(e => e.name === name);
+  if (!ex) { hint.classList.remove('on'); hint.textContent = ''; return; }
+  hint.textContent = '';
+  const close = document.createElement('button');
+  close.className = 'mh-close';
+  close.textContent = '✕';
+  close.onclick = () => { state.mapExit = ''; hint.classList.remove('on'); };
+  const title = document.createElement('div');
+  title.className = 'mh-title';
+  title.textContent = ex.name || '';
+  hint.appendChild(close);
+  hint.appendChild(title);
+  const factionText = ex.faction === 'shared' ? 'PMC 与 Scav 共用' : ex.faction === 'scav' ? '仅 Scav 可用' : '仅 PMC 可用';
+  const meta = document.createElement('div');
+  meta.textContent = factionText + (ex.need && ex.need.length ? ' · 条件：' : '');
+  hint.appendChild(meta);
+  (ex.need || []).forEach(n => {
+    const row = document.createElement('div');
+    row.textContent = '· ' + n;
+    hint.appendChild(row);
+  });
+  hint.classList.add('on');
+}
+
+function renderMapOverlay(d, floor, floorKey, floorImage) {
+  const exitsEl = $('mExits'), tasksEl = $('mTasks'), mark = $('mMark');
+  const floors = d.floors || [];
+  if (exitsEl) {
+    exitsEl.textContent = '';
+    const list = (d.extracts || []).filter(e => String(e.image || '') === String(floorImage || ''));
+    for (const e of list) {
+      const el = document.createElement('button');
+      const facet = e.faction === 'scav' ? 'scav' : e.faction === 'shared' ? 'shared' : 'pmc';
+      el.className = 'mexit ' + facet + (state.mapExit === e.name ? ' on' : '');
+      const dot = document.createElement('span');
+      dot.className = 'dot';
+      el.appendChild(dot);
+      const text = document.createElement('span');
+      text.textContent = e.name || '';
+      el.appendChild(text);
+      el.style.left = (Number(e.u) * 100) + '%';
+      el.style.top = (Number(e.v) * 100) + '%';
+      el.onclick = (ev) => {
+        ev.stopPropagation();
+        state.mapExit = state.mapExit === e.name ? '' : e.name;
+        renderMapOverlay(mapData(), mapCurrentFloor(), mapCurrentFloorKey(), mapFloorImageOf(mapData(), mapCurrentFloor()));
+      };
+      exitsEl.appendChild(el);
+    }
+  }
+  if (tasksEl) {
+    tasksEl.textContent = '';
+    const list = (d.tasks || []).filter(t => mapFloorMatches(t.floor, floorKey, floors));
+    for (const t of list) {
+      const dot = document.createElement('div');
+      dot.className = 'mtask';
+      dot.title = t.name || '';
+      dot.style.left = (Number(t.u) * 100) + '%';
+      dot.style.top = (Number(t.v) * 100) + '%';
+      tasksEl.appendChild(dot);
+    }
+  }
+  if (mark) {
+    const p = d.position;
+    const onThisFloor = !!p && (!floor || !d.floorKey || floor.floorKey === d.floorKey);
+    if (!p || !onThisFloor) {
+      mark.style.display = 'none';
+    } else {
+      const pad = 0.022;
+      const u = Math.min(1 - pad, Math.max(pad, Number(p.u)));
+      const v = Math.min(1 - pad, Math.max(pad, Number(p.v)));
+      mark.style.display = '';
+      mark.classList.toggle('out', !!p.out);
+      mark.style.left = (u * 100) + '%';
+      mark.style.top = (v * 100) + '%';
+      mark.style.transform = 'translate(-50%, -50%) rotate(' + (Number(p.angle) || 0) + 'deg) scale(var(--mInv,1))';
+    }
+  }
+  showMapExitHint(state.mapExit);
+}
+
+function mapCurrentFloorKey() {
+  const d = mapData();
+  if (!d) return '';
+  const floor = mapCurrentFloor();
+  return floor ? floor.floorKey : (d.floorKey || '');
+}
+
+function renderMap(resetView) {
+  const d = mapData();
+  const empty = $('mEmpty');
+  if (!d) return;
+  renderMapStatus();
+  renderFloorCaps(d);
+  if (!d.hasMap) {
+    if (empty) {
+      empty.style.display = '';
+      empty.textContent = d.message || '还没有识别到本局地图';
+    }
+    const base = $('mBase'), exitsEl = $('mExits'), tasksEl = $('mTasks'), mark = $('mMark');
+    if (base) base.textContent = '';
+    if (exitsEl) exitsEl.textContent = '';
+    if (tasksEl) tasksEl.textContent = '';
+    if (mark) mark.style.display = 'none';
+    return;
+  }
+  if (empty) empty.style.display = 'none';
+  const floors = d.floors || [];
+  const floor = mapCurrentFloor();
+  const floorKey = mapCurrentFloorKey();
+  const floorImage = mapFloorImageOf(d, floor);
+  const src = mapBaseSrcOf(d, floor);
+  renderMapOverlay(d, floor, floorKey, floorImage);
+  if (resetView) {
+    mapView.z = 1;
+    fitMapStage(true);
+  }
+  renderMapBase(src, floor, floors, d.floorKey || '');
+}
+
+async function loadMap(force) {
+  if (document.hidden && !force) return;
+  if (state.tab !== 'map' && !force) return;
+  const seq = ++mapSeq;
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 8000);
+  try {
+    const r = await fetch('map', {signal: ctl.signal});
+    if (seq !== mapSeq) return;
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const data = await r.json();
+    if (seq !== mapSeq) return;
+    const first = !state.mapData || state.mapData.mapId !== data.mapId;
+    if (first) {
+      state.mapFloor = '';
+      state.mapExit = '';
+      mapView.aspect = 1.35;
+    }
+    state.mapData = data;
+    mapFail = 0;
+    syncLinkBar();
+    if (state.tab === 'map') renderMap(first);
+  } catch (e) {
+    if (seq !== mapSeq) return;
+    mapFail++;
+    if (mapFail >= MAP_FAIL_SHOW) syncLinkBar();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function mapTouchCenter(t1, t2) {
+  const dx = t2.clientX - t1.clientX, dy = t2.clientY - t1.clientY;
+  return {dist: Math.sqrt(dx * dx + dy * dy) || 1, cx: (t1.clientX + t2.clientX) / 2, cy: (t1.clientY + t2.clientY) / 2};
+}
+
+function bindMapGestures() {
+  const vp = $('mViewport');
+  if (!vp) return;
+  vp.addEventListener('touchstart', ev => {
+    if (state.tab !== 'map') return;
+    if (ev.touches.length >= 2) {
+      const g = mapTouchCenter(ev.touches[0], ev.touches[1]);
+      const r = vp.getBoundingClientRect();
+      mapView.pinch = {
+        dist: g.dist, scale: mapView.z, x: mapView.x, y: mapView.y,
+        fx: g.cx - r.left, fy: g.cy - r.top,
+      };
+      mapView.start = null;
+      mapView.moved = true;
+    } else if (ev.touches.length === 1) {
+      const t = ev.touches[0];
+      mapView.start = {x: t.clientX, y: t.clientY, vx: mapView.x, vy: mapView.y};
+      mapView.pinch = null;
+      mapView.moved = false;
+    }
+  }, {passive: true});
+
+  vp.addEventListener('touchmove', ev => {
+    if (state.tab !== 'map') return;
+    if (ev.touches.length >= 2 && mapView.pinch) {
+      ev.preventDefault();
+      const p = mapView.pinch;
+      const g = mapTouchCenter(ev.touches[0], ev.touches[1]);
+      const s = Math.max(1, Math.min(4, p.scale * (g.dist / p.dist)));
+      if (s <= 1.001) {
+        mapView.z = 1;
+        mapView.x = (mapView.cw - mapView.w) / 2;
+        mapView.y = (mapView.ch - mapView.h) / 2;
+      } else {
+        mapView.z = s;
+        mapView.x = p.fx - (p.fx - p.x) * (s / p.scale);
+        mapView.y = p.fy - (p.fy - p.y) * (s / p.scale);
+      }
+      clampMapView();
+      applyMapView();
+      return;
+    }
+    if (ev.touches.length === 1 && mapView.start) {
+      const t = ev.touches[0];
+      const dx = t.clientX - mapView.start.x, dy = t.clientY - mapView.start.y;
+      if (Math.abs(dx) > 8 || Math.abs(dy) > 8) mapView.moved = true;
+      if (mapView.z > 1.02 || mapView.moved) {
+        ev.preventDefault();
+        if (mapView.z > 1.02) {
+          mapView.x = mapView.start.vx + dx;
+          mapView.y = mapView.start.vy + dy;
+          clampMapView();
+          applyMapView();
+        }
+      }
+    }
+  }, {passive: false});
+
+  vp.addEventListener('touchend', ev => {
+    if (state.tab !== 'map') return;
+    if (ev.touches.length === 1 && mapView.pinch) {
+      const t = ev.touches[0];
+      mapView.start = {x: t.clientX, y: t.clientY, vx: mapView.x, vy: mapView.y};
+      mapView.pinch = null;
+      return;
+    }
+    if (ev.touches.length > 0) return;
+    const wasPinch = !!mapView.pinch;
+    const moved = mapView.moved;
+    mapView.pinch = null;
+    mapView.start = null;
+    mapView.moved = false;
+    if (wasPinch || moved) return;
+    const t = ev.changedTouches && ev.changedTouches[0];
+    if (!t) return;
+    const now = Date.now();
+    if (now - mapView.lastTap < 320) {
+      mapView.lastTap = 0;
+      if (mapView.z > 1.02) {
+        mapView.z = 1;
+        fitMapStage(true);
+      } else {
+        mapZoomAt(2.4, t.clientX, t.clientY);
+      }
+      return;
+    }
+    mapView.lastTap = now;
+  });
+
+  const zoomBtn = (id, factor) => {
+    const b = $(id);
+    if (!b) return;
+    b.onclick = () => {
+      const r = vp.getBoundingClientRect();
+      mapZoomAt(mapView.z * factor, r.left + r.width / 2, r.top + r.height / 2);
+    };
+  };
+  zoomBtn('mZoomIn', 1.35);
+  zoomBtn('mZoomOut', 1 / 1.35);
+  const resetBtn = $('mReset');
+  if (resetBtn) resetBtn.onclick = () => { mapView.z = 1; fitMapStage(true); };
+  const locateBtn = $('mLocate');
+  if (locateBtn) locateBtn.onclick = () => {
+    const d = mapData();
+    if (!d || !d.position) { toast('还没有本局位置：进战局后按截图键截一张'); return; }
+    const floor = mapCurrentFloor();
+    if (floor && d.floorKey && floor.floorKey !== d.floorKey) {
+      state.mapFloor = '';
+      renderMap(false);
+    }
+    mapCenterOn(Number(d.position.u), Number(d.position.v), Math.max(mapView.z, 2.2));
+    toast('已定位到我的位置');
+  };
+  window.addEventListener('resize', () => { if (state.tab === 'map') fitMapStage(false); });
+  window.addEventListener('orientationchange', () => {
+    if (state.tab !== 'map') return;
+    setTimeout(() => fitMapStage(false), 200);
+  });
+}
+
 // ---------------- 返回栈 ----------------
 // 壳（APK）里没有浏览器工具栏，系统返回键原来直接把 App 退掉。这里把「往回一层」做成
 // 一个可被壳调用的函数：window.__back() 返回 true=这一层我处理了，false=已经到底了。
@@ -986,6 +1692,7 @@ $('zoom').addEventListener('touchend', ev => {
 function backLayer() {
   if (zoomOpen()) return 'zoom';
   if (state.tab === 'task' && state.taskID) return 'task';
+  if (state.tab === 'map') return 'tab';
   if (state.tab !== 'board') return 'tab';
   return '';
 }
@@ -1012,11 +1719,14 @@ function switchTab(tab, fromBack) {
   // 从「本局」切到别的 tab 时补一条历史，浏览器/PWA 的系统返回键才有东西可退。
   // fromBack=true 是 __back()/popstate 自己调回来的，再 push 会让按一次返回永远退不出去。
   if (!fromBack && tab !== 'board' && state.tab !== tab) pushLayer();
+  const prevTab = state.tab;
   state.tab = tab;
   document.querySelectorAll('nav button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
   $('tab-board').style.display = tab === 'board' ? '' : 'none';
   $('tab-got').style.display = tab === 'got' ? '' : 'none';
-  // 抓图行只在「本局」用得上：切到任务/拿到就收起，把这 52px 还给内容
+  const mapTab = $('tab-map');
+  if (mapTab) mapTab.style.display = tab === 'map' ? '' : 'none';
+  // 抓图行只在「本局」用得上：切到任务/拿到/地图就收起，把这 52px 还给内容
   const snapRow = $('snapRow');
   if (snapRow) snapRow.style.display = tab === 'board' ? '' : 'none';
   if (tab === 'task') {
@@ -1024,6 +1734,11 @@ function switchTab(tab, fromBack) {
     renderTask();
   } else {
     $('tab-task').style.display = 'none';
+  }
+  if (tab === 'map') {
+    if (prevTab !== 'map' && state.mapData) renderMap(!mapView.w);
+    loadMap(true);
+    setTimeout(() => { if (state.tab === 'map') fitMapStage(!mapView.w); }, 0);
   }
   syncBackBtn();
 }
@@ -1091,6 +1806,13 @@ function showLinkBar(on) {
   if (bar) bar.style.display = on ? '' : 'none';
 }
 
+// 两条轮询线（本局 3s / 地图 1.7s）共用同一根重连提示条：任一条连上就收起，
+// 任一条连续失败到阈值再亮起 —— 不能互相把对方的告警清掉。
+function syncLinkBar() {
+  const down = boardFail >= LINK_FAIL_SHOW || mapFail >= MAP_FAIL_SHOW;
+  showLinkBar(down);
+}
+
 // 局内计时：只改 #elapsedText 这一个文本节点，不重写整行、不碰其它 DOM。
 function tickElapsed() {
   const el = $('elapsedText');
@@ -1115,7 +1837,7 @@ async function loadBoard(force) {
     if (r.status === 304) {
       // 数据没变：跳过 DOM 重建，这才是「3 秒一刷打断点击/详情页滚回顶上」的根治
       boardFail = 0;
-      showLinkBar(false);
+      syncLinkBar();
       return;
     }
     if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -1126,13 +1848,13 @@ async function loadBoard(force) {
     state.board = data;
     boardClock = { elapsed: Number(data.elapsed) || 0, at: Date.now() };
     boardFail = 0;
-    showLinkBar(false);
+    syncLinkBar();
     renderBoard();
     if (state.tab === 'task' && state.taskID) renderTask();
   } catch (e) {
     if (seq !== boardSeq) return;
     boardFail++;
-    if (boardFail >= LINK_FAIL_SHOW) showLinkBar(true);
+    if (boardFail >= LINK_FAIL_SHOW) syncLinkBar();
   } finally {
     clearTimeout(timer);
   }
@@ -1142,9 +1864,17 @@ loadBoard();
 syncBackBtn();
 syncSnapBtn();
 syncQClear();
+bindMapGestures();
 setInterval(() => loadBoard(false), 3000);
+setInterval(() => { if (state.tab === 'map' && !document.hidden) loadMap(false); }, MAP_POLL_MS);
+setInterval(() => { if (state.tab === 'map') tickMapFresh(); }, 1000);
 setInterval(tickElapsed, 1000);   // 局内秒表：本地递增，不重新拉 board
-document.addEventListener('visibilitychange', () => { if (!document.hidden) loadBoard(); });
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    loadBoard();
+    if (state.tab === 'map') loadMap(false);
+  }
+});
 </script>
 </body>
 </html>

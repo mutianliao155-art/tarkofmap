@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"tarkovmap/internal/mapstate"
+	"tarkovmap/internal/phone"
 	"tarkovmap/internal/quest"
 )
 
@@ -602,6 +604,199 @@ func TestTasksSelectedExplicitRemoveDoneWins(t *testing.T) {
 	}
 	if idSet(quest.LoadTaskState().Done)[conflictTaskC] {
 		t.Fatalf("重启后 C 又被判成完成：%v", quest.LoadTaskState().Done)
+	}
+}
+
+// ===== 清单 54：手机端局域网只读实时地图（GET /phone/map）=====
+
+// phoneMapFixture 在临时程序目录里建一局「工厂二楼」夹具，返回 mux 与临时目录。
+func phoneMapFixture(t *testing.T) (*http.ServeMux, string) {
+	t.Helper()
+	dir := useTempExeFolder(t)
+	withMapChoice(t, "factory4_day")
+	// 进行中任务：往事速递在工厂有点位（task-points.json 的 factory4_day）。
+	writeJSON(t, filepath.Join(dir, "tasks-selected.json"), map[string]any{
+		"ids":  []string{"59674eb386f774539f14813a"},
+		"done": []string{},
+	})
+	// 工厂二楼高度带 3.2~6.3：y=4.5 应判「二楼」。
+	syncShot(t, dir, 10, 4.5, 20)
+	mux := http.NewServeMux()
+	RegisterPhoneRoutes(mux, &AppEnv{Folder: dir, Logs: filepath.Join(dir, "missing-logs")})
+	return mux, dir
+}
+
+type phoneMapTestReply struct {
+	HasMap   bool   `json:"hasMap"`
+	MapID    string `json:"mapId"`
+	MapName  string `json:"mapName"`
+	FloorKey string `json:"floorKey"`
+	Floor    string `json:"floorName"`
+	ShotAt   int64  `json:"shotAt"`
+	Position *struct {
+		U     float64 `json:"u"`
+		V     float64 `json:"v"`
+		Angle float64 `json:"angle"`
+	} `json:"position"`
+	Floors   []map[string]any `json:"floors"`
+	Extracts []map[string]any `json:"extracts"`
+	Tasks    []map[string]any `json:"tasks"`
+}
+
+// TestPhoneMapRouteReadOnlyPayload：GET /phone/map 必须是 200 JSON，
+// 带正确的位置/朝向/楼层/撤离点/任务点，且 **绝不泄露** 截图目录或日志目录路径。
+func TestPhoneMapRouteReadOnlyPayload(t *testing.T) {
+	mux, dir := phoneMapFixture(t)
+	rec := contractDo(t, mux, http.MethodGet, "/phone/map", "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /phone/map 状态码 %d，body=%q", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Fatalf("/phone/map 的 Content-Type 不是 JSON：%q", ct)
+	}
+	if cc := rec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("/phone/map 必须 no-store，实际 %q", cc)
+	}
+	var got phoneMapTestReply
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("/phone/map 回包不是合法 JSON：%v body=%q", err, rec.Body.String())
+	}
+	if !got.HasMap || got.MapID != "factory4_day" || got.MapName != "工厂" {
+		t.Fatalf("地图识别不对：%+v", got)
+	}
+	if got.Position == nil {
+		t.Fatalf("/phone/map 应带实时位置：%q", rec.Body.String())
+	}
+	m, ok := mapstate.Maps()["factory4_day"]
+	if !ok {
+		t.Fatal("maps.json 缺少 factory4_day")
+	}
+	wantU := m.A*10 + m.B*20 + m.C
+	wantV := m.D*10 + m.E*20 + m.F
+	if abs64(got.Position.U-wantU) > 1e-6 || abs64(got.Position.V-wantV) > 1e-6 {
+		t.Fatalf("位置投影不对：got=(%v,%v) want=(%v,%v)", got.Position.U, got.Position.V, wantU, wantV)
+	}
+	if got.Position.Angle == 0 {
+		t.Fatalf("朝向角度不应为 0（朝向箭头会指错）：%+v", got.Position)
+	}
+	if got.ShotAt <= 0 {
+		t.Fatalf("shotAt 应是毫秒时间戳，实际 %d", got.ShotAt)
+	}
+	if got.Floor != "二楼" {
+		t.Fatalf("y=4.5 应判二楼，实际 %q（floorKey=%q）", got.Floor, got.FloorKey)
+	}
+	if len(got.Floors) != 4 {
+		t.Fatalf("工厂应有 4 层元数据，实际 %d：%v", len(got.Floors), got.Floors)
+	}
+	for _, key := range []string{"name", "image", "key", "group", "floorKey"} {
+		if _, ok := got.Floors[0][key]; !ok {
+			t.Fatalf("floors[0] 缺少字段 %q：%v", key, got.Floors[0])
+		}
+	}
+	// 底图组切换要靠 svgGroup（工厂四层共用 Factory.svg）：缺了它手机端只能看到整张叠图。
+	if got.Floors[1]["svgGroup"] != "main" {
+		t.Fatalf("floors[1] 应带 svgGroup=main（工厂地面层），实际 %v", got.Floors[1]["svgGroup"])
+	}
+	if len(got.Extracts) == 0 {
+		t.Fatal("factory4_day 应返回撤离点清单")
+	}
+	for _, key := range []string{"name", "image", "u", "v", "faction"} {
+		if _, ok := got.Extracts[0][key]; !ok {
+			t.Fatalf("extracts[0] 缺少字段 %q：%v", key, got.Extracts[0])
+		}
+	}
+	if len(got.Tasks) == 0 {
+		t.Fatal("进行中任务「往事速递」在工厂应有点位")
+	}
+	for _, key := range []string{"name", "u", "v", "floor"} {
+		if _, ok := got.Tasks[0][key]; !ok {
+			t.Fatalf("tasks[0] 缺少字段 %q：%v", key, got.Tasks[0])
+		}
+	}
+
+	// 隐私红线：响应体绝不能包含本机目录路径。
+	body := rec.Body.String()
+	for _, leak := range []string{dir, strings.ReplaceAll(dir, `\`, `\\`), "missing-logs"} {
+		if leak != "" && strings.Contains(body, leak) {
+			t.Fatalf("/phone/map 泄露了本机路径 %q：%s", leak, body)
+		}
+	}
+	if strings.Contains(body, `"Folder"`) || strings.Contains(body, `"Logs"`) {
+		t.Fatalf("/phone/map 不应有 Folder/Logs 字段：%s", body)
+	}
+}
+
+func abs64(v float64) float64 {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+// TestPhoneMapMethodAndCrossSite：写方法 405 JSON，跨站请求 403 JSON。
+func TestPhoneMapMethodAndCrossSite(t *testing.T) {
+	mux, _ := phoneMapFixture(t)
+
+	post := contractDo(t, mux, http.MethodPost, "/phone/map", `{}`)
+	if post.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /phone/map 应 405，实际 %d", post.Code)
+	}
+	var errBody struct {
+		OK    bool   `json:"ok"`
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(post.Body.Bytes(), &errBody); err != nil || errBody.OK || errBody.Error == "" {
+		t.Fatalf("POST /phone/map 405 应是 JSON 错误：%q（%v）", post.Body.String(), err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/phone/map", nil)
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("跨站 GET /phone/map 应 403，实际 %d", rec.Code)
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &errBody); err != nil || errBody.OK || errBody.Error == "" {
+		t.Fatalf("/phone/map 403 应是 JSON 错误：%q（%v）", rec.Body.String(), err)
+	}
+}
+
+// TestPhoneMapThroughMobileGateway：完整手机网关（phone.Gateway + Handler(..., mobile=true)）下，
+// /<token>/phone/map 与 /<token>/maps/... 可访问，桌面写端点仍被网关挡住。
+func TestPhoneMapThroughMobileGateway(t *testing.T) {
+	dir := useTempExeFolder(t)
+	withMapChoice(t, "bigmap")
+	const token = "0123456789abcdef0123456789abcdef01234567"
+	const host = "192.168.1.5:8769"
+	app := Handler(dir, filepath.Join(dir, "no-logs"), nil, true)
+	gw := phone.Gateway(app, "/"+token, []string{host})
+	do := func(method, suffix string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, "/"+token+suffix, nil)
+		req.Host = host
+		rec := httptest.NewRecorder()
+		gw.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := do(http.MethodGet, "/phone/map")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("手机网关 GET /phone/map 应 200，实际 %d body=%q", rec.Code, rec.Body.String())
+	}
+	var got phoneMapTestReply
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("手机网关 /phone/map 回包不是合法 JSON：%v", err)
+	}
+	if !got.HasMap || got.MapID != "bigmap" {
+		t.Fatalf("手机网关 /phone/map 应识别到 bigmap：%+v", got)
+	}
+	if mapRec := do(http.MethodGet, "/maps/Customs.svg"); mapRec.Code != http.StatusOK {
+		t.Fatalf("手机网关 GET /maps/Customs.svg 应 200，实际 %d", mapRec.Code)
+	}
+	for _, suffix := range []string{"/manual-map", "/manual-floor", "/quit"} {
+		if r := do(http.MethodPost, suffix); r.Code != http.StatusNotFound {
+			t.Fatalf("手机网关 POST %s 应 404，实际 %d", suffix, r.Code)
+		}
 	}
 }
 

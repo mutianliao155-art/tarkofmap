@@ -62,6 +62,8 @@ func TestMobileGatewayAllowsPhonePanel(t *testing.T) {
 		{http.MethodGet, "/phone/"},
 		{http.MethodGet, "/phone/board"},
 		{http.MethodGet, "/phone/board?map=bigmap"},
+		{http.MethodGet, "/phone/map"},
+		{http.MethodGet, "/maps/Customs.svg"},
 		{http.MethodPost, "/phone/snap"},
 		{http.MethodGet, "/phone/loot"},
 		{http.MethodPost, "/phone/loot"},
@@ -111,7 +113,10 @@ func TestMobileGatewayRejectsDesktopAndPhoneOpen(t *testing.T) {
 		{http.MethodGet, "/tasks-selected"},
 		{http.MethodPost, "/tasks-selected"},
 		{http.MethodPost, "/phone/open"}, // 会在电脑上跑 adb，必须挡住
-		{http.MethodGet, "/phone/scan"},  // 旧抓图端点：手机页不调，也不放行
+		{http.MethodGet, "/position"},
+		{http.MethodPost, "/manual-map"},
+		{http.MethodPost, "/manual-floor"},
+		{http.MethodGet, "/phone/scan"}, // 旧抓图端点：手机页不调，也不放行
 		{http.MethodPost, "/open-external"},
 		{http.MethodPost, "/scan-tasks"},
 		{http.MethodGet, "/scan-tasks-all"},
@@ -152,6 +157,8 @@ func TestMobileGatewayRejectsPathTraversal(t *testing.T) {
 		"//quit",
 		"/phone/%2e%2e/quit",
 		"/phone/open/../board", // 折叠后是 /phone/board，但原文带 ..，同样拒
+		"/maps/../quit",
+		"/maps/../manual-floor",
 	}
 	for _, p := range cases {
 		var seen string
@@ -197,7 +204,8 @@ func TestMobileGatewayRequiresHostAndPrefix(t *testing.T) {
 // 尾斜杠允许，其余规范化差异（"."、".."、"//"、缺前导斜杠）一律拒。
 func TestMobilePathAllowed(t *testing.T) {
 	allowed := []string{
-		"/phone", "/phone/", "/phone/board", "/phone/find",
+		"/phone", "/phone/", "/phone/board", "/phone/map", "/phone/find",
+		"/maps/Customs.svg", "/maps/floor-18.png",
 		"/item-icons/a.webp", "/guide-images/b.png", "/voice/c.ogg",
 		"/app-version", "/manifest.webmanifest", "/phone/manifest.webmanifest",
 		"/phone/icon-192.svg", "/phone/icon-512.svg",
@@ -213,6 +221,7 @@ func TestMobilePathAllowed(t *testing.T) {
 		"/item-icons", "/item-icons/", // 目录本身不列
 		"/voice", "/phonely", "/item-iconsfake/x.webp",
 		"/quit", "/layers", "/tasks-selected",
+		"/position", "/manual-map", "/manual-floor", "/maps/../quit",
 	}
 	for _, p := range rejected {
 		if PathAllowed(p) {
