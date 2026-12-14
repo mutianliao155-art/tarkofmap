@@ -30,6 +30,73 @@ func loadTasks(dir string) []byte { return currentAssetStore().LoadTasks(dir) }
 
 func loadLayerFile(dir, name string) []byte { return currentAssetStore().LoadLayerFile(dir, name) }
 
+// taskDelta 是「按任务增量」的改动集（清单 04）：只描述这一轮玩家动了哪几个 id，
+// 而不是整组覆盖。前端基于自己上次对齐时的集合算出它，后端在 taskStateMu 里把它
+// 叠到**磁盘最新状态**上 —— 这样在防抖窗口里被日志同步 / 截图同步 / 手机端写进去的
+// 任务不会被整份 POST 抹掉。
+//
+// 八个字段都走 quest.FilterTaskIDs / FilterStoryIDs，与整份字段同一道闸门。
+type taskDelta struct {
+	AddIDs          []string `json:"addIds,omitempty"`
+	RemoveIDs       []string `json:"removeIds,omitempty"`
+	AddDone         []string `json:"addDone,omitempty"`
+	RemoveDone      []string `json:"removeDone,omitempty"`
+	AddStory        []string `json:"addStory,omitempty"`
+	RemoveStory     []string `json:"removeStory,omitempty"`
+	AddStoryDone    []string `json:"addStoryDone,omitempty"`
+	RemoveStoryDone []string `json:"removeStoryDone,omitempty"`
+}
+
+// apply 把增量叠到给定集合上。旧集合就地改，增删顺序固定为「先加后删」——
+// 同一个 id 同时出现在 add 与 remove 里时按删除算（玩家的最后一次点击是撤销）。
+func (d *taskDelta) apply(taskIDs map[string]bool, done map[string]bool, story map[string]bool, storyDone map[string]bool) {
+	if d == nil {
+		return
+	}
+	for _, id := range quest.FilterTaskIDs(d.AddIDs) {
+		taskIDs[id] = true
+	}
+	for _, id := range quest.FilterTaskIDs(d.RemoveIDs) {
+		delete(taskIDs, id)
+	}
+	for _, id := range quest.FilterTaskIDs(d.AddDone) {
+		done[id] = true
+	}
+	for _, id := range quest.FilterTaskIDs(d.RemoveDone) {
+		delete(done, id)
+	}
+	for _, id := range quest.FilterStoryIDs(d.AddStory) {
+		story[id] = true
+	}
+	for _, id := range quest.FilterStoryIDs(d.RemoveStory) {
+		delete(story, id)
+	}
+	for _, id := range quest.FilterStoryIDs(d.AddStoryDone) {
+		storyDone[id] = true
+	}
+	for _, id := range quest.FilterStoryIDs(d.RemoveStoryDone) {
+		delete(storyDone, id)
+	}
+}
+
+// taskSelectedBody 是 POST /tasks-selected 的请求体。
+//
+// 向后兼容是硬要求：手机端、旧页面、TestTasksSelectedPartialPostKeepsDone 发的就是
+// {"ids":[...]} / {"done":[...]} / 整份四个字段，这些必须按「各自判 nil、只覆盖带过来的字段」
+// 的老语义走。新前端额外带 baseVersion + delta，走按任务增量合并那条路。
+type taskSelectedBody struct {
+	IDs       []string `json:"ids"`
+	Done      []string `json:"done"`
+	Story     []string `json:"story"`
+	StoryDone []string `json:"storyDone"`
+
+	// BaseVersion 是前端保存时看到的版本号；nil = 老客户端，不做冲突判定。
+	BaseVersion *int64     `json:"baseVersion,omitempty"`
+	Delta       *taskDelta `json:"delta,omitempty"`
+}
+
+// RegisterTaskRoutes 铺任务类路由。
+//
 // 程序目录每一拍现算（迁移前是直接在 handler 里读根包的 exeFolder）：
 // 单测靠改 provider 把数据指到临时目录，注册时抓一次快照会在那一刻失准。
 func RegisterTaskRoutes(mux *http.ServeMux, env *AppEnv) {
@@ -64,7 +131,7 @@ func RegisterTaskRoutes(mux *http.ServeMux, env *AppEnv) {
 			http.Error(w, "Invalid origin", 403)
 			return
 		}
-		var body quest.TaskState
+		var body taskSelectedBody
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16))
 		if err := decoder.Decode(&body); err != nil {
 			http.Error(w, "Invalid body", 400)
@@ -80,6 +147,11 @@ func RegisterTaskRoutes(mux *http.ServeMux, env *AppEnv) {
 		//   - 写盘统一走 quest.SaveTaskState（备份 + 原子写），不再自己 Marshal + writeFileAtomic。
 		var added []string
 		var names []string
+		// merged 表示「这次请求撞上了并发写者，走的是按任务增量合并」，回给前端用来判断
+		// 要不要刷新任务列表与点位层（合并后本地看到的东西可能和提交时不一样了）。
+		var merged bool
+		// final 是落盘后的权威状态（闭包里拷出来，后面只把 Version 补上 +1）。
+		var final quest.TaskState
 		graph := quest.LoadQuestGraph(appDir())
 		err := quest.MutateTaskState(func(state *quest.TaskState) (bool, error) {
 			prevDone := map[string]bool{}
@@ -90,35 +162,77 @@ func RegisterTaskRoutes(mux *http.ServeMux, env *AppEnv) {
 			for _, id := range state.IDs {
 				prevActive[id] = true
 			}
-			// 只覆盖这次带过来的字段：IDs 与 Done 必须**各自**判 nil。
-			// 写成 `if body.IDs != nil || body.Done != nil` 然后双双赋值，等于
-			// 「发哪个都顺手清掉另一个」：只发 {ids:[...]} 时 body.Done 是 nil，
-			// quest.FilterTaskIDs(nil) 变成空数组，done 被清成 0（AGENTS.md 里那条契约就是这么破的）。
-			if body.IDs != nil {
-				state.IDs = quest.FilterTaskIDs(body.IDs)
+			// 情况 A 的冲突判据：带了 delta 与 baseVersion，但磁盘上的版本已经不是
+			// 前端看到的那一个 —— 说明这期间有别的写者（日志同步 / 截图同步 / 手机端 /
+			// 另一个窗口）落过盘。这时候**绝不能用整份 ids/done 覆盖**：那会把别人
+			// 刚写进去的任务整份抹掉（清单 04 要收口的那条）。
+			conflict := body.Delta != nil && body.BaseVersion != nil && *body.BaseVersion != state.Version
+			if conflict {
+				merged = true
 			}
-			if body.Done != nil {
-				state.Done = quest.FilterTaskIDs(body.Done)
+
+			// 四个集合是本次写盘的工作副本：先在磁盘最新状态上建，再按请求叠改动。
+			activeSet := quest.CopyIDSet(prevActive)
+			doneSet := quest.CopyIDSet(prevDone)
+			storySet := map[string]bool{}
+			for _, id := range state.Story {
+				storySet[id] = true
 			}
-			if body.Story != nil {
-				state.Story = quest.FilterStoryIDs(body.Story)
+			storyDoneSet := map[string]bool{}
+			for _, id := range state.StoryDone {
+				storyDoneSet[id] = true
 			}
-			if body.StoryDone != nil {
-				state.StoryDone = quest.FilterStoryIDs(body.StoryDone)
+			storyTouched, storyDoneTouched := false, false
+
+			if !conflict {
+				// 只覆盖这次带过来的字段：IDs 与 Done 必须**各自**判 nil。
+				// 写成 `if body.IDs != nil || body.Done != nil` 然后双双赋值，等于
+				// 「发哪个都顺手清掉另一个」：只发 {ids:[...]} 时 body.Done 是 nil，
+				// quest.FilterTaskIDs(nil) 变成空数组，done 被清成 0（AGENTS.md 里那条契约就是这么破的）。
+				if body.IDs != nil {
+					activeSet = map[string]bool{}
+					for _, id := range quest.FilterTaskIDs(body.IDs) {
+						activeSet[id] = true
+					}
+				}
+				if body.Done != nil {
+					doneSet = map[string]bool{}
+					for _, id := range quest.FilterTaskIDs(body.Done) {
+						doneSet[id] = true
+					}
+				}
+				if body.Story != nil {
+					storySet = map[string]bool{}
+					for _, id := range quest.FilterStoryIDs(body.Story) {
+						storySet[id] = true
+					}
+					storyTouched = true
+				}
+				if body.StoryDone != nil {
+					storyDoneSet = map[string]bool{}
+					for _, id := range quest.FilterStoryIDs(body.StoryDone) {
+						storyDoneSet[id] = true
+					}
+					storyDoneTouched = true
+				}
 			}
+			// delta 一律叠在上面（冲突时它是**唯一**的改动来源）。同一个 id 同时在
+			// add 与 remove 里按删除算 —— 玩家的最后一次点击是撤销。
+			if body.Delta != nil {
+				body.Delta.apply(activeSet, doneSet, storySet, storyDoneSet)
+				if len(quest.FilterStoryIDs(body.Delta.AddStory))+len(quest.FilterStoryIDs(body.Delta.RemoveStory)) > 0 {
+					storyTouched = true
+				}
+				if len(quest.FilterStoryIDs(body.Delta.AddStoryDone))+len(quest.FilterStoryIDs(body.Delta.RemoveStoryDone)) > 0 {
+					storyDoneTouched = true
+				}
+			}
+
 			// 手动勾选也按前置链补完成：能接这个任务，说明它前面那串必然已经做完了。
 			// 网页自己会先补一次（界面立刻能看到）；这里补的是手机端、旧页面和直接调接口的。
 			//
 			// 只用「这次新勾的」当证据，不拿文件里的历史当证据：否则把一个任务从已完成
 			// 里撤销掉，它会被自己的后续任务立刻推回来，撤销就失效了。
-			doneSet := map[string]bool{}
-			for _, id := range state.Done {
-				doneSet[id] = true
-			}
-			activeSet := map[string]bool{}
-			for _, id := range state.IDs {
-				activeSet[id] = true
-			}
 			seeds := map[string]bool{}
 			for id := range doneSet {
 				if !prevDone[id] {
@@ -130,12 +244,38 @@ func RegisterTaskRoutes(mux *http.ServeMux, env *AppEnv) {
 					seeds[id] = true
 				}
 			}
+			// 冲突合并时 seeds 只能来自 delta 动过的 id：磁盘上「后台刚完成的任务」
+			// 对这份旧界面来说是没见过的，把它当新种子会拿它去推一串前置，
+			// 那是别人的结论、不是这次玩家的操作。
+			if conflict {
+				fromDelta := map[string]bool{}
+				for _, id := range quest.FilterTaskIDs(body.Delta.AddIDs) {
+					fromDelta[id] = true
+				}
+				for _, id := range quest.FilterTaskIDs(body.Delta.AddDone) {
+					fromDelta[id] = true
+				}
+				for id := range seeds {
+					if !fromDelta[id] {
+						delete(seeds, id)
+					}
+				}
+			}
+			// ClosePrereqs 开头就会把「已完成却又挂在进行中」的剔掉 —— 这正好是清单 04
+			// 要的「后台已完成的任务不被旧界面 addIds 倒退」：旧界面只 addIds、没显式
+			// removeDone 时，done 优先，id 只从 ids 里消失，完成状态保留。
 			added, _ = quest.ClosePrereqs(graph, seeds, doneSet, activeSet)
 			if added == nil {
 				added = []string{}
 			}
 			state.Done = quest.KeysOf(doneSet)
 			state.IDs = quest.KeysOf(activeSet)
+			if storyTouched {
+				state.Story = quest.KeysOf(storySet)
+			}
+			if storyDoneTouched {
+				state.StoryDone = quest.KeysOf(storyDoneSet)
+			}
 			// 手动勾选是玩家自己点的，比任何自动来源都权威：记上来源和「此刻是哪一代」，
 			// 以后转生清理旧代时**不会**动这些。
 			gen := quest.QuestCurrentGen()
@@ -144,21 +284,37 @@ func RegisterTaskRoutes(mux *http.ServeMux, env *AppEnv) {
 			// 老用户的进度是在来源账本上线之前写进去的，来源为空。第一次走这个接口时
 			// 如果只标记差异，整份老数据永远是「来源不明」—— 那转生时就分不清哪些是
 			// 应该清掉的日志结论。这里按当前列表补一次：手点保存过的都算 manual。
-			for _, id := range state.IDs {
+			//
+			// 例外是冲突合并：合并后的列表里混着磁盘上别人写的条目（后台日志刚完成的
+			// 任务、截图同步刚勾的），把它们标成 manual 会让转生清理永远摘不掉。
+			// 那条路上只认 delta 动过的 id。
+			manualIDs := map[string]bool{}
+			if conflict {
+				for _, id := range quest.FilterTaskIDs(body.Delta.AddIDs) {
+					manualIDs[id] = true
+				}
+				for _, id := range quest.FilterTaskIDs(body.Delta.AddDone) {
+					manualIDs[id] = true
+				}
+				for id := range seeds {
+					manualIDs[id] = true
+				}
+			} else {
+				for _, id := range state.IDs {
+					manualIDs[id] = true
+				}
+				for _, id := range state.Done {
+					manualIDs[id] = true
+				}
+				for id := range seeds {
+					manualIDs[id] = true
+				}
+			}
+			for id := range manualIDs {
 				quest.MarkSource(state, id, quest.SrcManual, now)
 				if _, ok := state.Gens[id]; !ok || state.Gens[id] == quest.GenUnknown {
 					state.Gens[id] = gen
 				}
-			}
-			for _, id := range state.Done {
-				quest.MarkSource(state, id, quest.SrcManual, now)
-				if _, ok := state.Gens[id]; !ok || state.Gens[id] == quest.GenUnknown {
-					state.Gens[id] = gen
-				}
-			}
-			for id := range seeds {
-				quest.MarkSource(state, id, quest.SrcManual, now)
-				state.Gens[id] = gen
 			}
 			for _, id := range added {
 				quest.MarkSource(state, id, quest.SrcPrereq, now)
@@ -174,6 +330,9 @@ func RegisterTaskRoutes(mux *http.ServeMux, env *AppEnv) {
 					names = append(names, id)
 				}
 			}
+			// 权威状态就在手边，拷一份给回包用（Version 由 MutateTaskState 递增，
+			// 出锁后补上 +1，不在这里自己动它）。
+			final = *state
 			return true, nil
 		})
 		if err != nil {
@@ -184,7 +343,35 @@ func RegisterTaskRoutes(mux *http.ServeMux, env *AppEnv) {
 		if len(added) > 0 {
 			fsutil.LogEvent("task state: 勾选补前置 %d 个", len(added))
 		}
-		json.NewEncoder(w).Encode(map[string]any{"added": added, "names": names})
+		// 回包：added / names 是老字段（前端一直靠它把补前置并进界面），后面这几个是
+		// 清单 04 新增的权威状态 —— 一次往返就拿到落盘后的版本号与合并结果，
+		// 前端不必再 GET 一遍就能对齐本地集合与 sync.base*（也就没有「用自己那份旧集合
+		// 覆写基准」那个漏洞）。
+		//
+		// version 是落盘后的版本号：闭包里拿到的是写盘前的 state.Version，
+		// MutateTaskState 在锁内 ++ 之后才写，所以这里 +1 才是权威值。
+		if final.IDs == nil {
+			final.IDs = []string{}
+		}
+		if final.Done == nil {
+			final.Done = []string{}
+		}
+		if final.Story == nil {
+			final.Story = []string{}
+		}
+		if final.StoryDone == nil {
+			final.StoryDone = []string{}
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"added":     added,
+			"names":     names,
+			"version":   final.Version + 1,
+			"ids":       final.IDs,
+			"done":      final.Done,
+			"story":     final.Story,
+			"storyDone": final.StoryDone,
+			"merged":    merged,
+		})
 	})
 	// /close-prereqs：按前置链把「必然已经做完」的任务补进 done。
 	// 截图同步时会自动推；这个接口是给导入进度、或者想把存量一次补齐时手动调的。

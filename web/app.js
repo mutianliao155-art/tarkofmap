@@ -1920,7 +1920,7 @@ const questPins = document.querySelector('#questPins');
 const TASK_COLORS = ['#63e6be','#ffd166','#ff8fab','#74c0fc','#c0eb75','#ffa94d','#e599f7','#66d9e8','#f783ac','#b197fc'];
 let allTasks = [], selectedTasks = new Set(), doneTasks = new Set(), expandedTasks = new Set(),
     taskIndex = new Map(), prereqNames = new Map(), taskSecOpen = {ready: false, locked: false, done: false},
-    tasksReady = false, taskSig = '', saveTimer, savingNow = false;
+    tasksReady = false, taskSig = '', saveTimer, saveRetryTimer = 0, savingNow = false;
 function mapTaskList() {
   return allTasks.filter(task => (task.maps || []).includes(mapID) || task.objectives.some(o => o.zones.some(z => z.map === mapID)));
 }
@@ -1953,47 +1953,189 @@ function updateTaskMeta() {
   document.querySelector('#taskmeta').textContent = (finished ? '已完成 ' + finished + ' · ' : '') + (chosen ? chosen + ' / ' + items.length + ' 进行中' : items.length + ' 个任务');
   document.querySelector('#taskclear').hidden = chosen === 0;
 }
+// taskSync() 取（必要时新建）任务进度的同步状态。清单 04 起多了三个东西：
+//   version  —— 已确认落盘的版本号，随每次保存/轮询带回，发包时当 baseVersion；
+//   resave   —— 「上一次 POST 还没回来，玩家又改了」：请求结束后立刻再存一轮，
+//               **绝不并发发第二个 POST**（乱序返回会用旧包盖掉新包）；
+//   saveError —— 上次保存失败的提示语，成功落盘后清空。
+// baseIds/baseDone/baseStory/baseStoryDone 依旧是「最后一次与服务端对齐时的集合」，
+// 也是按任务增量 delta 的基准。
+function taskSync() {
+  return applyTaskState._sync || (applyTaskState._sync = {
+    dirty: false, version: 0, resave: false, saveError: '',
+    baseIds: new Set(), baseDone: new Set(), baseStory: new Set(), baseStoryDone: new Set()});
+}
+// taskSetDiff(before, now) 返回「now 里有、before 里没有」的 id 数组（增量里的 add*）。
+// JSON 里 id 是死数据，不用考虑顺序。
+function taskSetDiff(now, before) {
+  const out = [];
+  for (const id of now) if (!before.has(id)) out.push(id);
+  return out;
+}
+// taskDeltaOf() 按四个基准集合算出这一轮的按任务增量。服务端拿到它只动这几个 id，
+// 不会把「防抖窗口里被日志同步 / 截图同步 / 手机端写进去的任务」整份盖掉。
+function taskDeltaOf(sync) {
+  return {
+    addIds: taskSetDiff(selectedTasks, sync.baseIds),
+    removeIds: taskSetDiff(sync.baseIds, selectedTasks),
+    addDone: taskSetDiff(doneTasks, sync.baseDone),
+    removeDone: taskSetDiff(sync.baseDone, doneTasks),
+    addStory: taskSetDiff(storyActive, sync.baseStory),
+    removeStory: taskSetDiff(sync.baseStory, storyActive),
+    addStoryDone: taskSetDiff(storyDone, sync.baseStoryDone),
+    removeStoryDone: taskSetDiff(sync.baseStoryDone, storyDone),
+  };
+}
+// taskApplyServerState(d) 把服务端回包（GET /tasks-selected、POST 回包的权威状态段）
+// 套成本地集合，并刷新基准与版本号。**不**画界面，调用方决定要不要 renderTasks。
+// 回包对空集合走 omitempty，可能不带 story/storyDone —— 缺字段按空集合算
+// （与 GET 的语义一致：那一段本来就是空）。
+function taskApplyServerState(d) {
+  const sync = taskSync();
+  selectedTasks = new Set((d && d.ids) || []);
+  doneTasks = new Set((d && d.done) || []);
+  storyActive = new Set((d && d.story) || []);
+  storyDone = new Set((d && d.storyDone) || []);
+  for (const id of doneTasks) selectedTasks.delete(id);
+  sync.baseIds = new Set(selectedTasks);
+  sync.baseDone = new Set(doneTasks);
+  sync.baseStory = new Set(storyActive);
+  sync.baseStoryDone = new Set(storyDone);
+  if (d && typeof d.version === 'number') sync.version = d.version;
+  taskStateReady = true;
+}
+// taskSaveFailed() 保存失败的可见提示：写在 #logstate 那一行（flashLog），
+// 不弹窗、不打断操作。8 秒够看清，重试成功后会被「已保存」的提示覆盖掉。
+function taskSaveFailed(msg) {
+  const sync = taskSync();
+  sync.saveError = msg || '任务进度保存失败';
+  flashLog('⚠️ ' + sync.saveError + '，正在重试…', 8000);
+}
+// 保存失败后的退避重试间隔（毫秒）。只重试、不并发：一轮回来才排下一轮。
+const TASK_SAVE_RETRY_MS = 2000;
 function persistTasks() {
   if (MINI_MODE) return;
   // P0-7：首屏 /tasks-selected 还没回来（或回来了但不是 2xx）时，selectedTasks / doneTasks
   // 还是**空集合**。这时候发 POST 等于拿空集合覆盖磁盘上的进度 —— 用户攒了几百个勾选，
   // 开页面点一下别的按钮就全没了。进度没就绪就一个字节都不许写。
-  // 回滚：删掉这两行（外面那处 + 定时器里那处）即可恢复旧行为。
+  // 回滚：删掉这一行（外面那处 + 定时器里那处）即可恢复旧行为。
   if (!taskStateReady) return;
   // 本地有未落盘的勾选：打脏标记，并把「最后一次与服务端对齐时的集合」当三向合并的基准。
   // 晚到的任务轮询靠它认出「哪几项是玩家本地撤掉的、哪几项是本地新加的」，不再整份覆盖。
-  const sync = applyTaskState._sync || (applyTaskState._sync = {dirty: false, baseIds: new Set(), baseDone: new Set(), baseStory: new Set(), baseStoryDone: new Set()});
+  const sync = taskSync();
   sync.dirty = true;
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    // 必须归零：这个变量留着上一次的定时器 id 就永远为真，
-    // 轮询那边会一直以为「还有一次保存没发出去」，界面从此不再自动更新。
-    saveTimer = 0;
-    // 定时器 150ms 内也可能被别的路径关掉就绪状态，发之前再看一眼。
-    if (!taskStateReady) { savingNow = false; return; }
-    savingNow = true;
-    const payload = {ids: [...selectedTasks], done: [...doneTasks]};
-    // 剧情章节进度只在拿到服务端状态之后才发，免得把别的窗口存的进度清掉。
-    if (taskStateReady) { payload.story = [...storyActive]; payload.storyDone = [...storyDone]; }
-    fetch('tasks-selected', {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(payload)})
-      .then(r => {
-        // 非 2xx 也走 catch：保存没成功，本地改动就还算「没落盘」，脏标记必须留着。
-        if (!r.ok) throw new Error('tasks-selected ' + r.status);
-        return r.json();
-      })
-      .then(applyServerPrereqs)
-      .then(() => {
-        // 本地集合已经落盘，这就是新的合并基准；还有下一次保存排着队时脏标记不能被清掉。
-        sync.baseIds = new Set(selectedTasks);
-        sync.baseDone = new Set(doneTasks);
-        sync.baseStory = new Set(storyActive);
-        sync.baseStoryDone = new Set(storyDone);
-        if (!saveTimer) sync.dirty = false;
-        savingNow = false;
-      })
-      .catch(() => { sync.dirty = true; savingNow = false; });
-  }, 150);
+  saveTimer = setTimeout(flushTaskSave, 150);
+}
+// flushTaskSave 是保存队列的**唯一**发包口。严格串行：同一个时刻最多一个 POST 在飞。
+//
+// 上一次还没回来时（savingNow）绝不并发发第二个：只置 sync.resave，等当前这一轮
+// 的 then/catch 收尾时立刻补发。乱序返回是「旧包盖新包」的根因，不可能靠比较回包修。
+function flushTaskSave() {
+  saveTimer = 0;
+  // 定时器 150ms 内 / 重试等待期间也可能被别的路径关掉就绪状态，发之前再看一眼。
+  if (!taskStateReady) { savingNow = false; return; }
+  if (savingNow) { taskSync().resave = true; return; }
+  savingNow = true;
+  const sync = taskSync();
+  // 这一轮就要把玩家所有未落盘的改动发出去，所以「还欠一次保存」此刻清零；
+  // 请求在途期间玩家再动，persistTasks / 下一个 flush 会把 resave 重新置上。
+  sync.resave = false;
+  // 手动排的那次退避重试作废：我们现在就在发。留着它会在本轮成功后再多发一个空包。
+  if (saveRetryTimer) { clearTimeout(saveRetryTimer); saveRetryTimer = 0; }
+  // 发包瞬间快照「这一次发出去的集合」。返回后靠它判断「返回期间玩家有没有又改」：
+  // 有就保留本地集合、只把服务端权威结果当新基准（三向合并），没有就直接对齐。
+  const sentIds = new Set(selectedTasks), sentDone = new Set(doneTasks);
+  const sentStory = new Set(storyActive), sentStoryDone = new Set(storyDone);
+  const delta = taskDeltaOf(sync);
+  const payload = {
+    // ids / done / story / storyDone 照旧全量带上：手机端与旧页面仍按整份语义读，
+    // 服务端也只在没有冲突时才用它们（contract_check 第 4 条要求这里同时出现 ids 与 done）。
+    ids: [...selectedTasks], done: [...doneTasks],
+    story: [...storyActive], storyDone: [...storyDone],
+    baseVersion: sync.version, delta,
+  };
+  fetch('tasks-selected', {method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload)})
+    .then(r => {
+      // 非 2xx 也走 catch：保存没成功，本地改动就还算「没落盘」，脏标记必须留着。
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    })
+    .then(res => {
+      savingNow = false;
+      // 服务端权威状态可能和发出去的不一样（别人并发写的、补前置加的、冲突合并的），
+      // 一律以回包为准更新基准与版本号。回包不带 ids（老后端，没有权威状态字段）时
+      // 退回用发出去的那份，并把它自己补前置的结果并进去 —— 老后端只回 added，
+      // 不并进来下一次保存就会把那些完成又写回 ids。
+      let authoritative;
+      if (res && Array.isArray(res.ids)) {
+        authoritative = res;
+      } else {
+        authoritative = {ids: [...sentIds], done: [...sentDone],
+          story: [...sentStory], storyDone: [...sentStoryDone],
+          version: typeof (res && res.version) === 'number' ? res.version : sync.version};
+        for (const id of (res && res.added) || []) {
+          authoritative.done.push(id);
+          authoritative.ids = authoritative.ids.filter(x => x !== id);
+        }
+      }
+      const pendingMore = Boolean(sync.resave || saveTimer);
+      if (!pendingMore) {
+        // 返回期间玩家没再动：直接对齐本地与基准，脏标记与失败提示一起清掉。
+        // 回包里的 ids/done 已经是「补完前置链、做完冲突合并」的权威结果，
+        // 所以这里不需要再并一次 res.added（并了也会被下一次整份替换盖掉）。
+        taskApplyServerState(authoritative);
+        sync.dirty = false;
+        sync.resave = false;
+        sync.saveError = '';
+        // 指纹同步刷成刚落盘这一份：否则下一拍轮询会以为「服务端变了」又整份套一遍。
+        lastStateSig = stateSigOf(authoritative);
+        taskSig = '';
+        renderTasks();
+        // merged / added 说明落盘的东西和界面上看到的不一样（别人补的完成、冲突合并的
+        // 结果、前置链补出来的），点位层也要跟着变。
+        if ((res && res.merged) || (res && res.added && res.added.length)) {
+          try { refreshPoiLayers(); } catch (_) {}
+        }
+        routeTickSoon();
+        return;
+      }
+      // 返回期间玩家又点了新勾选：本地改动一个都不能丢，所以**不**用回包覆盖本地集合；
+      // 只拿回包的权威状态当新基准（这样下一轮的 delta 只含玩家真正的新改动），
+      // 版本号跟着走，脏标记保持为真。
+      sync.resave = false;
+      sync.baseIds = new Set((authoritative.ids) || []);
+      sync.baseDone = new Set((authoritative.done) || []);
+      sync.baseStory = new Set((authoritative.story) || []);
+      sync.baseStoryDone = new Set((authoritative.storyDone) || []);
+      if (typeof authoritative.version === 'number') sync.version = authoritative.version;
+      sync.saveError = '';
+      // 这里不能用回包整份替换本地集合（那会丢掉玩家刚点的），但服务端补出来的完成必须
+      // 并进来 —— 否则界面上还挂着已完成的任务，下一轮 delta 又会把它写回 ids。
+      applyServerPrereqs(res);
+      // 下一轮保存要基于「这一份基准 + 本地新改动」算增量，所以指纹也得对齐，
+      // 否则这一拍轮询会把 pending 状态误判成「服务端变了」。
+      lastStateSig = stateSigOf(authoritative);
+      if ((res && res.merged) || (res && res.added && res.added.length)) {
+        try { refreshPoiLayers(); } catch (_) {}
+      }
+      // 立刻排下一轮串行保存：它基于刚更新的 base* 算出「玩家最后那几下」的增量。
+      clearTimeout(saveTimer);
+      saveTimer = setTimeout(flushTaskSave, 150);
+    })
+    .catch(e => {
+      savingNow = false;
+      // 本地改动绝不丢：脏标记留着、resave 也留着（回归后一次把两轮改动都发出去）。
+      sync.dirty = true;
+      taskSaveFailed('任务进度保存失败' + (e && e.message ? '（' + e.message + '）' : ''));
+      // 退避重试：只排一轮，且不并发 —— 重试也走 flushTaskSave 这条唯一出口。
+      // resave 一并置上：重试那一轮要把「这期间玩家所有未落盘的改动」都发出去。
+      sync.resave = true;
+      if (!saveRetryTimer) {
+        saveRetryTimer = setTimeout(() => { saveRetryTimer = 0; flushTaskSave(); }, TASK_SAVE_RETRY_MS);
+      }
+    });
 }
 // 服务端保存时会再按前置链补一次完成（手机端、旧页面走的是同一条保存路径，
 // 它们不会自己补），这里把多出来的完成并进界面，不然下次保存会把它们覆盖掉。
@@ -3903,27 +4045,23 @@ fetch('task-guides.json', {cache: 'no-store'}).then(r => r.ok ? r.json() : null)
 // 就会出现「截图了界面不动、非要自己点一次扫描才更新」。所以每 3 秒对一次服务端状态，
 // 真的不一样才重画；自己正在保存的时候跳过，免得把刚勾的覆盖回去。
 let lastStateSig = '', statePollBusy = false;
-// 轮询判「有没有变」的指纹。**必须覆盖 tasks-selected.json 里全部会被别人改的字段**：
-// 只比 ids/done 的话，手机端推进剧情章节（story/storyDone）在这边看着就是「没变」，
+// stateSigOf 是轮询判「有没有变」的指纹。**必须覆盖 tasks-selected.json 里全部会被别人改的
+// 字段**：只比 ids/done 的话，手机端推进剧情章节（story/storyDone）在这边看着就是「没变」，
 // 每 3 秒读回来一次却永远不重画，主线页要手动刷新才动。空数组和缺字段都折成 ''，
 // 因为后端回包对空集合走 `omitempty`，不会带这两个键。
+// 版本号不进指纹：它每次保存都变，进了指纹就等于每 3 秒重画一次（见 pollTaskState 里
+// 按 d.version 单独判新旧的那一段）。
 function stateSigOf(d) {
   const list = v => ((v || []).slice().sort().join(','));
   return list(d && d.ids) + '|' + list(d && d.done) + '|' + list(d && d.story) + '|' + list(d && d.storyDone);
 }
 function applyTaskState(d) {
-  const sync = applyTaskState._sync || (applyTaskState._sync = {dirty: false, baseIds: new Set(), baseDone: new Set(), baseStory: new Set(), baseStoryDone: new Set()});
-  selectedTasks = new Set((d && d.ids) || []);
-  doneTasks = new Set((d && d.done) || []);
-  storyActive = new Set((d && d.story) || []);
-  storyDone = new Set((d && d.storyDone) || []);
-  // 整份套用服务端状态 = 本地和服务端已经对齐，脏标记清零、基准就地刷新。
+  const sync = taskSync();
+  taskApplyServerState(d);
+  // 整份套用服务端状态 = 本地和服务端已经对齐，脏标记与失败提示一起清零。
   sync.dirty = false;
-  sync.baseIds = new Set(selectedTasks);
-  sync.baseDone = new Set(doneTasks);
-  sync.baseStory = new Set(storyActive);
-  sync.baseStoryDone = new Set(storyDone);
-  taskStateReady = true;
+  sync.resave = false;
+  sync.saveError = '';
   taskSig = '';
   renderTasks();
   // 截图自动同步、手机端改的进度都从这里进来：点位层也要跟着撤掉已完成的任务。
@@ -3931,14 +4069,19 @@ function applyTaskState(d) {
   try { refreshPoiLayers(); } catch (_) {}
 }
 function pollTaskState() {
-  if (statePollBusy || savingNow || saveTimer) return;
+  // saveRetryTimer 也挡：保存失败正排着重试时本地有未落盘的改动，读回来的旧状态
+  // 一旦整份套上就等于把它们丢了。
+  if (statePollBusy || savingNow || saveTimer || saveRetryTimer) return;
   statePollBusy = true;
-  const sync = applyTaskState._sync || (applyTaskState._sync = {dirty: false, baseIds: new Set(), baseDone: new Set(), baseStory: new Set(), baseStoryDone: new Set()});
+  const sync = taskSync();
   fetchT('tasks-selected', {cache: 'no-store'}, 8000)
     .then(r => r.ok ? r.json() : null)
     .then(d => {
       statePollBusy = false;
       if (!d) return;
+      // 晚到的轮询：请求发出时版本还小，回来时本地已经存过更新的版本（或者别的写者
+      // 刚推过），直接用会把玩家刚勾的撤回去。版本更旧就整份忽略。
+      if (typeof d.version === 'number' && d.version < sync.version) return;
       const sig = stateSigOf(d);
       // 请求在途期间玩家可能又勾了任务（persistTasks 排着定时器）：这时候直接 applyTaskState
       // 会把本地集合整份盖掉，刚勾的 B 静默丢失。先看有没有待保存的本地修改。
@@ -3969,6 +4112,9 @@ function pollTaskState() {
       sync.baseDone = new Set((d && d.done) || []);
       sync.baseStory = new Set((d && d.story) || []);
       sync.baseStoryDone = new Set((d && d.storyDone) || []);
+      // 版本号跟到服务端这一份：下一轮保存的 baseVersion 才是「我基于哪个版本改的」，
+      // 否则每存一次都会被判成冲突合并。
+      if (typeof d.version === 'number') sync.version = d.version;
       lastStateSig = sig;
       taskStateReady = true;
       taskSig = '';
@@ -3997,7 +4143,7 @@ function pollQuestEvents() {
   if (MINI_MODE) return;
   // 与 pollTaskState 对齐：本地勾选正在存盘（savingNow / saveTimer 挂着）时不要读 apply=1，
   // 否则日志同步的落盘和手动勾选会互相覆盖 —— 表现为「刚勾的又被取消」。
-  if (questSyncBusy || savingNow || saveTimer || document.hidden) return;
+  if (questSyncBusy || savingNow || saveTimer || saveRetryTimer || document.hidden) return;
   questSyncBusy = true;
   fetchT('quest-events?apply=1', {cache: 'no-store'}, 10000)
     .then(r => r.ok ? r.json() : null)

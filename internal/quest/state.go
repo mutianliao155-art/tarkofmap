@@ -54,6 +54,13 @@ type TaskState struct {
 	Story     []string `json:"story,omitempty"`
 	StoryDone []string `json:"storyDone,omitempty"`
 
+	// Version 是单调递增的状态版本号（清单 04）。三件事靠它：
+	//   - 前端保存时带上自己看到的 Version（baseVersion），后端借此认出「我这份界面是旧的」；
+	//   - 轮询带回更旧的版本时前端直接忽略，不再把新勾的覆盖回去；
+	//   - 冲突合并后把新的 Version 回给前端，一次往返就对齐。
+	// 老文件没有这个键 → 读成 0，写回去时还是 0（omitempty）直到下一次有效写盘。
+	Version int64 `json:"version,omitempty"`
+
 	// 下面三样是 v1.1.69 起的「来源 / 代次」账本，老文件里没有，读到 nil 就当空。
 	//   Sources：这个 id 是谁写进来的（manual / shot / log / prereq）
 	//   Gens：这个 id 属于第几代（-1 = 说不清，清理旧代时不碰）
@@ -137,6 +144,15 @@ func LoadTaskState() TaskState {
 	state.Done = FilterTaskIDs(state.Done)
 	state.Story = FilterStoryIDs(state.Story)
 	state.StoryDone = FilterStoryIDs(state.StoryDone)
+	// 版本号：老文件没有这个键就保持 0（不破坏任何既有文件的读取）。
+	// 只认数字；写成字符串、负数、坏 JSON 都当 0，绝不让一个坏字段把整份进度丢掉。
+	for _, key := range []string{"version", "Version"} {
+		var raw int64
+		if value, ok := stored[key]; ok && json.Unmarshal(value, &raw) == nil && raw > 0 {
+			state.Version = raw
+			break
+		}
+	}
 	// 账本：老文件里没有这几段，读不到就留上面建好的空 map（表示「来源不明」）。
 	if value, ok := stored["sources"]; ok {
 		var m map[string]string
@@ -171,7 +187,9 @@ var taskStateMu sync.Mutex
 // MutateTaskState 在持锁区间里完成 load → fn → save，是上面 5 个写者的唯一入口。
 //
 // fn 拿到的是**当前文件的最新状态**（每次都在锁内重新读），返回 changed=false 表示
-// 这次什么都没改，不写盘（省掉一次备份 + 一次 rename）。
+// 这次什么都没改，不写盘（省掉一次备份 + 一次 rename），**也不递增 Version**。
+// changed=true 时这里统一 state.Version++ 再落盘 —— 版本号的递增只有这一处，
+// 别的写者（日志同步 / 截图同步 / 代次清理 / 前置补全）都不许自己动它。
 // fn 里绝对不能再去调 MutateTaskState / 任何持 taskStateMu 的函数 —— 那是自己等自己。
 // 已知的嵌套关系：QuestSyncApply 先调 QuestGenCheck 再调 parseQuestApply，两者是
 // **先后**两次独立的短锁段，不是嵌套，所以不会死锁；以后改这里要重新确认这一点。
@@ -186,6 +204,10 @@ func MutateTaskState(fn func(*TaskState) (bool, error)) error {
 	if !changed {
 		return nil
 	}
+	// 只有真正写盘才递增版本号：changed=false 的「什么都没改」不能把版本号推上去，
+	// 否则前端会因为版本变了而白重画一次、冲突合并也会被推导成一个不存在的并发写者。
+	// 递增发生在锁内、写盘之前，所以 5 个写者的每次有效写盘拿到的版本号严格两两不同。
+	state.Version++
 	return SaveTaskState(state)
 }
 

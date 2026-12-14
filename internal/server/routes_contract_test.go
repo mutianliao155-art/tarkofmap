@@ -424,3 +424,205 @@ func jsonStrings(v any) []string {
 	}
 	return out
 }
+
+// ===== 清单 04：状态版本号 + 按任务增量合并 =====
+//
+// 这一组锁的是「旧轮询晚到 / 手动勾选与后台完成同时发生」时两条改动都不许丢。
+// 关键前提：POST /tasks-selected 的回包必须带权威状态（version/ids/done/story/
+// storyDone/merged），否则前端只能拿自己那份旧集合当基准 —— 那正是清单 04 要收口
+// 的「掩盖未落盘改动」。
+
+const (
+	conflictTaskB = "dddddddddddddddddddddddd" // 玩家手动勾成「进行中」
+	conflictTaskC = "eeeeeeeeeeeeeeeeeeeeeeee" // 后台日志同步标成「已完成」
+)
+
+// postSelected 发一条保存请求并把回包解析成对象（要求 200 + JSON）。
+func postSelected(t *testing.T, h http.Handler, body string) map[string]any {
+	t.Helper()
+	v := contractDecode(t, contractDo(t, h, http.MethodPost, "/tasks-selected", body), "POST /tasks-selected")
+	m, ok := v.(map[string]any)
+	if !ok {
+		t.Fatalf("POST /tasks-selected 顶层应该是对象，实际 %T（%v）", v, v)
+	}
+	return m
+}
+
+// stateOf 读 GET /tasks-selected 的 ids / done / version。
+func stateOf(t *testing.T, h http.Handler) (ids, done []string, version int64) {
+	t.Helper()
+	m := contractDecode(t, contractDo(t, h, http.MethodGet, "/tasks-selected", ""),
+		"GET /tasks-selected").(map[string]any)
+	ver, ok := m["version"].(float64)
+	if !ok && m["version"] != nil {
+		t.Fatalf("version 应该是数字，实际 %T（%v）", m["version"], m["version"])
+	}
+	return jsonStrings(m["ids"]), jsonStrings(m["done"]), int64(ver)
+}
+
+// idSet 把数组折成集合，方便断言「在不在里面」。
+func idSet(list []string) map[string]bool {
+	out := map[string]bool{}
+	for _, id := range list {
+		out[id] = true
+	}
+	return out
+}
+
+// TestTasksSelectedConflictMergeKeepsBoth 是清单 04 的主回归：
+// 客户端基于 baseVersion=1 手动把 B 勾成进行中；与此同时后台写者（日志同步 /
+// 截图同步，这里直接调 quest.MutateTaskState 走同一条锁）已经把 C 标为完成，
+// 磁盘推进到 version=2。客户端那条旧 POST 到的时候不许把 C 抹掉。
+func TestTasksSelectedConflictMergeKeepsBoth(t *testing.T) {
+	h := contractMux(t)
+
+	// 第一步：建基线，拿到 version=1。
+	base := postSelected(t, h, `{"ids":["`+contractActiveID+`"],"done":[]}`)
+	if v, _ := base["version"].(float64); v != 1 {
+		t.Fatalf("第一次保存后 version 应该是 1，实际 %v（回包 %v）", base["version"], base)
+	}
+
+	// 第二步：模拟后台写者（日志同步）在这期间把 C 标成已完成 —— 走的是同一个
+	// quest.MutateTaskState，所以版本号一定跟着推进到 2。
+	if err := quest.MutateTaskState(func(state *quest.TaskState) (bool, error) {
+		state.Done = append(state.Done, conflictTaskC)
+		return true, nil
+	}); err != nil {
+		t.Fatalf("模拟后台写者失败：%v", err)
+	}
+	if _, _, v := stateOf(t, h); v != 2 {
+		t.Fatalf("后台写者落盘后 version 应该是 2，实际 %d", v)
+	}
+
+	// 第三步：客户端那条「基于 version=1、把 B 勾上」的 POST 才到。
+	// 它同时带全量 ids/done（模拟旧前端的发包形状）与 baseVersion+delta。
+	res := postSelected(t, h, `{"ids":["`+contractActiveID+`","`+conflictTaskB+`"],`+
+		`"done":["`+contractDoneID+`"],`+
+		`"baseVersion":1,`+
+		`"delta":{"addIds":["`+conflictTaskB+`"]}}`)
+	if merged, _ := res["merged"].(bool); !merged {
+		t.Fatalf("baseVersion 落后于磁盘版本时必须报 merged=true，实际 %v（回包 %v）", res["merged"], res)
+	}
+	if v, _ := res["version"].(float64); v != 3 {
+		t.Fatalf("冲突合并后 version 应该是 3，实际 %v（回包 %v）", res["version"], res)
+	}
+	resIDs := idSet(jsonStrings(res["ids"]))
+	resDone := idSet(jsonStrings(res["done"]))
+	if !resIDs[conflictTaskB] {
+		t.Fatalf("回包 ids 里应该有玩家刚勾的 B：%v", res["ids"])
+	}
+	if !resDone[conflictTaskC] {
+		t.Fatalf("回包 done 里必须有后台刚完成的 C（整份覆盖就会把它抹掉）：%v", res["done"])
+	}
+	if resIDs[conflictTaskC] {
+		t.Fatalf("C 已完成，不该同时挂在 ids 里：%v", res["ids"])
+	}
+
+	// 重新 GET：落盘的结论必须和回包一致。
+	ids, done, version := stateOf(t, h)
+	if !idSet(ids)[conflictTaskB] || !idSet(done)[conflictTaskC] {
+		t.Fatalf("GET 回的磁盘状态丢了改动：ids=%v done=%v", ids, done)
+	}
+	if version != 3 {
+		t.Fatalf("GET 回的 version 应该是 3，实际 %d", version)
+	}
+
+	// 模拟重启：直接重新 LoadTaskState 读一遍文件（listener/内存状态全部丢掉）。
+	restarted := quest.LoadTaskState()
+	if !idSet(restarted.IDs)[conflictTaskB] {
+		t.Fatalf("重启后 B（进行中）丢了：ids=%v done=%v", restarted.IDs, restarted.Done)
+	}
+	if !idSet(restarted.Done)[conflictTaskC] {
+		t.Fatalf("重启后 C（已完成）丢了：ids=%v done=%v", restarted.IDs, restarted.Done)
+	}
+	if restarted.Version != 3 {
+		t.Fatalf("重启后 version 应该是 3，实际 %d", restarted.Version)
+	}
+}
+
+// TestTasksSelectedStaleAddIdsDoesNotUndoDone：后台已完成的任务不会被旧界面
+// 「只是还挂在 addIds 里」倒退成进行中。规则是 done 优先、id 从 ids 里消失。
+func TestTasksSelectedStaleAddIdsDoesNotUndoDone(t *testing.T) {
+	h := contractMux(t)
+
+	// version=1：空基线。
+	postSelected(t, h, `{"ids":[],"done":[]}`)
+	// version=2：后台把 C 标成完成。
+	if err := quest.MutateTaskState(func(state *quest.TaskState) (bool, error) {
+		state.Done = append(state.Done, conflictTaskC)
+		return true, nil
+	}); err != nil {
+		t.Fatalf("模拟后台写者失败：%v", err)
+	}
+
+	// 旧界面的这份状态里 C 还在「进行中」（它没见过那次完成），于是 delta 里带着 addIds:[C]。
+	res := postSelected(t, h, `{"baseVersion":1,"delta":{"addIds":["`+conflictTaskC+`"]}}`)
+	if merged, _ := res["merged"].(bool); !merged {
+		t.Fatalf("应该走冲突合并（merged=true），实际 %v", res["merged"])
+	}
+	if idSet(jsonStrings(res["ids"]))[conflictTaskC] {
+		t.Fatalf("C 已被后台标成完成，旧界面的 addIds 不许把它倒退成进行中：%v", res["ids"])
+	}
+	if !idSet(jsonStrings(res["done"]))[conflictTaskC] {
+		t.Fatalf("C 的完成状态必须保留：%v", res["done"])
+	}
+
+	// 落盘 + 重启都要保住。
+	if !idSet(quest.LoadTaskState().Done)[conflictTaskC] {
+		t.Fatalf("重启后 C 的完成状态丢了：%v", quest.LoadTaskState())
+	}
+}
+
+// TestTasksSelectedExplicitRemoveDoneWins：玩家显式撤销完成（removeDone）必须生效，
+// 不能被「磁盘上它还完成着」反过来压住 —— 这是上一条的另一半，缺了就等于撤销永久失效。
+func TestTasksSelectedExplicitRemoveDoneWins(t *testing.T) {
+	h := contractMux(t)
+
+	// version=1：C 已完成。
+	postSelected(t, h, `{"ids":[],"done":["`+conflictTaskC+`"]}`)
+	// version=2：后台写者动别的任务，把版本推上去（制造冲突条件）。
+	if err := quest.MutateTaskState(func(state *quest.TaskState) (bool, error) {
+		state.Done = append(state.Done, contractDoneID)
+		return true, nil
+	}); err != nil {
+		t.Fatalf("模拟后台写者失败：%v", err)
+	}
+
+	// 客户端基于 version=1 撤销 C 的完成。
+	res := postSelected(t, h, `{"baseVersion":1,"delta":{"removeDone":["`+conflictTaskC+`"]}}`)
+	if merged, _ := res["merged"].(bool); !merged {
+		t.Fatalf("应该走冲突合并（merged=true），实际 %v", res["merged"])
+	}
+	if idSet(jsonStrings(res["done"]))[conflictTaskC] {
+		t.Fatalf("显式 removeDone 没生效，C 还在 completed 里：%v", res["done"])
+	}
+	// 后台那位写进去的 contractDoneID 不许被这次撤销连带抹掉。
+	if !idSet(jsonStrings(res["done"]))[contractDoneID] {
+		t.Fatalf("后台刚写进去的完成被这次合并抹掉了：%v", res["done"])
+	}
+	if idSet(quest.LoadTaskState().Done)[conflictTaskC] {
+		t.Fatalf("重启后 C 又被判成完成：%v", quest.LoadTaskState().Done)
+	}
+}
+
+// TestTasksSelectedWithoutDeltaKeepsLegacySemantics：不带 delta / baseVersion 的请求
+// （手机端、旧页面）必须逐字沿用「各自判 nil、只覆盖带过来的字段」的老语义，
+// 版本号照常推进，merged 恒为 false。这是零破坏那条红线的直接断言。
+func TestTasksSelectedWithoutDeltaKeepsLegacySemantics(t *testing.T) {
+	h := contractMux(t)
+
+	postSelected(t, h, `{"ids":["`+contractActiveID+`"],"done":["`+contractDoneID+`"]}`)
+	res := postSelected(t, h, `{"ids":["`+contractActiveID2+`"]}`)
+	if merged, _ := res["merged"].(bool); merged {
+		t.Fatalf("没有 delta/baseVersion 的请求不该走冲突合并，实际 merged=%v", merged)
+	}
+	if !idSet(jsonStrings(res["ids"]))[contractActiveID2] {
+		t.Fatalf("ids 没被覆盖成新的：%v", res["ids"])
+	}
+	if !idSet(jsonStrings(res["done"]))[contractDoneID] {
+		t.Fatalf("只发 ids 时 done 被清空了：%v", res["done"])
+	}
+	if v, _ := res["version"].(float64); v != 2 {
+		t.Fatalf("每次有效写盘 version 都要 +1（第二次应是 2），实际 %v", res["version"])
+	}
+}
