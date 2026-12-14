@@ -29,6 +29,39 @@
 **新版本迭代时**：功能细节写进 `docs/history/` 下对应的主题文件（在文件顶部追加一节），
 `AGENTS.md` 只在「当前规则真的变了」时才改，且只改规则、不记过程。
 
+## 分层架构与依赖铁律
+
+根包只剩 `main.go` / `embed.go` / `version.go` 三个极薄的装配文件，其余全部按 L0~L4 进了 `internal/`。
+**依赖方向单向：只许高层 import 低层，永不反向。**
+
+| 层 | 子包 | 允许 import 的 internal 子包 |
+| --- | --- | --- |
+| L0 基础设施 | `assets`、`fsutil`、`security` | 无（只许 Go 标准库） |
+| L0 基础设施 | `ocr` | `fsutil`（同层基础包） |
+| L1 数据层 | `catalog` | `assets`、`fsutil`、`ocr` |
+| L1 数据层 | `mapstate` | `fsutil` |
+| L2 领域层 | `automation`、`updater` | `fsutil`、`mapstate` |
+| L2 领域层 | `peek` | `fsutil`、`ocr`、`catalog` |
+| L2 领域层 | `quest` | `assets`、`fsutil`、`ocr`、`mapstate`、`automation`（唯一一条合法同层边） |
+| L3 平台层 | `phone`、`winos` | L0–L2 全部：`assets`、`fsutil`、`ocr`、`security`、`catalog`、`mapstate`、`automation`、`updater`、`peek`、`quest` |
+| L4 装配层 | `server` | L0–L3 全部（上面十个 + `phone`、`winos`） |
+
+`catalog` 的白名单要 `ocr`：它的匹配引擎（`match.go` 的 `LabelSegments` / `MatchSplitLabel`）直接拿
+`ocr.Row` / `ocr.Word` 当入参类型，而 `ocr` 是 L0，所以这条边仍是「只许 L0」。
+
+三条红线（`arch_import_test.go` 机械校验，不靠 review 记忆）：
+
+1. **零反向依赖根包**：`internal/` 下任何 `.go`（**含 `*_test.go`**）都不许 import `"tarkovmap"`。
+2. **白名单**：每个子包只许 import 标准库、第三方包、以及上表列出的子包；上表之外的新子包必须补登记，
+   否则直接报错（不静默放行）。
+3. **无环**：`internal/*` 依赖图必须是有向无环图，DFS 检出任何环即失败。
+
+门禁 `TestArchImportHierarchy`（正控：真实仓库 13 个子包全部合规、无环）+ `TestArchImportRulesCatchViolations`
+（负控：`server -> tarkovmap`、`assets -> mapstate`、`automation -> quest`、`mapstate -> server`、环 `a -> b -> a`
+五组违规必须被拦下并点出包名）。**扫描直接走文件系统，不看当前构建标签** ——
+`//go:build windows` / `!windows` 与 `*_test.go` 都在视野里，`go list` 会漏掉这一半。
+新增 endpoint 或新包后跑 `.\.build\go\bin\go.exe test -count=1 -run TestArchImport .`。
+
 ## 构建与部署（唯一正解）
 
 ```powershell
@@ -166,7 +199,9 @@ v1.0.4 修掉的三条**静默丢行**：
 
 ## 端点表
 
-全部 50 个路由，按文件分组。新增端点请补进对应分组，别只写在代码里。
+**全部 54 个路由**（实测：41 条无方法限定 + 11 条 `POST /xxx` + 2 条 `GET /xxx`），按文件分组，新增端点请补进对应分组，
+别只写在代码里。另 `routes_items.go` 的 `serveImageDir` 用变量前缀挂了 `/item-icons/`、`/guide-images/`
+两个外部图片目录，算上它们共 56。
 
 **任务 / 数据（`routes_task.go`）**
 `/`（静态资源，`noCache` 包裹）、`/tasks.json`、`/keys.json`、`/tasks-selected`（GET/POST，**POST 只覆盖带过来的字段**）、
@@ -177,34 +212,42 @@ v1.0.4 修掉的三条**静默丢行**：
 **地图 / 定位（`routes_map.go`）**
 `/position`、`/route`、`/route-want`、`/manual-map`、`/manual-floor`、`/mini`
 
-**系统（`routes_system.go`）**
+**系统（`routes_system.go` / `diagnose.go`）**
 `/app-version`、`/quit`、`/topmost`、`/layers`、`/autoshot`、`/autoshot/test`、`/shotclean`、`/shotclean/run`、
 `/update-data`、`/update-status`、`/open-external`（只允许 http/https，窗口模式下打开外链）、`/open-screenshots`、
-`/peek`（POST，光标处取价；这个是**不弹浮层**的 HTTP 版，热键版走 `peekInteractive`）
+`/peek`（POST，光标处取价；这个是**不弹浮层**的 HTTP 版，热键版走 `peekInteractive`）、
+`/diagnose`（**GET**，桌面/回环独有，`security.DesktopOnlyHandler` 保护：输出 7 项运行诊断
++ 脱敏纯文本报告，用户名/主目录/盘符路径/长十六进制令牌全部打码）、
+`/data-sources`（**GET**，桌面/回环独有，返回 21 项核心数据文件当前生效来源 disk/embed、版本与校验值，
+只有文件名与元数据、不含本机绝对路径；清单在 `internal/assets/store.go` 的 `coreAssetNames`）
 
 **画面（`routes_gamma.go`）**
-`/gamma`、`/gamma/apply`、`/gamma/reset`、`/hotkeys`（GET 列表 / POST 改键与总开关，实现在 `hotkeys.go`）。
+`/gamma`、`/gamma/apply`、`/gamma/reset`、`/hotkeys`（GET 列表 / POST 改键与总开关，实现在 `internal/winos/hotkeys.go`）。
 旧的 `POST /gamma/hotkey` 已删（与 `/hotkeys` 的 `enable` 写同一个值）。`/hotkeys` 的 POST 回包**必须带 `enabled`**，
 否则前端 `Object.assign` 后勾选框按旧值弹回，表现为「点了没反应」。
 
-**小地图 / 手机 / 语音（`main.go`）**
+**小地图 / 手机 / 语音（`internal/server/config.go`）**
 `/mini/state`（**不是** `/mini-window/state`，那是 404）、`/mini/backdrop`、`/mini/backdrop.jpg`、
 `/mini-window/toggle`、`/mini-window/reset-position`、`/mini-window/nudge`、`/mobile-links`、`/voice/`（磁盘优先、embed 兜底的 `.ogg` 语音包）
+—— 这组路由的注册代码**已从 `main.go` 迁到 `internal/server/config.go`**（`main.go` 只剩窗口侧装配），
+查 `Handle` 调用时必须同时扫 `internal\server\*.go`。
 
 **手机行动面板（`routes_phone.go`）**
 `/phone/`（页面，含 `/phone/manifest.webmanifest`）、`/phone`（302 到带斜杠那个）、
 `/phone/board`（3 秒缓存，`?map=` 可指定）、`/phone/snap`（POST，抓图 OCR，**这是唯一抓图入口**；
 旧的 `GET /phone/scan` 已删，它只回上次抓图缓存、没人调）、
-`/phone/loot`（GET/POST，`add|del|clear|pack|unpack`）、`/phone/find?q=`、`/phone/open`（POST，adb 推到手机）
+`/phone/loot`（GET/POST，`add|del|clear|pack|unpack`）、`/phone/find?q=`、`/phone/open`（POST，adb 推到手机）、
+`/phone/map`（**GET/HEAD**，手机局域网白名单内的纯只读实时地图数据：`no-store`、无本机路径、
+无 `Folder`/`Logs` 字段，`POST` 回 405、跨站 `GET` 回 403）
 
 **返回栈契约**：页面只暴露 `window.__back()`（true=已处理 / false=到底了），层级顺序写在 `web/phone.html` 的 `backLayer()`（放大图 → 任务详情 → 非本局 tab）。APK 的 `onBackPressed` 只负责转发，`'nojs'` 表示页面没这个函数（旧 exe）→ 退 WebView 历史。加新层只改 `backLayer()`。
 
-核对命令（**旧的 `grep -o 'HandleFunc("/[^"]*"'` 只数得到 2 条 —— 大量路由是 `mux.Handle("/x", …)` 或 `mux.HandleFunc("POST /x", …)`，正则漏了 `Handle(` 与方法前缀**）：
+核对命令（**旧的 `grep -o 'HandleFunc("/[^"]*"'` 只数得到 2 条 —— 大量路由是 `mux.Handle("/x", …)` 或 `mux.HandleFunc("POST /x", …)`，正则漏了 `Handle(` 与方法前缀**；也**别只扫根目录 `*.go`**，`/mini/state`、`/voice/`、`/diagnose`、`/data-sources` 的注册点都在 `internal\server\`）：
 
 ```powershell
-Select-String -Path *.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
+Select-String -Path *.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
   ForEach-Object { $_.Matches } | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
-# 实测 50 条；另 routes_items.go 的 serveImageDir 用变量前缀挂了 /item-icons/、/guide-images/
+# 实测 54 条；另 routes_items.go 的 serveImageDir 用变量前缀挂了 /item-icons/、/guide-images/（共 56）
 ```
 
 ## 截图清理与 HIPS 拦截（v1.2.75 起，改之前必读）
