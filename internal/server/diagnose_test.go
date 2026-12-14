@@ -67,10 +67,10 @@ func TestDiagnoseDesktopReturnsSixChecks(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
 		t.Fatalf("/diagnose 回包不是合法 JSON：%v", err)
 	}
-	if len(got.Checks) != 6 {
-		t.Fatalf("应返回 6 项检查，实际 %d 项", len(got.Checks))
+	if len(got.Checks) != 7 {
+		t.Fatalf("应返回 7 项检查，实际 %d 项", len(got.Checks))
 	}
-	wantIDs := []string{"screenshot_path", "log_source", "map_source", "coords", "floor", "phone"}
+	wantIDs := []string{"screenshot_path", "log_source", "map_source", "coords", "floor", "phone", "data_sources"}
 	for i, c := range got.Checks {
 		if c.ID != wantIDs[i] {
 			t.Errorf("第 %d 项 id = %q，want %q", i, c.ID, wantIDs[i])
@@ -284,6 +284,119 @@ func TestPositionShotIssueFieldAndAutoClear(t *testing.T) {
 	got = getPositionDiag(t, newPositionMux(noCoord))
 	if got.ShotCode != "" || got.ShotIssue != "" || got.ShotHint != "" {
 		t.Fatalf("同目录恢复正常后异常字段应自动清空，实际 %+v", got)
+	}
+}
+
+// TestDataSourcesRouteAndDiagnose：清单 23 —— /data-sources 与 /diagnose 的 data_sources
+// 检查项能识别缺失 / 损坏 / 旧版磁盘文件并给出实际采用的数据版本与来源；手机端 403。
+func TestDataSourcesRouteAndDiagnose(t *testing.T) {
+	dir := useTempExeFolder(t)
+	shots := t.TempDir()
+
+	// 缺失：目录里只有损坏的 loot.json 与旧版 tasks.json，其余核心文件全部缺失。
+	if err := os.WriteFile(filepath.Join(dir, "loot.json"), []byte(`{"broken":`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "tasks.json"), []byte(`{"updated":"2020-01-01","tasks":[]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mux := newDiagMux(shots, dir, nil, false)
+	req := httptest.NewRequest(http.MethodGet, "/data-sources", nil)
+	req.RemoteAddr = "127.0.0.1:53000"
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /data-sources 桌面端应 200，实际 %d：%s", w.Code, w.Body.String())
+	}
+	var payload struct {
+		Assets []struct {
+			Name     string `json:"name"`
+			Source   string `json:"source"`
+			Reason   string `json:"reason"`
+			Version  string `json:"version"`
+			Checksum string `json:"checksum"`
+			Size     int64  `json:"size"`
+		} `json:"assets"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("/data-sources 回包不是合法 JSON：%v", err)
+	}
+	if len(payload.Assets) == 0 {
+		t.Fatal("/data-sources 应返回核心数据文件列表")
+	}
+	if strings.Contains(w.Body.String(), dir) {
+		t.Fatalf("/data-sources 不应泄露本机目录绝对路径：%s", w.Body.String())
+	}
+	byName := map[string]int{}
+	for i, a := range payload.Assets {
+		byName[a.Name] = i
+		if a.Checksum == "" || a.Version == "" {
+			t.Errorf("%s 缺少版本或校验值：%+v", a.Name, a)
+		}
+	}
+	lootIdx, ok := byName["loot.json"]
+	if !ok {
+		t.Fatal("/data-sources 缺少 loot.json")
+	}
+	loot := payload.Assets[lootIdx]
+	if loot.Source != "embed" || loot.Reason != "corrupt" {
+		t.Fatalf("损坏的 loot.json 应记为 embed+corrupt，实际 %+v", loot)
+	}
+	taskIdx, ok := byName["tasks.json"]
+	if !ok {
+		t.Fatal("/data-sources 缺少 tasks.json")
+	}
+	tasks := payload.Assets[taskIdx]
+	if tasks.Source != "disk" || tasks.Reason != "stale" || tasks.Version != "2020-01-01" {
+		t.Fatalf("旧版 tasks.json 应记为 disk+stale+2020-01-01，实际 %+v", tasks)
+	}
+
+	// /diagnose 的 data_sources 项必须为 warn 并列出具体文件与处理建议。
+	diag := diagnoseGet(t, mux, "127.0.0.1:53000")
+	if diag.Code != http.StatusOK {
+		t.Fatalf("GET /diagnose 应 200，实际 %d", diag.Code)
+	}
+	var got diagnoseResponse
+	if err := json.Unmarshal(diag.Body.Bytes(), &got); err != nil {
+		t.Fatalf("/diagnose 回包不是合法 JSON：%v", err)
+	}
+	var dataCheck *struct {
+		ID      string `json:"id"`
+		Name    string `json:"name"`
+		Status  string `json:"status"`
+		Summary string `json:"summary"`
+		Detail  string `json:"detail"`
+		Hint    string `json:"hint"`
+	}
+	for i := range got.Checks {
+		if got.Checks[i].ID == "data_sources" {
+			dataCheck = &got.Checks[i]
+		}
+	}
+	if dataCheck == nil {
+		t.Fatal("/diagnose 缺少 data_sources 检查项")
+	}
+	if dataCheck.Status != "warn" {
+		t.Fatalf("存在缺失/损坏/旧版时 data_sources 应为 warn，实际 %+v", dataCheck)
+	}
+	for _, want := range []string{"loot.json", "corrupt", "tasks.json", "stale", "2020-01-01"} {
+		if !strings.Contains(dataCheck.Detail, want) {
+			t.Errorf("data_sources 明细缺 %q：%s", want, dataCheck.Detail)
+		}
+	}
+	if dataCheck.Hint == "" {
+		t.Error("data_sources 异常时应有处理建议 hint")
+	}
+
+	// 手机端访问 /data-sources 必须 403。
+	mobileMux := newDiagMux(shots, dir, nil, true)
+	mreq := httptest.NewRequest(http.MethodGet, "/data-sources", nil)
+	mreq.RemoteAddr = "127.0.0.1:53000"
+	mw := httptest.NewRecorder()
+	mobileMux.ServeHTTP(mw, mreq)
+	if mw.Code != http.StatusForbidden {
+		t.Fatalf("手机端 GET /data-sources 应 403，实际 %d", mw.Code)
 	}
 }
 

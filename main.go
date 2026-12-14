@@ -54,6 +54,8 @@ func loadPhoneItems() *catalog.ItemIndex {
 // 指到 t.TempDir()，快照会在那一刹那失准。
 func init() {
 	// 1) 磁盘 JSON 缓存（根目录 defaultAssetStore 已在上面的 var 里建好）。
+	//    数据来源告警（缺失/损坏/旧版回退）通过回调接到 app.log，保持 assets 包只依赖标准库。
+	appassets.SetWarnFunc(fsutil.LogEvent)
 	// 2) 基础设施：程序目录 + 心跳指纹采集器。
 	fsutil.SetAppDirProvider(func() string { return exeFolder })
 	fsutil.SetHeartbeatStatusProvider(winos.ProbeHeartbeatStatus)
@@ -210,6 +212,9 @@ func main() {
 	fsutil.LogEvent("ready url=%s", url)
 	fsutil.LogEvent("screenshots %s (来源：%s)", folder, resolved.Source)
 	exeFolder = filepath.Dir(exePath)
+	// 清单 06：启动自动恢复上次中断的数据更新（重放中断日志 / 清孤立临时文件 / 核验整套清单）。
+	// 必须在任何数据加载（后台协程与 HTTP 服务）之前完成，磁盘上先是一套完整一致的数据。
+	updater.RecoverOnStart(exeFolder)
 	fsutil.WriteURLFile(exeFolder, url)
 	fsutil.LogEvent("listening %s", url)
 	logs, logErr := mapstate.LogsFolder(filepath.Dir(exePath))

@@ -15,6 +15,8 @@ package updater
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -31,6 +33,61 @@ import (
 	"tarkovmap/internal/fsutil"
 	"tarkovmap/internal/mapstate"
 )
+
+// 数据更新中断日志 / 整套版本清单（清单 06）。
+const (
+	dataJournalFile  = "data-update-journal.json"
+	dataManifestFile = "data-manifest.json"
+)
+
+// journalFile 是中断日志里的一个待替换文件。
+type journalFile struct {
+	Name     string `json:"name"`
+	Temp     string `json:"temp"` // 暂存的新版文件名 <name>.new.<pid>
+	New      string `json:"new"`  // 同上（显式字段，便于阅读与未来扩展）
+	Bak      string `json:"bak"`  // 备份文件名 <name>.bak.<pid>
+	Existed  bool   `json:"existed"`
+	Checksum string `json:"checksum"` // 预期新版校验值
+}
+
+// updateJournal 是批量替换进入阶段 2 之前落盘的中断日志。
+type updateJournal struct {
+	ID      string        `json:"id"`
+	Started string        `json:"started"`
+	Files   []journalFile `json:"files"`
+}
+
+// manifestFile 是整套版本清单里的一个文件条目。
+type manifestFile struct {
+	Name  string `json:"name"`
+	Stamp string `json:"stamp"`
+	Size  int64  `json:"size"`
+}
+
+// dataManifest 是整套数据落盘成功后的版本清单。
+type dataManifest struct {
+	Batch   string         `json:"batch"`
+	Updated string         `json:"updated"`
+	Source  string         `json:"source"`
+	Files   []manifestFile `json:"files"`
+}
+
+// RecoveryReport 是 RecoverOnStart 的结果摘要（同时用于日志与测试断言）。
+type RecoveryReport struct {
+	Recovered       bool     `json:"recovered"`
+	Restored        []string `json:"restored,omitempty"`
+	Removed         []string `json:"removed,omitempty"`
+	CleanedTemps    int      `json:"cleanedTemps"`
+	ManifestChecked bool     `json:"manifestChecked"`
+	ManifestOK      bool     `json:"manifestOK"`
+	Warnings        []string `json:"warnings,omitempty"`
+}
+
+// fileStamp 与 assets.RawSourceStamp 同格式：长度:sha256 前 16 字节。
+func fileStamp(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return strconv.Itoa(len(raw)) + ":" + hex.EncodeToString(sum[:16])
+}
 
 // 数据更新：从 json.tarkov.dev 重新拉官方数据，按本程序的地图标定重新生成
 // doors/loot/caches/spawns/switches/transits/weapons/mapinfo/keys/tasks 这些文件，
@@ -783,6 +840,19 @@ type pendingDataFile struct {
 // 回滚路径**不走**它 —— 注入的失败必须只影响前进方向，否则回滚本身会被同一个坑挡住。
 var dataRename = os.Rename
 
+// onCommitStep 是包内可注入的步骤钩子（生产默认 nil），用于单测模拟「进程在替换
+// 第 N 个文件时突然被强杀」：钩子返回错误时 commitDataFiles 直接返回，**不执行内存
+// 回滚**，把 .new.* / .bak.* / journal 原样留在磁盘上，随后由 RecoverOnStart 模拟重启恢复。
+// stage 取值：journal / backup / replace / manifest。
+var onCommitStep func(stage string, index int, name string) error
+
+func commitStep(stage string, index int, name string) error {
+	if onCommitStep == nil {
+		return nil
+	}
+	return onCommitStep(stage, index, name)
+}
+
 // 数据落盘的临时文件标记：<数据文件>.new.<pid>（暂存的新版）与 <数据文件>.bak.<pid>（换下来的旧版）。
 var dataTempMarks = []string{".new.", ".bak."}
 
@@ -865,6 +935,7 @@ func commitDataFiles(dir string, files []pendingDataFile) error {
 	temps := make([]string, n)
 	baks := make([]string, n)
 	existed := make([]bool, n)
+	journalPath := filepath.Join(dir, dataJournalFile)
 
 	removeTemps := func() {
 		for _, tmp := range temps {
@@ -925,6 +996,44 @@ func commitDataFiles(dir string, files []pendingDataFile) error {
 			baks[j] = ""
 		}
 		removeTemps()
+		// 内存回滚成功后这次更新等于没发生：中断日志也一并撤掉，下次启动不再重放。
+		os.Remove(journalPath)
+	}
+
+	// 阶段 1 续：在替换任何目标文件之前，原子写入中断日志（清单 06）。
+	// 记录本批次标识、开始时间与全部待替换文件（含 .new.<pid> / .bak.<pid> 全名、
+	// 更新前是否存在、预期新版校验值），进程在阶段 2 任何一处被强杀后都能据此恢复。
+	now := time.Now()
+	journal := updateJournal{
+		ID:      fmt.Sprintf("%s-%d", now.Format("20060102-150405"), os.Getpid()),
+		Started: now.Format(time.RFC3339),
+		Files:   make([]journalFile, n),
+	}
+	for i, f := range files {
+		_, statErr := os.Lstat(targets[i])
+		existed[i] = statErr == nil
+		tmpBase := filepath.Base(temps[i])
+		journal.Files[i] = journalFile{
+			Name:     f.name,
+			Temp:     tmpBase,
+			New:      tmpBase,
+			Bak:      filepath.Base(targets[i]) + ".bak." + pid,
+			Existed:  existed[i],
+			Checksum: fileStamp(f.data),
+		}
+	}
+	journalData, err := json.MarshalIndent(journal, "", "  ")
+	if err != nil {
+		removeTemps()
+		return fmt.Errorf("%s：%v", dataJournalFile, err)
+	}
+	if err := fsutil.WriteFileAtomic(journalPath, journalData); err != nil {
+		removeTemps()
+		return fmt.Errorf("写 %s 失败：%v", dataJournalFile, err)
+	}
+	// 钩子返回错误 = 模拟进程在这里突然终止：不跑 rollback、清 temps，原样保留现场。
+	if err := commitStep("journal", -1, ""); err != nil {
+		return err
 	}
 
 	// 阶段 2：逐个「备份旧版 → 换上新版」，任何一步失败立刻逆向回滚。
@@ -943,21 +1052,163 @@ func commitDataFiles(dir string, files []pendingDataFile) error {
 			}
 			baks[i] = bak
 		}
+		if err := commitStep("backup", i, files[i].name); err != nil {
+			return err
+		}
 		if err := dataRename(temps[i], targets[i]); err != nil {
 			// 这一项可能已经备份走了：回滚到 i（含）才能把它还原回旧版。
 			rollback(i)
 			return fmt.Errorf("%s：替换失败（%v），整批已回滚", files[i].name, err)
 		}
 		temps[i] = ""
+		if err := commitStep("replace", i, files[i].name); err != nil {
+			return err
+		}
 	}
 
-	// 阶段 3：整批都换好了，备份没用了。
+	// 阶段 3：整批都换好了，先写整套版本清单（data-manifest.json），再删备份与中断日志。
+	// 顺序不能反：先删日志再写清单时中途被杀，下次启动既没有 journal 可回滚，
+	// 也看不到新清单。
+	manifest := dataManifest{
+		Batch:   journal.ID,
+		Updated: time.Now().Format(time.RFC3339),
+		Source:  "json.tarkov.dev",
+		Files:   make([]manifestFile, 0, n),
+	}
+	for _, f := range files {
+		manifest.Files = append(manifest.Files, manifestFile{
+			Name:  f.name,
+			Stamp: fileStamp(f.data),
+			Size:  int64(len(f.data)),
+		})
+	}
+	manifestData, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		return fmt.Errorf("%s：%v", dataManifestFile, err)
+	}
+	if err := fsutil.WriteFileAtomic(filepath.Join(dir, dataManifestFile), manifestData); err != nil {
+		fsutil.LogEvent("data update: 写 %s 失败：%v（中断日志保留，下次启动重放）", dataManifestFile, err)
+		return fmt.Errorf("写 %s 失败：%v", dataManifestFile, err)
+	}
 	for _, bak := range baks {
 		if bak != "" {
 			os.Remove(bak)
 		}
 	}
+	os.Remove(journalPath)
+	if err := commitStep("manifest", -1, ""); err != nil {
+		return err
+	}
 	return nil
+}
+
+// RecoverOnStart 在启动时恢复上次中断的数据更新（清单 06）。
+//
+// 有 data-update-journal.json：按逆序逐项恢复（bak 存在 → 删残留目标并把 bak 改回 target；
+// 更新前不存在 → 删掉半成品 target；清掉对应的 .new.<pid>），完成后删 journal 并记日志。
+// 没有 journal：清孤立残留 .new.<pid>/.bak.<pid>；若有 data-manifest.json 则核验整套
+// 文件齐全且校验值一致，缺失/损坏记入 Warnings 供 /diagnose 读取。
+func RecoverOnStart(dir string) RecoveryReport {
+	var report RecoveryReport
+	if strings.TrimSpace(dir) == "" {
+		return report
+	}
+	journalPath := filepath.Join(dir, dataJournalFile)
+	if raw, err := os.ReadFile(journalPath); err == nil {
+		var journal updateJournal
+		if jerr := json.Unmarshal(raw, &journal); jerr != nil {
+			msg := fmt.Sprintf("%s 解析失败：%v", dataJournalFile, jerr)
+			report.Warnings = append(report.Warnings, msg)
+			fsutil.LogEvent("data recover: %s", msg)
+		} else {
+			report.Recovered = true
+			failed := false
+			for i := len(journal.Files) - 1; i >= 0; i-- {
+				f := journal.Files[i]
+				target := filepath.Join(dir, f.Name)
+				bakName := f.Bak
+				if bakName == "" {
+					bakName = filepath.Base(target) + ".bak." + strconv.Itoa(os.Getpid())
+				}
+				bak := filepath.Join(dir, bakName)
+				if _, statErr := os.Stat(bak); statErr == nil {
+					os.Remove(target)
+					if rerr := os.Rename(bak, target); rerr != nil {
+						failed = true
+						msg := fmt.Sprintf("%s 恢复失败：%v", f.Name, rerr)
+						report.Warnings = append(report.Warnings, msg)
+						fsutil.LogEvent("data recover: %s", msg)
+					} else {
+						report.Restored = append(report.Restored, f.Name)
+					}
+				} else if !f.Existed {
+					if _, statErr := os.Stat(target); statErr == nil {
+						if rerr := os.Remove(target); rerr == nil {
+							report.Removed = append(report.Removed, f.Name)
+						}
+					}
+				}
+				for _, tmpName := range []string{f.Temp, f.New} {
+					if tmpName == "" {
+						continue
+					}
+					tmp := filepath.Join(dir, tmpName)
+					if _, statErr := os.Stat(tmp); statErr == nil {
+						if rerr := os.Remove(tmp); rerr == nil {
+							report.Removed = append(report.Removed, tmpName)
+						}
+					}
+				}
+			}
+			if !failed {
+				if rerr := os.Remove(journalPath); rerr != nil && !os.IsNotExist(rerr) {
+					msg := fmt.Sprintf("删除 %s 失败：%v", dataJournalFile, rerr)
+					report.Warnings = append(report.Warnings, msg)
+					fsutil.LogEvent("data recover: %s", msg)
+				}
+			}
+			fsutil.LogEvent("data recover: 按中断日志 %s 恢复完成（批次 %s，恢复 %d 个文件，清理 %d 个残留，失败=%v）",
+				dataJournalFile, journal.ID, len(report.Restored), len(report.Removed), failed)
+			return report
+		}
+	}
+
+	// 没有可用 journal：清理任何孤立残留的临时文件，再核验整套版本清单。
+	report.CleanedTemps = CleanStaleDataTemps(dir)
+	if report.CleanedTemps > 0 {
+		fsutil.LogEvent("data recover: 清掉 %d 个孤立残留的更新临时文件", report.CleanedTemps)
+	}
+	manifestPath := filepath.Join(dir, dataManifestFile)
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return report
+	}
+	report.ManifestChecked = true
+	var manifest dataManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		report.Warnings = append(report.Warnings, fmt.Sprintf("%s 解析失败：%v", dataManifestFile, err))
+		fsutil.LogEvent("data recover: %s 解析失败：%v", dataManifestFile, err)
+		return report
+	}
+	report.ManifestOK = true
+	for _, mf := range manifest.Files {
+		path := filepath.Join(dir, mf.Name)
+		data, rerr := os.ReadFile(path)
+		if rerr != nil {
+			report.ManifestOK = false
+			report.Warnings = append(report.Warnings, fmt.Sprintf("%s 缺失（批次 %s）：%v", mf.Name, manifest.Batch, rerr))
+			continue
+		}
+		if int64(len(data)) != mf.Size || fileStamp(data) != mf.Stamp {
+			report.ManifestOK = false
+			report.Warnings = append(report.Warnings, fmt.Sprintf("%s 与整套版本清单不一致（批次 %s）", mf.Name, manifest.Batch))
+		}
+	}
+	if len(report.Warnings) > 0 {
+		fsutil.LogEvent("data recover: 整套版本清单核验发现 %d 处异常（批次 %s）：%s",
+			len(report.Warnings), manifest.Batch, strings.Join(report.Warnings, "；"))
+	}
+	return report
 }
 
 // readOurMaps 读本程序的地图标定：磁盘优先，没有就用 embed 里的 maps.json。
@@ -1056,12 +1307,10 @@ func byteProgress(stage [2]int) func(got, total int64) {
 
 // Run 拉数据、重新生成全部图层文件。出错就返回错误，这次更新没有落盘任何文件。
 func Run(dir string) error {
-	// 入口先扫一遍上一次更新崩溃留下的 .new.<pid> / .bak.<pid>：
-	// 它们会被 loadLayerFile 当成覆盖层读，留着就是「点了更新、数据反而更旧」。
+	// 入口先做启动恢复（清单 06）：有中断日志按日志回滚成一套一致的旧版，
+	// 没有日志则清孤立残留 .new.<pid> / .bak.<pid> 并核验整套版本清单。
 	// 放在下载之前：早失败早清，且此刻没有任何更新的临时文件在写。
-	if n := CleanStaleDataTemps(dir); n > 0 {
-		fsutil.LogEvent("data update: 清掉 %d 个上次残留的临时文件", n)
-	}
+	RecoverOnStart(dir)
 	setUpdateStep("下载地图数据（约 9 MB）…")
 	stageProgress(updateStageDownloadMaps)(0)
 	var mapsPayload srcMapsPayload

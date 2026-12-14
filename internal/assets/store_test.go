@@ -1,12 +1,14 @@
 package assets
 
 import (
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/fstest"
 )
@@ -353,5 +355,116 @@ func TestNilFSIsSafe(t *testing.T) {
 	}
 	if got := s.LoadLayerFile(t.TempDir(), "x.json"); string(got) != "{}" {
 		t.Fatalf("nil fs 时应回 {}，实际 %q", got)
+	}
+}
+
+// ---- 清单 23：数据来源 / 版本 / 校验值记录 ----
+
+// TestAssetInfoDiskEmbedCorruptStale 覆盖四种核心场景：
+// 正常磁盘加载、缺失回退（embed+missing）、损坏回退（embed+corrupt+告警）、
+// 旧版磁盘识别（disk+stale+告警），并校验版本号与 Checksum 准确。
+func TestAssetInfoDiskEmbedCorruptStale(t *testing.T) {
+	var warns []string
+	SetWarnFunc(func(format string, args ...any) {
+		warns = append(warns, fmt.Sprintf(format, args...))
+	})
+	t.Cleanup(func() { SetWarnFunc(nil) })
+
+	builtin := `{"updated":"2026-12-10","tasks":[]}`
+	dir := t.TempDir()
+	// 每次用例重建 store：警告去重与元数据都按实例隔离。
+	fresh := func() *Store {
+		return NewStore(
+			mapFS(map[string]string{"tasks.json": builtin, "keys.json": `{"version":1}`}),
+			mapFS(map[string]string{"loot.json": `{"updated":"2026-12-10","x":[]}`}),
+		)
+	}
+
+	// 1) 文件缺失 → embed + missing，版本取内置版。
+	s := fresh()
+	got := s.InspectAsset(dir, "tasks.json")
+	if got.Source != "embed" || got.Reason != "missing" || got.Version != "2026-12-10" {
+		t.Fatalf("缺失回退记录不对：%+v", got)
+	}
+	if got.Checksum != RawSourceStamp([]byte(builtin)) || got.Size != int64(len(builtin)) {
+		t.Fatalf("缺失回退的校验值/大小不对：%+v", got)
+	}
+
+	// 2) 损坏 → embed + corrupt，并触发告警（同一文件只告一次）。
+	s = fresh()
+	dir2 := t.TempDir()
+	writeFile(t, filepath.Join(dir2, "tasks.json"), `{"updated":`)
+	warns = nil
+	got = s.InspectAsset(dir2, "tasks.json")
+	if got.Source != "embed" || got.Reason != "corrupt" || got.Version != "2026-12-10" {
+		t.Fatalf("损坏回退记录不对：%+v", got)
+	}
+	if len(warns) == 0 || !strings.Contains(warns[0], "corrupt") {
+		t.Fatalf("损坏回退应触发告警且注明 corrupt，实际 %v", warns)
+	}
+	// 再次检查不再重复告警。
+	before := len(warns)
+	_ = s.InspectAsset(dir2, "tasks.json")
+	if len(warns) != before {
+		t.Fatalf("同文件同原因告警应去重：%v", warns)
+	}
+
+	// 3) 旧版磁盘 → disk + stale + 告警，版本与校验值取磁盘实际内容。
+	s = fresh()
+	dir3 := t.TempDir()
+	oldDisk := `{"updated":"2026-11-01","tasks":[]}`
+	writeFile(t, filepath.Join(dir3, "tasks.json"), oldDisk)
+	warns = nil
+	got = s.InspectAsset(dir3, "tasks.json")
+	if got.Source != "disk" || got.Reason != "stale" || got.Version != "2026-11-01" {
+		t.Fatalf("旧版磁盘记录不对：%+v", got)
+	}
+	if got.Checksum != RawSourceStamp([]byte(oldDisk)) || got.Size != int64(len(oldDisk)) {
+		t.Fatalf("旧版磁盘的校验值/大小不对：%+v", got)
+	}
+	if len(warns) == 0 || !strings.Contains(warns[0], "stale") {
+		t.Fatalf("旧版磁盘应触发告警并注明 stale，实际 %v", warns)
+	}
+
+	// 4) 正常磁盘（版本不旧于内置）→ disk + 空原因、不告警。
+	s = fresh()
+	dir4 := t.TempDir()
+	newDisk := `{"updated":"2026-12-14","tasks":[]}`
+	writeFile(t, filepath.Join(dir4, "tasks.json"), newDisk)
+	warns = nil
+	got = s.InspectAsset(dir4, "tasks.json")
+	if got.Source != "disk" || got.Reason != "" || got.Version != "2026-12-14" {
+		t.Fatalf("正常磁盘记录不对：%+v", got)
+	}
+	if got.Checksum != RawSourceStamp([]byte(newDisk)) || got.Size != int64(len(newDisk)) {
+		t.Fatalf("正常磁盘的校验值/大小不对：%+v", got)
+	}
+	if len(warns) != 0 {
+		t.Fatalf("正常磁盘不应告警：%v", warns)
+	}
+
+	// 5) version 字段回退 + 核心资产清单包含全部目标。
+	s = fresh()
+	dir5 := t.TempDir()
+	writeFile(t, filepath.Join(dir5, "keys.json"), `{"version":"2.0"}`)
+	got = s.InspectAsset(dir5, "keys.json")
+	if got.Source != "disk" || got.Version != "2.0" {
+		t.Fatalf("version 字段提取不对：%+v", got)
+	}
+	core := s.InspectCoreAssets(dir5)
+	foundLoot, foundKeys := false, false
+	for _, a := range core {
+		if a.Name == "loot.json" {
+			foundLoot = true
+			if a.Source != "embed" || a.Reason != "missing" || a.Version != "2026-12-10" {
+				t.Fatalf("核心清单里的 loot.json 记录不对：%+v", a)
+			}
+		}
+		if a.Name == "keys.json" {
+			foundKeys = true
+		}
+	}
+	if !foundLoot || !foundKeys {
+		t.Fatalf("核心资产清单缺少 loot.json/keys.json：%+v", core)
 	}
 }

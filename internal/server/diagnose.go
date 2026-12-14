@@ -327,8 +327,8 @@ func buildDiagnose(env *AppEnv) DiagnoseReport {
 
 	// 6) 手机连接。
 	phoneCheck := DiagnoseCheck{ID: "phone", Name: "手机连接"}
-	appDir := appDir()
-	port, token := phoneLANStatus(appDir)
+	appDirPath := appDir()
+	port, token := phoneLANStatus(appDirPath)
 	if port == "" {
 		phoneCheck.Status = "warn"
 		phoneCheck.Summary = "手机连接未启用或未就绪"
@@ -348,6 +348,32 @@ func buildDiagnose(env *AppEnv) DiagnoseReport {
 		}
 	}
 	checks = append(checks, phoneCheck)
+
+	// 7) 数据来源（清单 23）：各核心数据文件实际采用的是磁盘版还是内置版，
+	// 以及缺失/损坏/旧版回退的原因、版本号与校验值。
+	dataCheck := DiagnoseCheck{ID: "data_sources", Name: "数据来源"}
+	assets := currentAssetStore().InspectCoreAssets(appDirPath)
+	var problems []string
+	for _, a := range assets {
+		line := fmt.Sprintf("%s：来源=%s 原因=%s 版本=%s 校验值=%s 大小=%d",
+			a.Name, fallbackText(a.Source, "unknown"), fallbackText(a.Reason, "-"),
+			fallbackText(a.Version, "unknown"), fallbackText(a.Checksum, "-"), a.Size)
+		if a.Reason == "corrupt" || a.Reason == "stale" || a.Reason == "missing" {
+			problems = append(problems, line)
+		}
+	}
+	if len(problems) == 0 {
+		dataCheck.Status = "ok"
+		dataCheck.Summary = fmt.Sprintf("核心数据 %d 项均来自磁盘且版本正常", len(assets))
+		dataCheck.Detail = "全部来源=disk，原因无"
+		dataCheck.Hint = ""
+	} else {
+		dataCheck.Status = "warn"
+		dataCheck.Summary = fmt.Sprintf("%d 项数据未从磁盘加载或版本异常，已回退/标注", len(problems))
+		dataCheck.Detail = strings.Join(problems, "；")
+		dataCheck.Hint = "缺失：检查程序目录文件是否被删；损坏：删除非法 JSON 后重启或点「更新数据」；旧版：重新下载数据更新覆盖旧版。以上均会实际采用对应版本（见上方来源/版本/校验值）。"
+	}
+	checks = append(checks, dataCheck)
 
 	for _, c := range checks {
 		if c.Status == "error" {

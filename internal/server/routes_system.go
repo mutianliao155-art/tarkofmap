@@ -294,6 +294,15 @@ func RegisterSystemRoutes(mux *http.ServeMux, env *AppEnv) {
 			"line":    line,
 		})
 	})
+	// 清单 23：各核心数据文件当前实际生效的来源（disk/embed）、回退原因、版本号与校验值。
+	// 只给本机桌面看，且响应里只有文件名与元数据，不含本机目录绝对路径。
+	mux.HandleFunc("GET /data-sources", security.DesktopOnlyHandler(env.isMobile(), func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		json.NewEncoder(w).Encode(map[string]any{
+			"assets": currentAssetStore().InspectCoreAssets(appDir()),
+		})
+	}))
 	RegisterGammaRoutes(mux, env)
 	RegisterDiagnoseRoute(mux, env)
 }

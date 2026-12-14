@@ -985,7 +985,204 @@ func TestLootJSONFloorDistributionBaseline(t *testing.T) {
 }
 
 // TestWebFloorMatchKeepsUnknownVisible 静态核对前端 web/app.js 的未知层兜底还在。
-//
+
+// ---- 数据更新中断日志 / 启动自动恢复 / 整套版本清单（清单 06）----
+
+// withInterruptOn 注入「替换第 targetIndex 个文件后进程突然终止」：
+// 钩子在 replace 阶段返回错误，commitDataFiles 不执行内存回滚，
+// .new.<pid> / .bak.<pid> / journal 原样留在磁盘上，用来模拟被强杀。
+func withInterruptOn(t *testing.T, targetIndex int) {
+	t.Helper()
+	prev := onCommitStep
+	onCommitStep = func(stage string, index int, name string) error {
+		if stage == "replace" && index == targetIndex {
+			return errors.New("模拟进程在替换 " + name + " 后被强杀")
+		}
+		return nil
+	}
+	t.Cleanup(func() { onCommitStep = prev })
+}
+
+// assertNoJournalOrManifestResidue 断言中断日志已被清理（恢复后不应残留）。
+func assertNoJournalResidue(t *testing.T, dir string) {
+	t.Helper()
+	for _, name := range []string{dataJournalFile} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("中断日志 %s 应已删除（%v）", name, err)
+		}
+	}
+}
+
+// TestRecoverOnStartAfterInterrupt 逐个模拟「首个 / 中间 / 末个」文件替换时进程被强杀，
+// 随后调用 RecoverOnStart 模拟重启：整批文件必须全部恢复成更新前的一套旧版，
+// 零半新半旧、零临时文件与 journal 残留。
+func TestRecoverOnStartAfterInterrupt(t *testing.T) {
+	names := []string{"doors.json", "loot.json", "tasks.json"}
+	oldContent := map[string]string{
+		"doors.json": `{"old":"doors"}`,
+		"loot.json":  `{"old":"loot"}`,
+		"tasks.json": `{"old":"tasks"}`,
+	}
+	newContent := map[string]string{
+		"doors.json": `{"new":"doors"}`,
+		"loot.json":  `{"new":"loot"}`,
+		"tasks.json": `{"new":"tasks"}`,
+	}
+	cases := []struct {
+		name  string
+		index int
+	}{
+		{"首个文件替换后中断", 0},
+		{"中间文件替换后中断", 1},
+		{"末个文件替换后中断", 2},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, n := range names {
+				writeOld(t, dir, n, oldContent[n])
+			}
+			withInterruptOn(t, c.index)
+
+			files := make([]pendingDataFile, 0, len(names))
+			for _, n := range names {
+				files = append(files, pendingDataFile{name: n, data: []byte(newContent[n])})
+			}
+			err := commitDataFiles(dir, files)
+			if err == nil {
+				t.Fatal("模拟中断必须返回错误（代表进程没有走完）")
+			}
+			// 中断现场：必须留下 journal（否则这条用例没有模拟到崩溃）。
+			if _, statErr := os.Stat(filepath.Join(dir, dataJournalFile)); statErr != nil {
+				t.Fatalf("中断后应留下 %s：%v", dataJournalFile, statErr)
+			}
+			// 立刻把钩子还原，避免后续操作受当前子用例的注入影响。
+			onCommitStep = nil
+
+			// 模拟重启：先让钩子恢复生产默认（不拦截），再执行启动恢复。
+			onCommitStep = nil
+			report := RecoverOnStart(dir)
+			if !report.Recovered {
+				t.Fatalf("有中断日志时 RecoverOnStart 应走恢复分支：%+v", report)
+			}
+
+			// 整批文件必须恢复为更新前一致的一套旧版：零半新半旧。
+			for _, n := range names {
+				got := readOrEmpty(t, filepath.Join(dir, n))
+				if got != oldContent[n] {
+					t.Fatalf("%s 恢复后应为旧版 %q，实际 %q（出现半新半旧或未恢复）", n, oldContent[n], got)
+				}
+			}
+			assertNoDataTempResidue(t, dir)
+			assertNoJournalResidue(t, dir)
+			if len(report.Warnings) > 0 {
+				t.Fatalf("正常恢复不应产生告警：%v", report.Warnings)
+			}
+		})
+	}
+}
+
+// TestRecoverOnStartReplaysBrandNewFilesAndCleansTemps：更新前不存在的新文件在中断后
+// 必须被撤回（不能留下半成品），孤立临时文件与 journal 清理干净。
+func TestRecoverOnStartReplaysBrandNewFilesAndCleansTemps(t *testing.T) {
+	dir := t.TempDir()
+	writeOld(t, dir, "doors.json", `{"old":true}`)
+	withInterruptOn(t, 1)
+
+	err := commitDataFiles(dir, []pendingDataFile{
+		{name: "doors.json", data: []byte(`{"new":true}`)},
+		{name: "caches.json", data: []byte(`{"new":true}`)}, // 更新前不存在
+	})
+	if err == nil {
+		t.Fatal("模拟中断必须返回错误")
+	}
+	onCommitStep = nil
+
+	report := RecoverOnStart(dir)
+	if !report.Recovered {
+		t.Fatalf("应走恢复分支：%+v", report)
+	}
+	if got := readOrEmpty(t, filepath.Join(dir, "doors.json")); got != `{"old":true}` {
+		t.Fatalf("doors.json 应恢复旧版，实际 %q", got)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "caches.json")); !os.IsNotExist(statErr) {
+		t.Fatalf("更新前不存在的 caches.json 应被撤回，实际还在（%v）", statErr)
+	}
+	assertNoDataTempResidue(t, dir)
+	assertNoJournalResidue(t, dir)
+}
+
+// TestRecoverOnStartNoJournalChecksManifest：正常落盘应生成 data-manifest.json 且摘要与
+// 新文件一致；没有 journal 时启动恢复只清孤立临时文件并核验整套版本清单，
+// 损坏或缺失的文件必须进入 report.Warnings。
+func TestRecoverOnStartNoJournalChecksManifest(t *testing.T) {
+	dir := t.TempDir()
+	files := []pendingDataFile{
+		{name: "doors.json", data: []byte(`{"new":"doors"}`)},
+		{name: "tasks.json", data: []byte(`{"updated":"2026-12-14","tasks":[]}`)},
+	}
+	if err := commitDataFiles(dir, files); err != nil {
+		t.Fatalf("正常落盘失败：%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, dataJournalFile)); !os.IsNotExist(err) {
+		t.Fatalf("成功落盘后不应残留 %s", dataJournalFile)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(dir, dataManifestFile))
+	if err != nil {
+		t.Fatalf("成功落盘后应写出 %s：%v", dataManifestFile, err)
+	}
+	var manifest dataManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		t.Fatalf("%s 不是合法 JSON：%v", dataManifestFile, err)
+	}
+	if manifest.Batch == "" || manifest.Updated == "" || manifest.Source == "" {
+		t.Fatalf("整套版本清单缺少批次/时间/来源：%+v", manifest)
+	}
+	if len(manifest.Files) != len(files) {
+		t.Fatalf("清单应记录 %d 个文件，实际 %d 个", len(files), len(manifest.Files))
+	}
+	for _, mf := range manifest.Files {
+		if mf.Name == "" || mf.Stamp == "" || mf.Size <= 0 {
+			t.Fatalf("清单条目缺少 stamp/size：%+v", mf)
+		}
+	}
+
+	// 正常核验：通过。
+	report := RecoverOnStart(dir)
+	if !report.ManifestChecked || !report.ManifestOK || len(report.Warnings) != 0 {
+		t.Fatalf("完整一致的清单应核验通过：%+v", report)
+	}
+
+	// 损坏一个文件 → 必须报警。
+	if err := os.WriteFile(filepath.Join(dir, "doors.json"), []byte(`{"tampered":true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 再删掉一个文件 → 必须报警。
+	if err := os.Remove(filepath.Join(dir, "tasks.json")); err != nil {
+		t.Fatal(err)
+	}
+	// 放一个孤立临时文件 → 应被清理。
+	if err := os.WriteFile(filepath.Join(dir, "orphan.json.new.1234"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	report = RecoverOnStart(dir)
+	if !report.ManifestChecked {
+		t.Fatal("应执行清单核验")
+	}
+	if report.ManifestOK {
+		t.Fatal("文件损坏/缺失时清单核验不能判 OK")
+	}
+	if len(report.Warnings) < 2 {
+		t.Fatalf("应至少报告损坏与缺失两处告警，实际：%v", report.Warnings)
+	}
+	if report.CleanedTemps != 1 {
+		t.Fatalf("应清掉 1 个孤立临时文件，实际 %d", report.CleanedTemps)
+	}
+	assertNoDataTempResidue(t, dir)
+}
+
 // 判据是源码里的那一行 `if (!p.f) return true;`：它让「没有楼层信息的点位」在任何楼层都可见。
 // 删掉它，储备站/街区里将来重新出现的未知层点位就会在切层时静默消失（不报错），
 // 而这正是清单 03 要保留的兜底语义。同时确认已知层走的是与 FloorKey 同构的精确比对。
