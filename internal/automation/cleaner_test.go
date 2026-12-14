@@ -1,9 +1,10 @@
 package automation
 
 // 截图清理的两组回归（从根目录 cleaner_test.go 迁过来）：
-//  1. 归属判据：只有精确登记 / 无歧义的时间窗才删，手动截图与归属不明的整段一律保留；
-//  2. 防误删红线：没有 shotclean.json 时默认不删、shotMinAge 没到的不删、
-//     shotmarks.json 的老格式（只有 marks）照样能读。
+//  1. 归属判据：只有精确登记（MarkAutoShotFile）的文件才可能被收走，手动截图、
+//     归属不明的一律保留；时间戳（MarkAutoShot）只作历史记录，绝不参与清理判定；
+//  2. 防误删红线：没有 shotclean.json 时默认不动、shotMinAge 没到的不收、
+//     shotmarks.json 的老格式（只有 marks）照样能读，且清理只把文件挪进可恢复暂存区。
 //
 // 程序目录由 SetAppDirProvider 注入 t.TempDir()：autoshot.json / shotclean.json /
 // shotmarks.json 与「清理截图.bat」全部落在临时目录，绝不碰用户的真实 exe 目录。
@@ -34,14 +35,50 @@ func withTempAppDir(t *testing.T) string {
 
 func touchShot(t *testing.T, dir, name string, mod time.Time) string {
 	t.Helper()
+	return writeShotBytes(t, dir, name, mod, "x")
+}
+
+// writeShotBytes 造一张带指定内容的截图，用来验证「进暂存区 / 恢复回来」字节没被改。
+func writeShotBytes(t *testing.T, dir, name string, mod time.Time, body string) string {
+	t.Helper()
 	path := filepath.Join(dir, name)
-	if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatalf("write %s: %v", name, err)
 	}
 	if err := os.Chtimes(path, mod, mod); err != nil {
 		t.Fatalf("chtimes %s: %v", name, err)
 	}
 	return path
+}
+
+// stagedNames 列出暂存区里的文件名（目录不存在时是空切片）。
+func stagedNames(t *testing.T, dir string) []string {
+	t.Helper()
+	files, err := ListStagedShots(dir)
+	if err != nil {
+		t.Fatalf("ListStagedShots: %v", err)
+	}
+	names := make([]string, 0, len(files))
+	for _, f := range files {
+		names = append(names, f.Name)
+	}
+	return names
+}
+
+// resetShotCleanForTest 清空清理状态机的累计量与 5 秒扫描缓存，让每条用例从零开始
+// （这些是包级状态，上一条用例的 StagedCount / Deleted 会漏到下一条）。
+func resetShotCleanForTest(t *testing.T) {
+	t.Helper()
+	shotClean.Lock()
+	shotClean.Total, shotClean.Auto = 0, 0
+	shotClean.Deleted, shotClean.Freed = 0, 0
+	shotClean.Last, shotClean.Error = "", ""
+	shotClean.Folder, shotClean.Scanned = "", time.Time{}
+	shotClean.Running = false
+	shotClean.PendingBat, shotClean.PendingCount, shotClean.PendingBytes = "", 0, 0
+	shotClean.StagedCount, shotClean.StagedDir = 0, ""
+	shotClean.LastStaged = 0
+	shotClean.Unlock()
 }
 
 // resetShotMarksForClean 清空内存里的标记与精确登记，让每条用例从零开始。
@@ -79,6 +116,7 @@ func TestIsAutoShotWindow(t *testing.T) {
 func TestRunShotCleanKeepsNewestAndSkipsManual(t *testing.T) {
 	dir := withTempAppDir(t)
 	resetShotMarksForClean(t)
+	resetShotCleanForTest(t)
 
 	if err := os.WriteFile(filepath.Join(dir, "shotclean.json"), []byte(`{"enabled":true,"keep":20}`), 0o644); err != nil {
 		t.Fatal(err)
@@ -87,10 +125,12 @@ func TestRunShotCleanKeepsNewestAndSkipsManual(t *testing.T) {
 	base := time.Now().Add(-60 * time.Minute)
 	for i := 0; i < 25; i++ {
 		mod := base.Add(time.Duration(i) * time.Minute)
-		touchShot(t, dir, "a"+itoa(i)+".png", mod)
+		name := "a" + itoa(i) + ".png"
+		touchShot(t, dir, name, mod)
 		MarkAutoShot(mod.Add(-2 * time.Second)) // 按键在写盘前 2 秒
+		MarkAutoShotFile(name)                  // 归属只认精确登记
 	}
-	// 手动截图：没有对应的按键标记，必须留着。
+	// 手动截图：没有登记过，必须留着。
 	touchShot(t, dir, "m1.png", base.Add(-30*time.Minute))
 	touchShot(t, dir, "m2.png", time.Now().Add(-2*time.Minute))
 
@@ -98,13 +138,17 @@ func TestRunShotCleanKeepsNewestAndSkipsManual(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunShotClean: %v", err)
 	}
-	if deleted != 5 {
-		t.Fatalf("deleted = %d, want 5", deleted)
+	if deleted != 0 {
+		t.Fatalf("deleted = %d, want 0（清理只挪进暂存区，不永久删除）", deleted)
+	}
+	staged := stagedNames(t, dir)
+	if len(staged) != 5 {
+		t.Fatalf("暂存区应有 5 张，实际 %d：%v", len(staged), staged)
 	}
 	for i := 0; i < 5; i++ {
 		name := "a" + itoa(i) + ".png"
 		if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
-			t.Errorf("%s should be deleted", name)
+			t.Errorf("%s 应被收进暂存区", name)
 		}
 	}
 	for i := 5; i < 25; i++ {
@@ -123,6 +167,7 @@ func TestRunShotCleanKeepsNewestAndSkipsManual(t *testing.T) {
 func TestRunShotCleanDisabled(t *testing.T) {
 	dir := withTempAppDir(t)
 	resetShotMarksForClean(t)
+	resetShotCleanForTest(t)
 
 	if err := os.WriteFile(filepath.Join(dir, "shotclean.json"), []byte(`{"enabled":false,"keep":20}`), 0o644); err != nil {
 		t.Fatal(err)
@@ -130,8 +175,10 @@ func TestRunShotCleanDisabled(t *testing.T) {
 	base := time.Now().Add(-40 * time.Minute)
 	for i := 0; i < 22; i++ {
 		mod := base.Add(time.Duration(i) * time.Minute)
-		touchShot(t, dir, "f"+itoa(i)+".png", mod)
+		name := "f" + itoa(i) + ".png"
+		touchShot(t, dir, name, mod)
 		MarkAutoShot(mod)
+		MarkAutoShotFile(name) // 归属只认精确登记
 	}
 	deleted, _, err := RunShotClean(dir, false)
 	if err != nil {
@@ -140,12 +187,19 @@ func TestRunShotCleanDisabled(t *testing.T) {
 	if deleted != 0 {
 		t.Fatalf("deleted = %d, want 0 when disabled", deleted)
 	}
-	deleted, _, err = RunShotClean(dir, true)
+	if got := stagedNames(t, dir); len(got) != 0 {
+		t.Fatalf("关闭时不该动任何文件，暂存区却是 %v", got)
+	}
+	forceDeleted, _, err := RunShotClean(dir, true)
 	if err != nil {
 		t.Fatalf("force RunShotClean: %v", err)
 	}
-	if deleted != 2 {
-		t.Fatalf("forced deleted = %d, want 2", deleted)
+	if forceDeleted != 0 {
+		t.Fatalf("force deleted = %d, want 0（只挪进暂存区）", forceDeleted)
+	}
+	got := stagedNames(t, dir)
+	if len(got) != 2 {
+		t.Fatalf("强制清理应把最旧 2 张收进暂存区，实际 %d：%v", len(got), got)
 	}
 }
 
@@ -187,11 +241,15 @@ func TestShotCleanDefaultsDisabledWithoutConfig(t *testing.T) {
 }
 
 // TestRunShotCleanKeepsManualInOverlappingWindows 等价于审查报告的 TestAuditManual：
-// 301 张每 5 秒一张的自动截图 + 首张按键后 2 秒插进来的一张手动截图，Keep=300、Enabled=true。
-// 改前这里会删掉 2 张（含手动那张），改后手动截图必须完整保留。
+// 301 张每 5 秒一张的截图（只记了时间戳、一张都没登记）+ 首张按键后 2 秒插进来的一张
+// 手动截图，Keep=300、Enabled=true。
+//
+// 旧实现按时间窗连通分量认领，这里会删掉 2 张（含手动那张）；现在时间戳完全不参与
+// 删除判定 → 一张都不该动。这条用例因此兼作「仅凭时间戳不删图」的红线。
 func TestRunShotCleanKeepsManualInOverlappingWindows(t *testing.T) {
 	dir := withTempAppDir(t)
 	resetShotMarksForClean(t)
+	resetShotCleanForTest(t)
 
 	if err := SaveShotCleanConfig(ShotCleanConfig{Enabled: true, Keep: 300}); err != nil {
 		t.Fatalf("SaveShotCleanConfig: %v", err)
@@ -211,36 +269,42 @@ func TestRunShotCleanKeepsManualInOverlappingWindows(t *testing.T) {
 	if _, err := os.Stat(manual); err != nil {
 		t.Fatalf("手动截图被删了（重叠时间窗误判）: %v", err)
 	}
-	// 整段时间窗互相连通、文件数比按键数还多，全部归属不明 → 一张都不该删。
+	if staged := stagedNames(t, dir); len(staged) != 0 {
+		t.Fatalf("只有时间戳、没有精确登记就不该动任何文件，暂存区却是 %v", staged)
+	}
+	// 301 张自动截图都没登记 → 一张都不该被收走，302 张全在。
 	left, err := ListShotFiles(dir)
 	if err != nil {
 		t.Fatalf("ListShotFiles: %v", err)
 	}
 	if len(left) != 302 {
-		t.Fatalf("归属不明时不该删任何文件，剩下 %d 张，应为 302", len(left))
+		t.Fatalf("没有精确登记时不该动任何文件，剩下 %d 张，应为 302", len(left))
 	}
 }
 
 // TestRunShotCleanKeepsAmbiguousBatch 覆盖三种「归属不明」：
-// 同秒多张 PNG、混入无关 PNG、没有标记的历史旧文件 —— 都必须原样保留。
-// 同时放一批 1-to-1 无歧义的自动截图，保证这条用例在判据退化时真的会红
-// （不然「一张都没删」可能只是因为没超过 Keep）。
+// 同秒多张 PNG、混入无关 PNG、有没有时间戳但没登记的文件 —— 都必须原样保留。
+// 同时放一批精确登记的自动截图，保证这条用例在判据退化时真的会红
+// （不然「一张都没收」可能只是因为没超过 Keep）。
 func TestRunShotCleanKeepsAmbiguousBatch(t *testing.T) {
 	dir := withTempAppDir(t)
 	resetShotMarksForClean(t)
+	resetShotCleanForTest(t)
 
 	if err := SaveShotCleanConfig(ShotCleanConfig{Enabled: true, Keep: 20}); err != nil {
 		t.Fatalf("SaveShotCleanConfig: %v", err)
 	}
 
 	base := time.Now().Add(-3 * time.Hour).Truncate(time.Minute)
-	// 30 张无歧义的自动截图（间隔 1 分钟，每张一个标记）→ Keep=20 时要删掉最旧 10 张。
+	// 30 张精确登记的自动截图（间隔 1 分钟）→ Keep=20 时最旧 10 张要进暂存区。
 	for i := 0; i < 30; i++ {
 		when := base.Add(time.Duration(i) * time.Minute)
+		name := shotNameAt(when, "auto"+itoa(i))
 		MarkAutoShot(when)
-		touchShot(t, dir, shotNameAt(when, "auto"+itoa(i)), when)
+		touchShot(t, dir, name, when)
+		MarkAutoShotFile(name) // 归属只认精确登记
 	}
-	// 同一秒按了两次键、却落了三张图：多出来的那张是谁的不明 → 整段保留。
+	// 同一秒按了两次键、却落了三张图：这三张都没登记 → 谁的不明，一张都不动。
 	same := base.Add(10*time.Minute + 30*time.Second)
 	MarkAutoShot(same)
 	MarkAutoShot(same)
@@ -257,15 +321,15 @@ func TestRunShotCleanKeepsAmbiguousBatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunShotClean: %v", err)
 	}
-	if deleted != 10 {
-		t.Fatalf("deleted = %d, want 10（只清无歧义的那批）", deleted)
+	if deleted != 0 {
+		t.Fatalf("deleted = %d, want 0（只挪进暂存区）", deleted)
 	}
 	for _, path := range append(burst, unrelated, legacy) {
 		if _, err := os.Stat(path); err != nil {
 			t.Errorf("%s 归属不明，必须保留: %v", filepath.Base(path), err)
 		}
 	}
-	// 30 张自动截图里只该剩 20 张。
+	// 30 张自动截图里只该剩 20 张，另外 10 张在暂存区。
 	autoLeft := 0
 	for i := 0; i < 30; i++ {
 		name := shotNameAt(base.Add(time.Duration(i)*time.Minute), "auto"+itoa(i))
@@ -274,15 +338,19 @@ func TestRunShotCleanKeepsAmbiguousBatch(t *testing.T) {
 		}
 	}
 	if autoLeft != 20 {
-		t.Fatalf("无歧义自动截图应剩 20 张，实际 %d 张", autoLeft)
+		t.Fatalf("已登记的自动截图应剩 20 张，实际 %d 张", autoLeft)
+	}
+	if staged := stagedNames(t, dir); len(staged) != 10 {
+		t.Fatalf("暂存区应有 10 张，实际 %d：%v", len(staged), staged)
 	}
 }
 
-// TestRunShotCleanRegisteredFiles 验证精确归属路径：登记过的文件按 Keep 正常清理，
+// TestRunShotCleanRegisteredFiles 验证精确归属路径：登记过的文件按 Keep 正常收走，
 // 同一时间段里没登记的手动截图必须留着。
 func TestRunShotCleanRegisteredFiles(t *testing.T) {
 	dir := withTempAppDir(t)
 	resetShotMarksForClean(t)
+	resetShotCleanForTest(t)
 
 	if err := SaveShotCleanConfig(ShotCleanConfig{Enabled: true, Keep: 20}); err != nil {
 		t.Fatalf("SaveShotCleanConfig: %v", err)
@@ -305,14 +373,17 @@ func TestRunShotCleanRegisteredFiles(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunShotClean: %v", err)
 	}
-	if deleted != 5 {
-		t.Fatalf("deleted = %d, want 5（25 张登记过的、Keep=20）", deleted)
+	if deleted != 0 {
+		t.Fatalf("deleted = %d, want 0（只挪进暂存区）", deleted)
 	}
 	for i := 0; i < 5; i++ {
 		name := shotNameAt(base.Add(time.Duration(i)*time.Minute), "auto"+itoa(i))
 		if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
-			t.Errorf("%s 应该被删（已登记且超出 Keep）", name)
+			t.Errorf("%s 应该被收进暂存区（已登记且超出 Keep）", name)
 		}
+	}
+	if staged := stagedNames(t, dir); len(staged) != 5 {
+		t.Fatalf("暂存区应有 5 张，实际 %d：%v", len(staged), staged)
 	}
 	if _, err := os.Stat(manual); err != nil {
 		t.Fatalf("未登记的同秒手动截图必须保留: %v", err)
@@ -466,5 +537,348 @@ func TestPendingPurgeCountAndSnapshotAgree(t *testing.T) {
 	shotClean.Unlock()
 	if !scanned.IsZero() {
 		t.Fatalf("InvalidateShotCleanScan 之后 Scanned 应归零，实际 %v", scanned)
+	}
+}
+
+// ===== 清单 01：自动按键没出图 → 4 秒后的手动截图被误删 =====
+//
+// 旧 shotAutoNames 的时间戳兜底分支按 [t-1s, t+5s] 连通分量认领：一次自动按键没生成 PNG
+// （观察窗口内没有新图、不写 shotMarks.files），玩家 4 秒后手动存了一张，分量里
+// total(1) <= marks(1) 成立 → 手动截图被当成自动截图永久删除。这是真实的手动截图误删。
+
+// TestRunShotCleanKeepsManualWhenAutoKeyProducesNoShot 是清单 01 的精准复现：
+// 自动清理与立即清理各跑一次，手动截图都必须完好留在原目录（也不能进暂存区）。
+func TestRunShotCleanKeepsManualWhenAutoKeyProducesNoShot(t *testing.T) {
+	dir := withTempAppDir(t)
+	resetShotMarksForClean(t)
+	resetShotCleanForTest(t)
+
+	if err := SaveShotCleanConfig(ShotCleanConfig{Enabled: true, Keep: 20}); err != nil {
+		t.Fatalf("SaveShotCleanConfig: %v", err)
+	}
+
+	// 1) 记下一次自动按键，但不生成对应截图（不调 MarkAutoShotFile）。
+	t0 := time.Now().Add(-3 * time.Hour).Truncate(time.Minute)
+	MarkAutoShot(t0)
+
+	// 2) 4 秒后玩家手动存了一张 —— 正好落在旧的 [t0-1s, t0+5s] 窗口里。
+	manualWhen := t0.Add(4 * time.Second)
+	manual := touchShot(t, dir, shotNameAt(manualWhen, "manual"), manualWhen)
+
+	// 3) 再生成 20 张已登记的自动截图（时间都超过 shotMinAge）。
+	for i := 0; i < 20; i++ {
+		when := t0.Add(time.Duration(i+1) * time.Minute)
+		name := shotNameAt(when, "auto"+itoa(i))
+		touchShot(t, dir, name, when)
+		MarkAutoShot(when)
+		MarkAutoShotFile(name)
+	}
+
+	// 自动清理：20 张已登记 == Keep，什么都不会动；手动截图当然要留着。
+	if _, _, err := RunShotClean(dir, false); err != nil {
+		t.Fatalf("RunShotClean: %v", err)
+	}
+	if _, err := os.Stat(manual); err != nil {
+		t.Fatalf("自动清理后手动截图被删了（清单 01 误删）: %v", err)
+	}
+
+	// 立即清理（force）：再压一批登记过的自动截图，把清理真的推过 Keep 线。
+	for i := 20; i < 25; i++ {
+		when := t0.Add(time.Duration(i+1) * time.Minute)
+		name := shotNameAt(when, "auto"+itoa(i))
+		touchShot(t, dir, name, when)
+		MarkAutoShot(when)
+		MarkAutoShotFile(name)
+	}
+	view := CleanShotNow(dir, true)
+	if _, err := os.Stat(manual); err != nil {
+		t.Fatalf("立即清理后手动截图被删了（清单 01 误删）: %v", err)
+	}
+	for _, name := range stagedNames(t, dir) {
+		if name == filepath.Base(manual) {
+			t.Fatalf("手动截图被挪进了暂存区，不该被清理判据认领: %v", view)
+		}
+	}
+	// 25 张登记过的、Keep=20 → 最旧 5 张进暂存区，目录里剩 20 张自动 + 1 张手动。
+	if view.StagedCount != 5 {
+		t.Fatalf("StagedCount = %d, want 5（25 张登记过的、Keep=20）", view.StagedCount)
+	}
+	if view.Total != 21 {
+		t.Fatalf("目录里应剩 20 张自动 + 1 张手动 = 21 张，实际 %d", view.Total)
+	}
+	if view.StagedDir != ShotTrashDir(dir) {
+		t.Fatalf("StagedDir = %q, want %q", view.StagedDir, ShotTrashDir(dir))
+	}
+}
+
+// TestRunShotCleanNeverDeletesOnTimestampsOnly 是「仅时间戳不删图」的红线：
+// 30 张只记过 MarkAutoShot（间隔 1 分钟）、从未 MarkAutoShotFile 的截图，清理必须 0 删除。
+func TestRunShotCleanNeverDeletesOnTimestampsOnly(t *testing.T) {
+	dir := withTempAppDir(t)
+	resetShotMarksForClean(t)
+	resetShotCleanForTest(t)
+
+	if err := SaveShotCleanConfig(ShotCleanConfig{Enabled: true, Keep: 20}); err != nil {
+		t.Fatalf("SaveShotCleanConfig: %v", err)
+	}
+
+	base := time.Now().Add(-4 * time.Hour).Truncate(time.Minute)
+	for i := 0; i < 30; i++ {
+		when := base.Add(time.Duration(i) * time.Minute)
+		name := shotNameAt(when, "auto"+itoa(i))
+		touchShot(t, dir, name, when)
+		MarkAutoShot(when) // 只有时间戳，没有精确登记
+	}
+
+	deleted, freed, err := RunShotClean(dir, true) // force：连 Enabled 都不依赖
+	if err != nil {
+		t.Fatalf("RunShotClean: %v", err)
+	}
+	if deleted != 0 || freed != 0 {
+		t.Fatalf("仅凭时间戳不许删/收任何文件，实际 deleted=%d freed=%d", deleted, freed)
+	}
+	if staged := stagedNames(t, dir); len(staged) != 0 {
+		t.Fatalf("仅凭时间戳不许把文件挪进暂存区，实际 %v", staged)
+	}
+	left, err := ListShotFiles(dir)
+	if err != nil {
+		t.Fatalf("ListShotFiles: %v", err)
+	}
+	if len(left) != 30 {
+		t.Fatalf("30 张仅时间戳的截图必须全部保留，实际剩 %d 张", len(left))
+	}
+	// 快照里的 auto 计数同样是 0：那 30 张在判据里根本不算自动截图。
+	if view := ShotCleanSnapshot(dir); view.Auto != 0 || view.Total != 30 || view.StagedCount != 0 {
+		t.Fatalf("快照计数不对（auto 必须为 0）：%+v", view)
+	}
+}
+
+// TestRunShotCleanStagesAndRestores 锁住可恢复暂存区：
+// 25 张已登记自动截图 + 1 张手动截图、Keep=20 → 最旧 5 张自动截图进暂存区（字节完整），
+// RestoreStagedShots(dir, nil) 全部搬回；目标目录已有同名文件时跳过不覆盖。
+func TestRunShotCleanStagesAndRestores(t *testing.T) {
+	dir := withTempAppDir(t)
+	resetShotMarksForClean(t)
+	resetShotCleanForTest(t)
+
+	if err := SaveShotCleanConfig(ShotCleanConfig{Enabled: true, Keep: 20}); err != nil {
+		t.Fatalf("SaveShotCleanConfig: %v", err)
+	}
+
+	base := time.Now().Add(-3 * time.Hour).Truncate(time.Minute)
+	body := func(i int) string { return "auto-body-" + itoa(i) }
+	for i := 0; i < 25; i++ {
+		when := base.Add(time.Duration(i) * time.Minute)
+		name := shotNameAt(when, "auto"+itoa(i))
+		writeShotBytes(t, dir, name, when, body(i))
+		MarkAutoShot(when)
+		MarkAutoShotFile(name)
+	}
+	manualWhen := base.Add(25 * time.Minute)
+	manual := touchShot(t, dir, shotNameAt(manualWhen, "manual"), manualWhen)
+
+	deleted, _, err := RunShotClean(dir, false)
+	if err != nil {
+		t.Fatalf("RunShotClean: %v", err)
+	}
+	if deleted != 0 {
+		t.Fatalf("deleted = %d, want 0（进暂存区，不是永久删除）", deleted)
+	}
+
+	// 原目录：20 张自动 + 1 张手动。
+	left, err := ListShotFiles(dir)
+	if err != nil {
+		t.Fatalf("ListShotFiles: %v", err)
+	}
+	if len(left) != 21 {
+		t.Fatalf("目录里应剩 21 张（20 自动 + 1 手动），实际 %d", len(left))
+	}
+	if _, err := os.Stat(manual); err != nil {
+		t.Fatalf("手动截图必须留在原目录: %v", err)
+	}
+	if _, err := os.Stat(ShotTrashDir(dir)); err != nil {
+		t.Fatalf("暂存区没建出来: %v", err)
+	}
+
+	// 暂存区：最旧 5 张，内容字节完整。
+	staged, err := ListStagedShots(dir)
+	if err != nil {
+		t.Fatalf("ListStagedShots: %v", err)
+	}
+	if len(staged) != 5 {
+		t.Fatalf("暂存区应有 5 张，实际 %d", len(staged))
+	}
+	for i := 0; i < 5; i++ {
+		want := shotNameAt(base.Add(time.Duration(i)*time.Minute), "auto"+itoa(i))
+		if staged[i].Name != want {
+			t.Fatalf("暂存区第 %d 张应是 %s，实际 %s", i, want, staged[i].Name)
+		}
+		raw, err := os.ReadFile(filepath.Join(ShotTrashDir(dir), want))
+		if err != nil {
+			t.Fatalf("读暂存文件 %s: %v", want, err)
+		}
+		if string(raw) != body(i) {
+			t.Fatalf("暂存文件 %s 内容被改：%q", want, raw)
+		}
+	}
+
+	// 快照带出暂存区状态。
+	view := ShotCleanSnapshot(dir)
+	if view.StagedCount != 5 || view.StagedDir != ShotTrashDir(dir) {
+		t.Fatalf("快照没带出暂存区：%+v", view)
+	}
+	if view.Total != 21 {
+		t.Fatalf("Total 只数截图目录本身（21），实际 %d", view.Total)
+	}
+
+	// 全部恢复：5 张回到原目录、字节完整、暂存区清空。
+	restored, err := RestoreStagedShots(dir, nil)
+	if err != nil {
+		t.Fatalf("RestoreStagedShots: %v", err)
+	}
+	if restored != 5 {
+		t.Fatalf("restored = %d, want 5", restored)
+	}
+	for i := 0; i < 5; i++ {
+		name := shotNameAt(base.Add(time.Duration(i)*time.Minute), "auto"+itoa(i))
+		raw, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatalf("恢复后读 %s: %v", name, err)
+		}
+		if string(raw) != body(i) {
+			t.Fatalf("恢复后 %s 内容不对：%q", name, raw)
+		}
+	}
+	if staged := stagedNames(t, dir); len(staged) != 0 {
+		t.Fatalf("恢复后暂存区应清空，实际 %v", staged)
+	}
+	left, err = ListShotFiles(dir)
+	if err != nil {
+		t.Fatalf("ListShotFiles: %v", err)
+	}
+	if len(left) != 26 {
+		t.Fatalf("恢复后目录应有 26 张，实际 %d", len(left))
+	}
+}
+
+// TestRestoreStagedShotsSkipsExistingTarget 锁死「恢复不覆盖新图」：
+// 暂存区里有 a.png，目标目录又被游戏写了一张同名的新 a.png → 必须跳过，保持新图不变。
+func TestRestoreStagedShotsSkipsExistingTarget(t *testing.T) {
+	dir := t.TempDir()
+
+	// 空暂存区：返回空切片与 nil（「从没清理过」不是错误）。
+	if files, err := ListStagedShots(dir); err != nil || len(files) != 0 {
+		t.Fatalf("没有暂存区时应返回空切片与 nil，实际 %v / %v", files, err)
+	}
+	if n, err := RestoreStagedShots(dir, nil); err != nil || n != 0 {
+		t.Fatalf("没有暂存文件时 restored 应为 0，实际 %d / %v", n, err)
+	}
+
+	// 手动造出暂存区（不经过清理，直接验恢复的边界）。
+	trash := ShotTrashDir(dir)
+	if err := os.MkdirAll(trash, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(trash, "a.png"), []byte("old-staged"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(trash, "b.png"), []byte("b-staged"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 目标目录已有一张同名新图：恢复必须跳过它。
+	if err := os.WriteFile(filepath.Join(dir, "a.png"), []byte("new-live"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	restored, err := RestoreStagedShots(dir, nil)
+	if err != nil {
+		t.Fatalf("RestoreStagedShots: %v", err)
+	}
+	if restored != 1 {
+		t.Fatalf("restored = %d, want 1（a.png 因同名被跳过）", restored)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "a.png"))
+	if err != nil || string(raw) != "new-live" {
+		t.Fatalf("同名的新图被覆盖了：%q / %v", raw, err)
+	}
+	raw, err = os.ReadFile(filepath.Join(dir, "b.png"))
+	if err != nil || string(raw) != "b-staged" {
+		t.Fatalf("b.png 应已恢复：%q / %v", raw, err)
+	}
+	if _, err := os.Stat(filepath.Join(trash, "a.png")); err != nil {
+		t.Fatalf("被跳过的那张应留在暂存区: %v", err)
+	}
+
+	// 指定名字恢复：只搬要求的那一张，不在暂存区里的名字安全忽略。
+	if err := os.WriteFile(filepath.Join(trash, "c.png"), []byte("c-staged"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	restored, err = RestoreStagedShots(dir, []string{"c.png", "nope.png"})
+	if err != nil {
+		t.Fatalf("RestoreStagedShots(c.png): %v", err)
+	}
+	if restored != 1 {
+		t.Fatalf("restored = %d, want 1（只恢复 c.png）", restored)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "c.png")); err != nil {
+		t.Fatalf("c.png 应已恢复: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(trash, "a.png")); err != nil {
+		t.Fatalf("没被要求恢复的 a.png 应留在暂存区: %v", err)
+	}
+}
+
+// TestStageShotFileNeverOverwritesStaged 锁住暂存区内部的同名保护：
+// 两张同名文件先后进暂存区，第二张必须换名落定，谁都不能被覆盖。
+func TestStageShotFileNeverOverwritesStaged(t *testing.T) {
+	dir := t.TempDir()
+
+	writeShotBytes(t, dir, "same.png", time.Now().Add(-2*time.Hour), "first")
+	first, err := stageShotFile(dir, "same.png")
+	if err != nil {
+		t.Fatalf("stageShotFile: %v", err)
+	}
+	writeShotBytes(t, dir, "same.png", time.Now().Add(-time.Hour), "second")
+	second, err := stageShotFile(dir, "same.png")
+	if err != nil {
+		t.Fatalf("stageShotFile: %v", err)
+	}
+	if first == second {
+		t.Fatalf("同名文件进暂存区时被覆盖了：%q", first)
+	}
+	raw, err := os.ReadFile(filepath.Join(ShotTrashDir(dir), first))
+	if err != nil || string(raw) != "first" {
+		t.Fatalf("先暂存的那张内容被改：%q / %v", raw, err)
+	}
+	raw, err = os.ReadFile(filepath.Join(ShotTrashDir(dir), second))
+	if err != nil || string(raw) != "second" {
+		t.Fatalf("后暂存的那张内容不对：%q / %v", raw, err)
+	}
+	if _, err := stageShotFile(dir, "missing.png"); err == nil {
+		t.Fatalf("源文件不存在时 stageShotFile 必须报错")
+	}
+}
+
+// TestListShotFilesSkipsTrash 锁住「暂存区不进截图计数」：
+// ListShotFiles 只看 .png 文件、跳过子目录，所以暂存区既不会被当成截图、也不会被定位扫描。
+func TestListShotFilesSkipsTrash(t *testing.T) {
+	dir := t.TempDir()
+	touchShot(t, dir, "live.png", time.Now())
+	if err := os.MkdirAll(ShotTrashDir(dir), 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ShotTrashDir(dir), "staged.png"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	files, err := ListShotFiles(dir)
+	if err != nil {
+		t.Fatalf("ListShotFiles: %v", err)
+	}
+	if len(files) != 1 || files[0].Name != "live.png" {
+		t.Fatalf("暂存区不该出现在截图列表里，实际 %v", files)
+	}
+	if got := ShotTrashDir(dir); got != filepath.Join(dir, shotTrashDirName) {
+		t.Fatalf("ShotTrashDir = %q，应为截图目录下的 %s", got, shotTrashDirName)
 	}
 }

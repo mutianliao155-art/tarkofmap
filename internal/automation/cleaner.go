@@ -1,17 +1,20 @@
 package automation
 
 // 截图清理：自动截图每隔几秒按一次，一局就能堆几百张。而截图文件夹是游戏自己在用的
-// 正式目录，玩家手动按截图键拍的也躺在里面，所以清理只针对「本程序按出来的」那些。判据有两路：
+// 正式目录，玩家手动按截图键拍的也躺在里面，所以清理只针对「本程序按出来的」那些。
 //
-//  1. 精确文件名（首选）：按完键、确认新落盘的那张图之后把名字登记进 shotmarks.json
-//     的 "files"（MarkAutoShotFile）。这是唯一可信的归属。
-//  2. 历史时间点（"marks"，老版本只有这个）：每按一次记一个时间点，只能说明「这个时刻
-//     按过一次键」。3 秒/5 秒间隔时相邻窗口首尾相连，整段时间都落窗 —— 所以**不许**
-//     单文件独立落窗就判定，必须按时间窗连通分量做「文件 ↔ 标记」碰撞检测：
-//     每个按键最多对应 1 张自动截图，分量里文件数多于标记数就是归属不明（混进了手动
-//     截图或别的 PNG），该分量内所有未确权文件一律保留。
+// **判据只有一条**：精确文件名（shotmarks.json 的 "files"，见 MarkAutoShotFile）——
+// 按完键、确认新落盘的那张图之后把名字登记进去。只有这里登记过的文件才可能被清理。
 //
-// 归属不明就保留：少删几张只是占点硬盘，误删一张就是永久丢数据。
+// 历史时间点（"marks"/MarkAutoShot）**只作历史记录与向后兼容**，绝不参与删除判定：
+// 它只能说明「这个时刻按过一次键」。旧实现按 [t-1s, t+5s] 连通分量做「文件 ↔ 标记」
+// 碰撞检测，只要分量内文件数不超过按键数就整段认领 —— 清单 01 的误删就是这么来的：
+// 某次自动按键没出图（观察窗口内 0 张新增、不写 files），玩家 4 秒后手动存了一张，
+// 分量里 total(1) <= marks(1) 成立，手动截图被当成自动截图永久删掉。现在这条路已封死。
+//
+// 清理也不是永久删除：超额的已登记自动截图移进截图目录下的隐藏暂存区
+// （shotTrashDirName），随时可以用 RestoreStagedShots 搬回来。归属不明就保留：
+// 少清几张只是占点硬盘，误删一张就是永久丢数据。
 
 import (
 	"encoding/json"
@@ -27,16 +30,21 @@ import (
 )
 
 const (
-	shotMarkBefore = 1 * time.Second // 文件可能比按键时间稍早一点
-	shotMarkAfter  = 5 * time.Second // 按键到游戏写盘之间的延迟
+	shotMarkBefore = 1 * time.Second // 文件可能比按键时间稍早一点（只服务 isAutoShot 单点查询）
+	shotMarkAfter  = 5 * time.Second // 按键到游戏写盘之间的延迟（同上）
 	shotMarkCap    = 4000
 	shotCleanEvery = 20 * time.Second
-	shotMinAge     = 60 * time.Second // 太新的不删，可能正在被读
+	shotMinAge     = 60 * time.Second // 太新的不收，可能正在被读
+
+	// shotTrashDirName 是截图目录内的固定隐藏暂存区名。清理不再永久删除，
+	// 而是把超额的已登记自动截图挪进这里，随时能搬回来。
+	// ListShotFiles 只收 .png 文件、跳过子目录，所以暂存区不会混进截图计数或定位扫描。
+	shotTrashDirName = ".tarkovmap-trash"
 )
 
 var shotMarks struct {
 	sync.Mutex
-	times    []int64  // 按键时间点（秒），升序
+	times    []int64  // 按键时间点（秒），升序。**只作历史记录与兼容，不参与删除判定**
 	files    []string // 精确登记过的自动截图文件名，旧 → 新，同样受 shotMarkCap 封顶
 	loaded   bool
 	dirty    bool // 有还没落盘的新标记：退出时 FlushShotMarks 靠它判断要不要写
@@ -62,7 +70,7 @@ func loadShotMarks() {
 
 	var file struct {
 		Marks []int64  `json:"marks"`
-		Files []string `json:"files,omitempty"` // 老版本没有这个键：读不到就是空集合，纯时间窗兜底
+		Files []string `json:"files,omitempty"` // 老版本没有这个键：读不到就是空集合（= 一张都不清理）
 	}
 	data, err := os.ReadFile(shotMarksPath())
 	if err != nil {
@@ -101,6 +109,10 @@ func saveShotMarksLocked() {
 }
 
 // MarkAutoShot 记下「这一次按键」的时间点。
+//
+// 注意：这些时间点**只作历史记录与向后兼容**（shotmarks.json 的 "marks"），
+// 绝不参与删除判定 —— 时间点只能说明「那一刻按过键」，说不出目录里哪一张是程序拍的。
+// 决定清理目标的唯一依据是 MarkAutoShotFile 写下的精确文件名。
 func MarkAutoShot(t time.Time) {
 	loadShotMarks()
 	shotMarks.Lock()
@@ -183,9 +195,10 @@ func FlushShotMarks() bool {
 
 // isAutoShot 判断某个文件的修改时间是否落在某次自动按键附近。
 //
-// 注意：这只是「落窗」这一层的判据，单独用它判定归属会被相邻按键的重叠窗口骗到
-// （3 秒/5 秒间隔时窗口首尾相连，整段时间里任何 PNG 都落窗）。真正决定删不删的是
-// shotAutoNames 的碰撞检测，本函数只服务于历史用例与单点查询。
+// 注意：它只回答「这一刻按过键」，**绝不能**用它决定清理目标。相邻按键的窗口首尾相连
+// （3 秒/5 秒间隔时整段时间里任何 PNG 都落窗），单点落窗判定会把玩家手动截图算成自动的 ——
+// 清单 01 的误删就是这个判据的升级版。保留它只为历史用例与人工排查用；
+// 真正的归属只看 shotAutoNames，而 shotAutoNames 只认精确登记的文件名。
 func isAutoShot(mod time.Time) bool {
 	loadShotMarks()
 	sec := mod.Unix()
@@ -198,44 +211,18 @@ func isAutoShot(mod time.Time) bool {
 	return i < len(shotMarks.times) && shotMarks.times[i] <= hi
 }
 
-// shotMarkSpan 是一段「窗口彼此重叠」的按键标记的连通分量。
-type shotMarkSpan struct {
-	from, to int64 // 这段所有窗口的并集（秒）
-	marks    int   // 段内按键次数
-	lastMark int64 // 段内最后一个标记（判断下一段是否与之相接）
-}
-
-// shotMarkSpans 把按键时间点折成连通分量。
-//
-// 单次按键的归属窗口是 [标记-1s, 标记+5s]：文件可能比按键稍早一点落盘（缓存刷盘），
-// 也可能晚几秒（游戏写盘慢）—— 与 isAutoShot 的偏移完全一致。两次按键相隔 ≤6 秒时
-// 两个窗口首尾相接，文件落在这段时间里根本无法区分是哪一次按出来的；3 秒/5 秒的
-// 自动间隔正好整段重叠，所以必须以「段」为单位判定，不能逐文件独立落窗。
-func shotMarkSpans(marks []int64) []shotMarkSpan {
-	before := int64(shotMarkBefore / time.Second)
-	after := int64(shotMarkAfter / time.Second)
-	spans := make([]shotMarkSpan, 0, len(marks))
-	for _, m := range marks {
-		if n := len(spans); n > 0 && m-spans[n-1].lastMark <= before+after {
-			spans[n-1].lastMark = m
-			spans[n-1].to = m + after
-			spans[n-1].marks++
-			continue
-		}
-		spans = append(spans, shotMarkSpan{from: m - before, to: m + after, marks: 1, lastMark: m})
-	}
-	return spans
-}
-
 // shotAutoNames 返回 files 里「确认属于本程序按出来」的那些名字。
 //
-// 两层判据，宁可少认不可错认：
-//  1. 精确登记（shotMarks.files）—— 按完键确认了新落盘的文件名，直接认定。
-//  2. 只有历史时间戳的老标记 —— 按连通分量做「文件 ↔ 标记」碰撞检测：
-//     每个按键最多对应 1 张截图，所以分量内**落窗文件总数**（含已登记的那些）
-//     不能超过分量内的标记数。超了就说明这段时间里混进了别的 PNG（手动截图、
-//     同秒连拍、改过名的文件），分量内所有未确权文件全部视为归属不明、一个都不删。
-//     没超时按 1-to-1 认领（现有间隔 1 分钟的用例走这条）。
+// **只认精确登记（shotMarks.files）**：按完键、观察到恰好 1 张新落盘的 PNG 之后才登记，
+// 那才是唯一可信的归属。shotMarks.times（历史按键时间点）在这里完全不参与判定 ——
+// 时间窗只能说明「那一刻按过键」，无法说明目录里哪一张是程序拍的。
+//
+// 旧实现在这里还有第二路判据：按 [t-1s, t+5s] 连通分量做「文件 ↔ 标记」碰撞检测，
+// 分量内文件数不超过按键数就把未登记的文件整段认领。清单 01 的误删正是它：
+// 一次自动按键没出图（不写 files），玩家 4 秒后手动存了一张，分量里
+// total(1) <= marks(1) 成立，手动截图于是被永久删掉。这条路已经彻底拆掉，
+// 不要再以任何形式加回来（见 TestRunShotCleanKeepsManualWhenAutoKeyProducesNoShot、
+// TestRunShotCleanNeverDeletesOnTimestampsOnly）。
 //
 // 返回的集合只包含 files 里真实存在的名字。
 func shotAutoNames(files []mapstate.ShotFile) map[string]bool {
@@ -245,58 +232,15 @@ func shotAutoNames(files []mapstate.ShotFile) map[string]bool {
 	}
 	loadShotMarks()
 	shotMarks.Lock()
-	marks := append([]int64(nil), shotMarks.times...)
 	registered := make(map[string]bool, len(shotMarks.files))
 	for _, name := range shotMarks.files {
 		registered[name] = true
 	}
 	shotMarks.Unlock()
 
-	type cand struct {
-		name  string
-		sec   int64
-		owned bool // 已精确登记
-	}
-	all := make([]cand, 0, len(files))
 	for _, f := range files {
-		owned := registered[f.Name]
-		if owned {
-			auto[f.Name] = true // 精确登记：唯一可信的归属
-		}
-		all = append(all, cand{name: f.Name, sec: f.Mod.Unix(), owned: owned})
-	}
-	if len(marks) == 0 {
-		return auto
-	}
-	sort.Slice(marks, func(i, j int) bool { return marks[i] < marks[j] })
-	sort.Slice(all, func(i, j int) bool { return all[i].sec < all[j].sec })
-
-	// 两边一起扫：分量之间互不重叠，指针只会前进。
-	idx := 0
-	for _, sp := range shotMarkSpans(marks) {
-		for idx < len(all) && all[idx].sec < sp.from {
-			idx++ // 落在所有窗口之外：不是自动截图
-		}
-		start := idx
-		unknown := 0
-		for idx < len(all) && all[idx].sec <= sp.to {
-			if !all[idx].owned {
-				unknown++
-			}
-			idx++
-		}
-		if unknown == 0 {
-			continue
-		}
-		if total := idx - start; total > sp.marks {
-			// 这段归属不明：落窗文件比按键还多，分不清哪张是程序拍的 —— 整段保留。
-			// 少删几张只占硬盘，误删一张是永久丢数据。
-			continue
-		}
-		for _, c := range all[start:idx] {
-			if !c.owned {
-				auto[c.name] = true
-			}
+		if registered[f.Name] {
+			auto[f.Name] = true
 		}
 	}
 	return auto
@@ -366,6 +310,113 @@ func ListShotFiles(dir string) ([]mapstate.ShotFile, error) {
 	return files, nil
 }
 
+// ShotTrashDir 返回截图目录里的可恢复暂存区路径（dir\.tarkovmap-trash）。
+//
+// 放在截图目录内部而不是程序目录：os.Rename 同卷才原子、才便宜，而且
+// ListShotFiles 只收 .png 文件、跳过子目录，暂存区不会混进截图计数或定位扫描。
+func ShotTrashDir(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	return filepath.Join(dir, shotTrashDirName)
+}
+
+// stagedShotName 给暂存区里的同名文件挑一个不冲突的名字：a.png → a (1).png → a (2).png …
+//
+// 暂存区里绝不覆盖已有文件：那里面每一张都可能是删错了的、等着被恢复的图。
+func stagedShotName(trash, name string) string {
+	if _, err := os.Stat(filepath.Join(trash, name)); err != nil {
+		return name
+	}
+	ext := filepath.Ext(name)
+	base := strings.TrimSuffix(name, ext)
+	for i := 1; i < 10000; i++ {
+		cand := base + " (" + itoa(i) + ")" + ext
+		if _, err := os.Stat(filepath.Join(trash, cand)); err != nil {
+			return cand
+		}
+	}
+	// 极端情况：同名 1 万个，加时间戳兜底（宁可名字难看，也不能覆盖）。
+	return base + "-" + itoa(int(time.Now().UnixNano())) + ext
+}
+
+// stageShotFile 把截图目录里的 name 原子移动进暂存区，返回落定后的暂存文件名。
+//
+// 这是清理的替代动作：不再 os.Remove，用户随时能 RestoreStagedShots 搬回来。
+// 移动失败（火绒一类 HIPS 拦了截图目录写操作）时由调用方转走 blocked → writePurgeBat。
+func stageShotFile(dir, name string) (string, error) {
+	if dir == "" || name == "" {
+		return "", os.ErrInvalid
+	}
+	src := filepath.Join(dir, name)
+	trash := ShotTrashDir(dir)
+	if err := os.MkdirAll(trash, 0o755); err != nil {
+		return "", err
+	}
+	dst := stagedShotName(trash, name)
+	if err := os.Rename(src, filepath.Join(trash, dst)); err != nil {
+		return "", err
+	}
+	return dst, nil
+}
+
+// ListStagedShots 列出暂存区里的 PNG（按「旧 → 新」排好）。目录不存在时返回空切片和 nil ——
+// 「从没清理过」是最常见的情况，不该让调用方把它当成错误。
+func ListStagedShots(dir string) ([]mapstate.ShotFile, error) {
+	trash := ShotTrashDir(dir)
+	if trash == "" {
+		return []mapstate.ShotFile{}, nil
+	}
+	files, err := ListShotFiles(trash)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []mapstate.ShotFile{}, nil
+		}
+		return nil, err
+	}
+	return files, nil
+}
+
+// RestoreStagedShots 把暂存区里的指定文件搬回截图目录，返回成功恢复的张数。
+//
+// names 为空表示恢复暂存区里的全部 PNG。目标目录里已存在同名文件时**跳过不覆盖**：
+// 同名很可能意味着游戏已经又写了一张新图，盖上去等于用旧图换掉新图。
+// 不在暂存区里的名字、非 PNG 的名字一律跳过（不报错，只不计入成功数）。
+func RestoreStagedShots(dir string, names []string) (int, error) {
+	if dir == "" {
+		return 0, os.ErrNotExist
+	}
+	staged, err := ListStagedShots(dir)
+	if err != nil {
+		return 0, err
+	}
+	if len(staged) == 0 {
+		return 0, nil
+	}
+	want := make(map[string]bool, len(names))
+	for _, n := range names {
+		if n = strings.TrimSpace(n); n != "" {
+			want[n] = true
+		}
+	}
+	trash := ShotTrashDir(dir)
+	restored := 0
+	for _, f := range staged {
+		if len(want) > 0 && !want[f.Name] {
+			continue
+		}
+		dst := filepath.Join(dir, f.Name)
+		if _, err := os.Stat(dst); err == nil {
+			continue // 目标目录已有同名文件：不覆盖
+		}
+		if err := os.Rename(filepath.Join(trash, f.Name), dst); err != nil {
+			continue // 单张失败不拖累其余，最后只回传成功张数
+		}
+		restored++
+	}
+	return restored, nil
+}
+
 // shotNameTime 抠出游戏截图文件名里的时间：形如 2026-12-08[23-15]_80.41,...png。
 // 游戏自己写进名字里，精度到分钟；名字不是这个格式（手动截图、改过名）时返回 false。
 func shotNameTime(name string) (time.Time, bool) {
@@ -425,6 +476,11 @@ var shotClean struct {
 	PendingBat   string
 	PendingCount int
 	PendingBytes int64
+
+	// 暂存区：超额的已登记自动截图挪进这里（不是永久删除），可 RestoreStagedShots 搬回。
+	StagedCount int
+	StagedDir   string
+	LastStaged  int
 }
 
 // ShotCleanView 是 /shotclean 的响应。
@@ -446,6 +502,11 @@ type ShotCleanView struct {
 	PendingBat   string `json:"pendingBat,omitempty"`
 	PendingCount int    `json:"pendingCount,omitempty"`
 	PendingBytes int64  `json:"pendingBytes,omitempty"`
+
+	// 暂存区（.tarkovmap-trash）：清理只把超额的自动截图挪进去，不再永久删除。
+	// 两个字段都是可选的，老前端读不到就当没有；stagedDir 在暂存区为空时省略。
+	StagedCount int    `json:"stagedCount,omitempty"`
+	StagedDir   string `json:"stagedDir,omitempty"`
 }
 
 // ShotCleanSnapshot 汇总清理状态给页面轮询（含 5 秒内的目录计数快照）。
@@ -470,6 +531,9 @@ func ShotCleanSnapshot(dir string) ShotCleanView {
 		PendingBat:   shotClean.PendingBat,
 		PendingCount: shotClean.PendingCount,
 		PendingBytes: shotClean.PendingBytes,
+
+		StagedCount: shotClean.StagedCount,
+		StagedDir:   shotClean.StagedDir,
 	}
 	return view
 }
@@ -491,7 +555,8 @@ func InvalidateShotCleanScan() {
 	shotClean.Unlock()
 }
 
-// refreshShotCounts 数一下目录里总共有多少 PNG、其中多少是自动拍的（5 秒缓存）。
+// refreshShotCounts 数一下目录里总共有多少 PNG、其中多少是自动拍的、暂存区里有多少张
+// （5 秒缓存）。
 func refreshShotCounts(dir string) {
 	if dir == "" {
 		return
@@ -508,16 +573,30 @@ func refreshShotCounts(dir string) {
 		total = len(files)
 		auto = len(shotAutoNames(files))
 	}
+	// 暂存区只是「挪走的自动截图」，不进 total/auto —— 那两个数是「截图目录里还有多少张」，
+	// 混进暂存区会让页面显示的总数比文件夹里实际看到的还多。
+	stagedFiles, stagedErr := ListStagedShots(dir)
+	staged, stagedDir := len(stagedFiles), ""
+	if staged > 0 {
+		stagedDir = ShotTrashDir(dir)
+	}
 	shotClean.Lock()
 	shotClean.Total, shotClean.Auto = total, auto
+	shotClean.StagedCount, shotClean.StagedDir = staged, stagedDir
 	shotClean.Folder, shotClean.Scanned = dir, time.Now()
 	if err != nil {
 		shotClean.Error = "读取截图文件夹失败：" + err.Error()
+	} else if stagedErr != nil {
+		shotClean.Error = "读取暂存区失败：" + stagedErr.Error()
 	}
 	shotClean.Unlock()
 }
 
-// RunShotClean 保留最近 Keep 张自动截图，删掉更早的（手动截图不动）。
+// RunShotClean 保留最近 Keep 张已登记的自动截图，把更早的移进暂存区（手动截图不动）。
+//
+// deleted/freed 的语义保持不变（真删掉的张数 / 释放的字节），但现在正常路径不删任何东西：
+// 超额的自动截图只是挪进 shotTrashDirName，随时能 RestoreStagedShots 搬回来。
+// 只有「挪不动」时（HIPS 拦了截图目录写操作）才退回 blocked → writePurgeBat 兜底。
 func RunShotClean(dir string, force bool) (deleted int, freed int64, err error) {
 	cfg := LoadShotCleanConfig()
 	if !cfg.Enabled && !force {
@@ -530,8 +609,8 @@ func RunShotClean(dir string, force bool) (deleted int, freed int64, err error) 
 	if err != nil {
 		return 0, 0, err
 	}
-	// 归属判定走 shotAutoNames：精确登记的文件直接认定，只有历史时间戳的走碰撞检测，
-	// 归属不明的整段保留。别退回「逐文件 isAutoShot」——那正是误删手动截图的判据。
+	// 归属判定只走 shotAutoNames，且它只认精确登记的文件名。别退回「逐文件 isAutoShot」
+	// 或任何形式的时间戳窗口认领 —— 那正是误删手动截图的判据（清单 01）。
 	owned := shotAutoNames(files)
 	auto := make([]mapstate.ShotFile, 0, len(owned))
 	for _, f := range files {
@@ -539,6 +618,9 @@ func RunShotClean(dir string, force bool) (deleted int, freed int64, err error) 
 			auto = append(auto, f)
 		}
 	}
+	shotClean.Lock()
+	shotClean.LastStaged = 0
+	shotClean.Unlock()
 	if len(auto) <= cfg.Keep {
 		// 已经回到保留线以内：上一轮攒下的「待清理」提示不再成立，清掉它。
 		// 这一条不能漏——否则用户双击跑完 bat、自动截图降到 keep 以下，
@@ -547,21 +629,23 @@ func RunShotClean(dir string, force bool) (deleted int, freed int64, err error) 
 		return 0, 0, nil
 	}
 	cut := time.Now().Add(-shotMinAge)
-	var blocked []mapstate.ShotFile // os.Remove 删不掉的，写成批处理等用户双击
+	var blocked []mapstate.ShotFile // 挪不进暂存区的，才写成批处理等用户双击
+	staged := 0
 	for _, f := range auto[:len(auto)-cfg.Keep] {
 		if f.Mod.After(cut) {
 			continue
 		}
-		full := filepath.Join(dir, f.Name)
-		if os.Remove(full) == nil {
-			deleted++
-			freed += f.Size
+		if _, err := stageShotFile(dir, f.Name); err == nil {
+			staged++ // 进暂存区了：可恢复，不算删除
 			continue
 		}
-		// 删不掉基本只有一种原因：HIPS 拦了本程序的进程树（见 cleaner_purge.go 顶部注释）。
+		// 挪不动基本只有一种原因：HIPS 拦了本程序的进程树（见 cleaner_purge.go 顶部注释）。
 		// 这里不逐张尝试别的 API——实测那几条路全被拦，只是白花时间。
 		blocked = append(blocked, f)
 	}
+	shotClean.Lock()
+	shotClean.LastStaged = staged
+	shotClean.Unlock()
 	if len(blocked) > 0 {
 		paths := make([]string, 0, len(blocked))
 		var sum int64
@@ -577,7 +661,7 @@ func RunShotClean(dir string, force bool) (deleted int, freed int64, err error) 
 			shotClean.PendingBytes = sum
 			shotClean.Unlock()
 		}
-	} else if deleted > 0 {
+	} else {
 		// 上一轮攒的 bat 已经被用户点过（或本来就没拦住），清掉待清理状态，
 		// 否则页面会一直挂着一条早就不成立的「请双击」提示。
 		clearPendingPurge()
@@ -609,6 +693,7 @@ func CleanShotNow(dir string, force bool) ShotCleanView {
 
 	shotClean.Lock()
 	shotClean.Running = false
+	staged := shotClean.LastStaged
 	if err != nil {
 		shotClean.Error = err.Error()
 	} else {
@@ -616,6 +701,9 @@ func CleanShotNow(dir string, force bool) ShotCleanView {
 	}
 	shotClean.Deleted += deleted
 	shotClean.Freed += freed
+	if staged > 0 {
+		shotClean.Last = time.Now().Format("15:04:05") + " 收走 " + itoa(staged) + " 张到暂存区"
+	}
 	if deleted > 0 {
 		shotClean.Last = time.Now().Format("15:04:05") + " 删了 " + itoa(deleted) + " 张"
 	}
@@ -624,7 +712,7 @@ func CleanShotNow(dir string, force bool) ShotCleanView {
 	return ShotCleanSnapshot(dir)
 }
 
-// StartShotCleaner 后台每 20 秒检查一次，超过保留张数就删最旧的自动截图。
+// StartShotCleaner 后台每 20 秒检查一次，超过保留张数就把最旧的自动截图收进暂存区。
 func StartShotCleaner(dir string) {
 	loadShotMarks()
 	go func() {
