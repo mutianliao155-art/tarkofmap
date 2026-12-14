@@ -460,3 +460,342 @@ func TestReadOurMapsDiskFirstThenInjected(t *testing.T) {
 		t.Fatal("磁盘没有、注入库也为空时必须报错（不能静默返回空标定）")
 	}
 }
+
+// ---- 三维判层（清单 02）----
+//
+// 这一组用例锁的是「点位生成与玩家定位用同一套判层」：
+//   - 生成侧：PickFloorKeyAt / PickFloorImageAt（有 FloorSamples 时走 m.FloorAt）；
+//   - 定位侧：internal/server/routes_map.go 的 /position 走 m.FloorAt。
+// 两边只要有一边退回二维 PickFloorKey(m, y) 就分叉：储备站 14/95、街区 3/14 个标定点
+// 会判到别的楼层 —— 点位画在没有它的那一层上，看起来像「这张图没有门」。
+//
+// 用例分三层，缺一层就会出现「改了也没人发现」：
+//  1. 真实数据逐条比对（109 个标定点，差异必须 0）；
+//  2. 无 FloorSamples 的图（工厂/实验室/单层图）必须与二维函数逐字相同（零回归）；
+//  3. 生成路径（buildPointLayers / buildTaskZone）确实产出了三维结果（防未来回退）。
+
+// loadRealMapsForTest 读仓库根目录的真实 maps.json（本包在 internal/updater 下，退两层）。
+func loadRealMapsForTest(t *testing.T) map[string]mapstate.Map {
+	t.Helper()
+	maps, err := readOurMaps(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("读仓库根目录的 maps.json 失败：%v", err)
+	}
+	if len(maps) == 0 {
+		t.Fatal("maps.json 里一张图都没有（测试失效）")
+	}
+	return maps
+}
+
+// TestPickFloorAtMatchesFloorAtOnRealSamples 是清单 02 的判据：
+// 储备站 95 条 + 街区 14 条标定样本，PickFloorKeyAt / PickFloorImageAt 必须与
+// m.FloorAt（= /position 用的那条）逐条一致，差异 0/109。
+//
+// 判别力（负控）：同一条样本上用二维 PickFloorKey(m, y) 会错 14 + 3 条，
+// 所以「差异为 0」不是因为没有可分辨的样本，而是因为真的走了三维判层。
+func TestPickFloorAtMatchesFloorAtOnRealSamples(t *testing.T) {
+	maps := loadRealMapsForTest(t)
+	// 标定样本条数写死：数据被换掉时这条会先红，而不是悄悄少测一批。
+	wantSamples := map[string]int{"rezervbase": 95, "tarkovstreets": 14}
+	// 二维判层的错误条数（实测基线）：它必须大于 0，否则这条用例没有判别力。
+	want2DMiss := map[string]int{"rezervbase": 14, "tarkovstreets": 3}
+
+	total, bad, badImage := 0, 0, 0
+	for _, id := range []string{"rezervbase", "tarkovstreets"} {
+		m, ok := maps[id]
+		if !ok {
+			t.Fatalf("maps.json 里缺少 %s", id)
+		}
+		if len(m.FloorSamples) != wantSamples[id] {
+			t.Fatalf("%s：标定样本 %d 条，want %d（数据被改过？）", id, len(m.FloorSamples), wantSamples[id])
+		}
+		miss2D := 0
+		for i, s := range m.FloorSamples {
+			expect := m.FloorAt(s.Y, s.X, s.Z)
+			wantKey := mapstate.FloorKey(expect)
+			gotKey := PickFloorKeyAt(m, s.Y, s.X, s.Z)
+			if gotKey != wantKey {
+				bad++
+				if bad <= 3 {
+					t.Errorf("%s 第 %d 条样本 (x=%g, y=%g, z=%g)：PickFloorKeyAt = %q，FloorAt = %q",
+						id, i, s.X, s.Y, s.Z, gotKey, wantKey)
+				}
+			}
+			if gotImage := PickFloorImageAt(m, s.Y, s.X, s.Z); gotImage != expect.Image {
+				badImage++
+				if badImage <= 3 {
+					t.Errorf("%s 第 %d 条样本 (x=%g, y=%g, z=%g)：PickFloorImageAt = %q，FloorAt.Image = %q",
+						id, i, s.X, s.Y, s.Z, gotImage, expect.Image)
+				}
+			}
+			// 负控：二维版本在真实数据上确实会判错（否则上面两条断言等于没测）。
+			if PickFloorKey(m, s.Y) != wantKey {
+				miss2D++
+			}
+			total++
+		}
+		if miss2D != want2DMiss[id] {
+			t.Fatalf("%s：二维判层错 %d 条，基线是 %d —— 样本或楼层高度带被改过，判别力已失效",
+				id, miss2D, want2DMiss[id])
+		}
+	}
+	if total != 109 {
+		t.Fatalf("一共核对了 %d 条标定样本，want 109（储备站 95 + 街区 14）", total)
+	}
+	if bad != 0 || badImage != 0 {
+		t.Fatalf("三维判层与 FloorAt 不一致：楼层键 %d/%d、底图 %d/%d", bad, total, badImage, total)
+	}
+	t.Logf("核对 %d 条标定样本：三维判层差异 0/%d（二维基线错 %d 条）", total, total, want2DMiss["rezervbase"]+want2DMiss["tarkovstreets"])
+}
+
+// TestPickFloorAtFallsBackWithoutSamples 锁「无 FloorSamples 的图零回归」：
+// 工厂（同 SVG 按 Group 切层）、实验室（一层一个文件）、单层图（woods/bigmap）
+// 走三维函数必须与二维函数逐字相同 —— 包括占位层跳过与「无命中取最近中点」两条老语义。
+func TestPickFloorAtFallsBackWithoutSamples(t *testing.T) {
+	maps := loadRealMapsForTest(t)
+	ids := []string{"factory4_day", "factory4_night", "laboratory", "woods", "bigmap"}
+	checked := 0
+	for _, id := range ids {
+		m, ok := maps[id]
+		if !ok {
+			t.Fatalf("maps.json 里缺少 %s", id)
+		}
+		if len(m.FloorSamples) != 0 {
+			t.Fatalf("%s 现在有 %d 条 FloorSamples，这条用例的前提（无样本图）不成立了",
+				id, len(m.FloorSamples))
+		}
+		ys := []float64{-100000, -10000, -5000, -1, 0, 0.5, 1, 2.999, 3, 6.3, 10000, 100000}
+		for _, f := range m.Floors {
+			ys = append(ys, f.Low, f.High, (f.Low+f.High)/2)
+		}
+		for _, y := range ys {
+			// x/z 取大值：无样本图压根不看它们，容易写错的地方正是「顺手用了它们」。
+			for _, xz := range [][2]float64{{0, 0}, {123.45, -678.9}, {-10000, 10000}} {
+				gotKey := PickFloorKeyAt(m, y, xz[0], xz[1])
+				wantKey := PickFloorKey(m, y)
+				if gotKey != wantKey {
+					t.Errorf("%s y=%g x=%g z=%g：PickFloorKeyAt = %q，PickFloorKey = %q（无样本图必须逐字相同）",
+						id, y, xz[0], xz[1], gotKey, wantKey)
+				}
+				gotImage := PickFloorImageAt(m, y, xz[0], xz[1])
+				wantImage := PickFloorImage(m, y)
+				if gotImage != wantImage {
+					t.Errorf("%s y=%g x=%g z=%g：PickFloorImageAt = %q，PickFloorImage = %q",
+						id, y, xz[0], xz[1], gotImage, wantImage)
+				}
+				checked++
+			}
+		}
+	}
+	if checked < 100 {
+		t.Fatalf("只核对了 %d 组，覆盖不足（用例可能失效）", checked)
+	}
+	t.Logf("核对 %d 组无样本图判层（%v）", checked, ids)
+}
+
+// probeFloorMap 是生成路径用例的手搓图：两层高度区间完全相同（只靠高度分不开），
+// 样本按 (x, z) + 高度区分 —— 与储备站/街区的真实形状一致。
+func probeFloorMap() mapstate.Map {
+	return mapstate.Map{
+		Projection: mapstate.Projection{
+			Image: "maps/Probe.svg", Name: "判层探针",
+			Width: 100, Height: 100,
+			A: 0.01, B: 0, C: 0.5, D: 0, E: 0.01, F: 0.5,
+		},
+		Title: "判层探针",
+		Floors: []mapstate.Projection{
+			{Image: "maps/Probe.svg", Name: "一层", Key: "1", Low: -100, High: 100},
+			{Image: "maps/Probe.svg", Name: "二层", Key: "2", Low: -100, High: 100},
+		},
+		FloorSamples: []mapstate.FloorSample{
+			{X: 10, Y: 0, Z: 10, Key: "1"},
+			{X: 10, Y: 4, Z: 10, Key: "2"},
+		},
+		FloorSampleRadius:  8,
+		FloorSampleYRadius: 3,
+	}
+}
+
+// TestBuildPointLayersUsesFloorAt 是生成路径的判据（清单 02 的防回退闸门）：
+// doors / caches / loot / spawns / switches / transits / weapons 的 F 字段必须是三维判层结果。
+//
+// 探针图的两层高度区间完全相同，所以：
+//   - 站在二层样本上（y=4），二维 PickFloorKey 只能命中第一层；
+//   - 三维 PickFloorKeyAt 走样本，命中二层。
+//
+// 七条路径里任何一条退回二维，下面的 F 断言就会红在具体字段上。
+func TestBuildPointLayersUsesFloorAt(t *testing.T) {
+	m := probeFloorMap()
+	pos := srcPos{X: 10, Y: 4, Z: 10}
+	wantKey := PickFloorKeyAt(m, pos.Y, pos.X, pos.Z)
+	wantImage := PickFloorImageAt(m, pos.Y, pos.X, pos.Z)
+	if wantKey != "maps/Probe.svg#key=2" || wantImage != "maps/Probe.svg" {
+		t.Fatalf("探针图前置条件不成立：PickFloorKeyAt = %q、PickFloorImageAt = %q", wantKey, wantImage)
+	}
+	// 负控：同一条点位二维判层会落到一层，所以下面的断言有判别力。
+	if old := PickFloorKey(m, pos.Y); old == wantKey {
+		t.Fatalf("负控不成立：二维 PickFloorKey 也得到 %q，这条用例分辨不出版本差异", old)
+	}
+
+	src := srcMap{
+		NormalizedName:    "probe",
+		Locks:             []srcLock{{LockType: "door", Key: "key-1", Position: pos}},
+		LootContainers:    []srcContainer{{LootContainer: containerBarrel, Position: pos}, {LootContainer: "other", Position: pos}},
+		Spawns:            []srcSpawn{{Position: pos, Sides: []string{"scav"}}},
+		Switches:          []srcSwitch{{SwitchType: "拉闸", Position: pos}},
+		Transits:          []srcPoint{{Position: pos}},
+		StationaryWeapons: []srcPoint{{Position: pos}},
+	}
+	pts := buildPointLayers(m, src, func(id string) string { return id })
+
+	type row struct {
+		name string
+		n    int
+		keys []string
+	}
+	rows := []row{
+		{"doors", len(pts.Doors), nil},
+		{"caches", len(pts.Caches), nil},
+		{"loot", len(pts.Loot), nil},
+		{"spawns", len(pts.Spawns), nil},
+		{"switches", len(pts.Switches), nil},
+		{"transits", len(pts.Transits), nil},
+		{"weapons", len(pts.Weapons), nil},
+	}
+	for _, d := range pts.Doors {
+		rows[0].keys = append(rows[0].keys, d.F)
+	}
+	for _, c := range pts.Caches {
+		rows[1].keys = append(rows[1].keys, c.F)
+	}
+	for _, l := range pts.Loot {
+		rows[2].keys = append(rows[2].keys, l.F)
+	}
+	for _, s := range pts.Spawns {
+		rows[3].keys = append(rows[3].keys, s.F)
+	}
+	for _, s := range pts.Switches {
+		rows[4].keys = append(rows[4].keys, s.F)
+	}
+	for _, tr := range pts.Transits {
+		rows[5].keys = append(rows[5].keys, tr.F)
+	}
+	for _, w := range pts.Weapons {
+		rows[6].keys = append(rows[6].keys, w.F)
+	}
+	for i, r := range rows {
+		// 每条路径都要真的产出点位：0 条意味着这条路径没被覆盖到（断言会空转）。
+		wantCount := 1
+		if i == 2 { // caches 只认埋藏桶/草盖（两个容器里只有一个算），loot 两条容器都收
+			wantCount = 2
+		}
+		if r.n != wantCount {
+			t.Errorf("%s：产出 %d 个点位，want %d（这条路径没被覆盖到）", r.name, r.n, wantCount)
+			continue
+		}
+		for j, f := range r.keys {
+			if f != wantKey {
+				t.Errorf("%s 第 %d 个点位：F = %q，want %q（生成侧必须走 PickFloorKeyAt）",
+					r.name, j, f, wantKey)
+			}
+		}
+	}
+}
+
+// TestBuildTaskZoneUsesFloorAt 锁任务区块那条路径：zones 的 Image / Floor 都必须来自三维判层。
+// 退回二维的后果是区域框画在玩家永远不在的那一层，前端 zoneOnFloor 判否 → 图上没有框。
+func TestBuildTaskZoneUsesFloorAt(t *testing.T) {
+	m := probeFloorMap()
+	pos := srcPos{X: 10, Y: 4, Z: 10}
+	wantKey := PickFloorKeyAt(m, pos.Y, pos.X, pos.Z)
+	wantImage := PickFloorImageAt(m, pos.Y, pos.X, pos.Z)
+	if old := PickFloorKey(m, pos.Y); old == wantKey {
+		t.Fatalf("负控不成立：二维 PickFloorKey 也得到 %q", old)
+	}
+
+	zone, ok := buildTaskZone(m, "probe", srcTaskZone{
+		Map:      "probe",
+		Position: pos,
+		Outline: []srcPos{
+			{X: 9, Y: 4, Z: 9},
+			{X: 11, Y: 4, Z: 9},
+			{X: 11, Y: 4, Z: 11},
+		},
+		Top: 5, Bottom: 3,
+	})
+	if !ok {
+		t.Fatal("探针区域应当落在底图范围内，buildTaskZone 却判了 false")
+	}
+	if zone.Image != wantImage {
+		t.Errorf("zone.Image = %q，want %q（必须走 PickFloorImageAt）", zone.Image, wantImage)
+	}
+	if zone.Floor != wantKey {
+		t.Errorf("zone.Floor = %q，want %q（必须走 PickFloorKeyAt）", zone.Floor, wantKey)
+	}
+	if len(zone.Poly) != 3 {
+		t.Errorf("zone.Poly 有 %d 个点，want 3", len(zone.Poly))
+	}
+	if zone.Map != "probe" {
+		t.Errorf("zone.Map = %q，want probe", zone.Map)
+	}
+
+	// 区域中心落到底图外时要整条丢掉（与旧版的 continue 语义一致）。
+	if _, ok := buildTaskZone(m, "probe", srcTaskZone{
+		Position: srcPos{X: -100000, Y: 4, Z: -100000},
+		Outline:  []srcPos{{}, {}, {}},
+	}); ok {
+		t.Error("中心点在底图外时 buildTaskZone 必须返回 false")
+	}
+}
+
+// TestPointLayersMatchOnRealMaps 把生成路径也接到真实数据上：
+// 储备站/街区每个标定点都造一个「所有点图层都落在这一点」的 srcMap，
+// 断言七个 F 字段全等于 FloorAt 的楼层键（差异 0）。
+//
+// 这一条只能走纯函数：Run 会联网下载，不能在单测里跑。
+func TestPointLayersMatchOnRealMaps(t *testing.T) {
+	maps := loadRealMapsForTest(t)
+	total := 0
+	for _, id := range []string{"rezervbase", "tarkovstreets"} {
+		m := maps[id]
+		for i, s := range m.FloorSamples {
+			// 样本点是「踩过的地板」，用它当点位就是最贴近真实数据的一类输入。
+			pos := srcPos{X: s.X, Y: s.Y, Z: s.Z}
+			u, v := MapProjection(m, pos.X, pos.Z)
+			if !InsideBase(u, v) {
+				continue // 底图外的点位生成期本来就会丢，不算差异
+			}
+			want := mapstate.FloorKey(m.FloorAt(pos.Y, pos.X, pos.Z))
+			src := srcMap{
+				Locks:             []srcLock{{LockType: "door", Key: "k", Position: pos}},
+				LootContainers:    []srcContainer{{LootContainer: containerBox, Position: pos}},
+				Spawns:            []srcSpawn{{Position: pos}},
+				Switches:          []srcSwitch{{Position: pos}},
+				Transits:          []srcPoint{{Position: pos}},
+				StationaryWeapons: []srcPoint{{Position: pos}},
+			}
+			pts := buildPointLayers(m, src, func(string) string { return "钥匙" })
+			// 每条路径都必须真产出点位；哪条没产出就红在哪条上（否则下面的下标会 panic，
+			// 或者断言空转成「没有可比的字段」）。
+			if len(pts.Doors) != 1 || len(pts.Caches) != 1 || len(pts.Loot) != 1 || len(pts.Spawns) != 1 ||
+				len(pts.Switches) != 1 || len(pts.Transits) != 1 || len(pts.Weapons) != 1 {
+				t.Fatalf("%s 第 %d 条样本：七条路径的产出数量是 %d/%d/%d/%d/%d/%d/%d，每条都该是 1",
+					id, i, len(pts.Doors), len(pts.Caches), len(pts.Loot), len(pts.Spawns),
+					len(pts.Switches), len(pts.Transits), len(pts.Weapons))
+			}
+			got := []string{pts.Doors[0].F, pts.Caches[0].F, pts.Loot[0].F, pts.Spawns[0].F,
+				pts.Switches[0].F, pts.Transits[0].F, pts.Weapons[0].F}
+			for j, f := range got {
+				if f != want {
+					t.Fatalf("%s 第 %d 条样本 (x=%g, y=%g, z=%g) 第 %d 个点图层：F = %q，want %q",
+						id, i, s.X, s.Y, s.Z, j, f, want)
+				}
+			}
+			total++
+		}
+	}
+	if total != 109 {
+		t.Fatalf("一共核对了 %d 条样本，want 109", total)
+	}
+	t.Logf("生成路径核对 %d 条标定样本 × 7 个点图层：差异 0", total)
+}

@@ -28,6 +28,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -426,5 +427,270 @@ func TestFrontendFloorKeyOfMatchesGo(t *testing.T) {
 	// 负控：旧写法必须已经消失，否则说明改回来了但没删干净。
 	if strings.Contains(js, "(f.Image || '') + (f.Group ? '#' + f.Group : '')") {
 		t.Error("web/app.js 里还留着旧的 floorKeyOf 写法（只拼 Group，丢掉 Key）")
+	}
+}
+
+// TestManualFloorRoundTripTwelveFloors 是清单 19 的第一条：储备站 6 层 + 街区 6 层，
+// 逐一手动选层再回读，12/12 全部往返命中（ManualFloor 与 FloorKey 都必须精确等于所选标识）。
+//
+// 为什么单独写一条而不复用 TestManualFloorRoundTrip：那条是「所有多层图都过一遍」的
+// 宽口径冒烟，层数不对时会 continue 跳过；这里把 12 这个数字钉死 —— 数据少一层、
+// 楼层号退化、或接口把两层折成同一个标识，这条立刻红。
+func TestManualFloorRoundTripTwelveFloors(t *testing.T) {
+	// 标定基线：两张图各 6 层，共 12 层（地下 + 一~五层）。
+	wantFloors := map[string]int{"rezervbase": 6, "tarkovstreets": 6}
+	total := 0
+	for _, id := range []string{"rezervbase", "tarkovstreets"} {
+		m, ok := mapstate.Maps()[id]
+		if !ok {
+			t.Fatalf("maps.json 里缺少 %s", id)
+		}
+		if len(m.Floors) != wantFloors[id] {
+			t.Fatalf("%s：%d 层，want %d（楼层数据被改过？）", id, len(m.Floors), wantFloors[id])
+		}
+		withMapChoice(t, id)
+		dir := t.TempDir()
+		syncShot(t, dir, 0, 0, 0)
+		mux := newPositionMux(dir)
+		if got := getPosition(t, mux); got.ID != id {
+			t.Fatalf("%s：手动选图没生效（ID=%q）", id, got.ID)
+		}
+
+		// 前置条件：6 层的标识必须互不相同，且都带 #key= 那一段
+		//（裸底图路径会让手动选层永远落到第一层 —— v1.3.11 的那个 bug）。
+		seen := map[string]string{}
+		for _, f := range m.Floors {
+			key := mapstate.FloorKey(f)
+			if !strings.HasPrefix(key, f.Image+"#key=") {
+				t.Errorf("%s：%q 的标识是 %q，不是 底图#key=楼层号", id, f.Name, key)
+			}
+			if prev, dup := seen[key]; dup {
+				t.Fatalf("%s：%q 与 %q 的标识相同（%q）", id, prev, f.Name, key)
+			}
+			seen[key] = f.Name
+		}
+
+		for _, f := range m.Floors {
+			key := mapstate.FloorKey(f)
+			rr := httptest.NewRecorder()
+			mux.ServeHTTP(rr, httptest.NewRequest("POST", "/manual-floor?id="+key, nil))
+			if rr.Code != http.StatusNoContent {
+				t.Fatalf("%s：POST /manual-floor?id=%q 返回 %d", id, key, rr.Code)
+			}
+			got := getPosition(t, mux)
+			if got.ManualFloor != key {
+				t.Errorf("%s：选中 %q 后 ManualFloor = %q", id, key, got.ManualFloor)
+			}
+			if got.FloorKey != key {
+				t.Errorf("%s：选中 %q 后 FloorKey = %q", id, key, got.FloorKey)
+			}
+			if got.Map.Key != f.Key || got.Map.Group != f.Group || got.Map.Image != f.Image {
+				t.Errorf("%s：选中 %q 后回读的层是 %q/%q/%q，want %q/%q/%q",
+					id, key, got.Map.Image, got.Map.Key, got.Map.Group, f.Image, f.Key, f.Group)
+			}
+			total++
+		}
+	}
+	if total != 12 {
+		t.Fatalf("一共往返命中 %d 层，want 12（储备站 6 + 街区 6）", total)
+	}
+	t.Logf("储备站 + 街区 %d 层手动选层回读全部命中", total)
+}
+
+// TestFrontendFloorKeyOfMatchesEveryMap 把「三段拼法」的对照从字符串检查升级成全量比对：
+// 用从 web/app.js 的 floorKeyOf 里抠出来的**拼接顺序**，逐层算出前端会得到的标识，
+// 再与 Go 的 mapstate.FloorKey 比 —— 覆盖工厂（多 Group）、实验室（多底图文件）、
+// 单层图（woods / bigmap）以及储备站、街区共 12 层的全部楼层。
+//
+// 与 TestFrontendFloorKeyOfMatchesGo 的分工：那条守「函数体里三段齐全、旧写法已删」，
+// 这条守「三段的顺序与条件与后端逐字一致」。顺序错了同样不报错，只会静默切错层。
+func TestFrontendFloorKeyOfMatchesEveryMap(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join("..", "..", "web", "app.js"))
+	if err != nil {
+		t.Fatalf("读不到 web/app.js：%v", err)
+	}
+	body := floorKeyOfBody(t, string(src))
+	// 去掉空白再找片段：只允许改格式，不允许改结构（结构一改就该有人来看这条契约）。
+	compact := strings.Join(strings.Fields(body), "")
+
+	// 三段各自的「前端写法」+ 它在 Go 侧对应的拼法。
+	type segment struct {
+		name  string
+		need  string
+		at    int
+		apply func(f mapstate.Projection) string
+	}
+	segments := []segment{
+		{"Image", "f.Image", 0, func(f mapstate.Projection) string { return f.Image }},
+		{"Key", "'#key='+f.Key", 0, func(f mapstate.Projection) string {
+			if f.Key == "" {
+				return ""
+			}
+			return "#key=" + f.Key
+		}},
+		{"Group", "'#'+f.Group", 0, func(f mapstate.Projection) string {
+			if f.Group == "" {
+				return ""
+			}
+			return "#" + f.Group
+		}},
+	}
+	for i := range segments {
+		at := strings.Index(compact, segments[i].need)
+		if at < 0 {
+			t.Fatalf("web/app.js 的 floorKeyOf 里找不到 %q（前端规则变了，必须同步后端）\n%s", segments[i].need, body)
+		}
+		segments[i].at = at
+	}
+	// 按**在函数体里出现的先后**排序 —— 这就是前端实际拼出来的顺序。
+	sort.SliceStable(segments, func(i, j int) bool { return segments[i].at < segments[j].at })
+	var gotOrder []string
+	for _, s := range segments {
+		gotOrder = append(gotOrder, s.name)
+	}
+	if want := []string{"Image", "Key", "Group"}; strings.Join(gotOrder, ",") != strings.Join(want, ",") {
+		t.Errorf("floorKeyOf 的拼接顺序是 %v，want %v（与 mapstate.FloorKey 必须同构）", gotOrder, want)
+	}
+
+	front := func(f mapstate.Projection) string {
+		var b strings.Builder
+		for _, s := range segments {
+			b.WriteString(s.apply(f))
+		}
+		return b.String()
+	}
+
+	// 全量比对：maps.json 里每张图的每一层（没有 Floors 的单层图比它自己的底图）。
+	checked := 0
+	perMap := map[string]int{}
+	for id, m := range mapstate.Maps() {
+		floors := m.Floors
+		if len(floors) == 0 {
+			floors = []mapstate.Projection{m.Projection}
+		}
+		for _, f := range floors {
+			if got, want := front(f), mapstate.FloorKey(f); got != want {
+				t.Errorf("%s：前端 floorKeyOf 会得到 %q，后端 floorKey 是 %q（层 %q）", id, got, want, f.Name)
+			}
+			checked++
+			perMap[id]++
+		}
+	}
+	// 覆盖判据：这三类必须真的被算到，否则「全量比对」是空转。
+	if perMap["factory4_day"] < 4 {
+		t.Errorf("工厂只核对了 %d 层，want >= 4（多 Group 拼法）", perMap["factory4_day"])
+	}
+	if perMap["laboratory"] < 3 {
+		t.Errorf("实验室只核对了 %d 层，want >= 3（多底图文件）", perMap["laboratory"])
+	}
+	for _, id := range []string{"rezervbase", "tarkovstreets"} {
+		if perMap[id] != 6 {
+			t.Errorf("%s 只核对了 %d 层，want 6", id, perMap[id])
+		}
+	}
+	if checked < 40 {
+		t.Fatalf("一共只核对了 %d 层，覆盖不足（用例可能失效）", checked)
+	}
+	t.Logf("前后端楼层标识全量一致：%d 层（工厂 %d、实验室 %d、储备站 %d、街区 %d、森林 %d、海关 %d）",
+		checked, perMap["factory4_day"], perMap["laboratory"], perMap["rezervbase"],
+		perMap["tarkovstreets"], perMap["woods"], perMap["bigmap"])
+}
+
+// floorKeyOfBody 抠出 web/app.js 里 floorKeyOf 的函数体（与 TestFrontendFloorKeyOfMatchesGo 同一套配对规则）。
+func floorKeyOfBody(t *testing.T, js string) string {
+	t.Helper()
+	const decl = "function floorKeyOf("
+	if n := strings.Count(js, decl); n != 1 {
+		t.Fatalf("web/app.js 里 floorKeyOf 定义了 %d 次，必须只有一处", n)
+	}
+	start := strings.Index(js, decl)
+	open := strings.Index(js[start:], "{")
+	if open < 0 {
+		t.Fatal("floorKeyOf 没有函数体")
+	}
+	depth, end := 0, -1
+	for i := start + open; i < len(js); i++ {
+		switch js[i] {
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				end = i
+			}
+		}
+		if end >= 0 {
+			break
+		}
+	}
+	if end < 0 {
+		t.Fatal("floorKeyOf 函数体没有闭合")
+	}
+	return js[start : end+1]
+}
+
+// TestFloorKeyShapesOnRealMaps 把三类真实数据的标识形状钉死（清单 19 的「组合规则」部分）：
+//   - 工厂：同一张 SVG 按 Group 切层 → 只带 #分组名，不带 #key=；
+//   - 实验室：三层三个底图文件 → 标识就是路径本身，三层互不相同；
+//   - 单层图（woods / bigmap）：没有 Floors，标识就是整图底图路径。
+//
+// 这三类一旦被塞进 #key= 或反过来，前端 floorKeyOf 拼出来的串就对不上 p.f，
+// 点位与区域框会在整张图上静默消失（不报错），所以在这里挡。
+func TestFloorKeyShapesOnRealMaps(t *testing.T) {
+	maps := mapstate.Maps()
+
+	// 工厂：多 Group、单底图。
+	for _, id := range []string{"factory4_day", "factory4_night"} {
+		m, ok := maps[id]
+		if !ok {
+			t.Fatalf("maps.json 里缺少 %s", id)
+		}
+		if len(m.Floors) < 2 {
+			t.Fatalf("%s：只有 %d 层，工厂应当按分组切多层", id, len(m.Floors))
+		}
+		for _, f := range m.Floors {
+			if f.Group == "" {
+				t.Errorf("%s：层 %q 没有 Group（工厂靠 Group 切层）", id, f.Name)
+				continue
+			}
+			want := f.Image + "#" + f.Group
+			if got := mapstate.FloorKey(f); got != want {
+				t.Errorf("%s：层 %q 的标识是 %q，want %q（工厂只拼分组名）", id, f.Name, got, want)
+			}
+			if strings.Contains(mapstate.FloorKey(f), "#key=") {
+				t.Errorf("%s：层 %q 的标识里出现了 #key=（工厂没有楼层号）", id, f.Name)
+			}
+		}
+	}
+
+	// 实验室：多底图文件，标识就是路径，且互不相同。
+	if m, ok := maps["laboratory"]; ok {
+		seen := map[string]bool{}
+		for _, f := range m.Floors {
+			if got := mapstate.FloorKey(f); got != f.Image {
+				t.Errorf("laboratory：层 %q 的标识是 %q，want %q（一层一个文件）", f.Name, got, f.Image)
+			}
+			if seen[f.Image] {
+				t.Errorf("laboratory：底图 %q 被两层共用（标识会撞）", f.Image)
+			}
+			seen[f.Image] = true
+		}
+		if len(seen) != len(m.Floors) {
+			t.Errorf("laboratory：%d 层只得到 %d 个底图", len(m.Floors), len(seen))
+		}
+	}
+
+	// 单层图：没有 Floors，标识 = 整图底图路径（前端 floorKeyOf(map) 也走同一段）。
+	for _, id := range []string{"woods", "bigmap"} {
+		m, ok := maps[id]
+		if !ok {
+			t.Fatalf("maps.json 里缺少 %s", id)
+		}
+		if len(m.Floors) != 0 {
+			t.Fatalf("%s：现在有 %d 层，这条用例的前提（单层图）不成立", id, len(m.Floors))
+		}
+		if got, want := mapstate.FloorKey(m.Projection), m.Image; got != want {
+			t.Errorf("%s：整图标识是 %q，want %q", id, got, want)
+		}
 	}
 }

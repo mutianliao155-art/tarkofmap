@@ -585,6 +585,121 @@ func PickFloorKeyAt(m mapstate.Map, y, x, z float64) string {
 	return mapstate.FloorKey(m.FloorAt(y, x, z))
 }
 
+// pointLayers 是「一张图重算出来的七个点图层」。
+//
+// 抽成独立类型只有一个目的：让点位生成这段逻辑能脱离网络与落盘被单测直接调用。
+// 它原来内联在 Run 的循环体里，于是「F 字段该走三维判层」这条只能靠人工读代码守 ——
+// 已实测过代价（清单 02：储备站 14/95、街区 3/14 个标定点与玩家定位判层不一致）。
+type pointLayers struct {
+	Doors    []doorPoint
+	Caches   []doorPoint
+	Loot     []lootPoint
+	Spawns   []spawnPoint
+	Switches []namedPoint
+	Transits []namedPoint
+	Weapons  []namedPoint
+}
+
+// buildPointLayers 按一张图的官方点位数据重算七个图层（纯函数：不联网、不落盘）。
+//
+// **F 字段必须走 PickFloorKeyAt(m, y, x, z)，不许退回 PickFloorKey(m, y)**：
+// 储备站/街区同一 x/z 上叠着 6 层，只给高度会与玩家定位（routes_map.go 走 m.FloorAt）
+// 判出不同的楼层 —— 点位画在没有它的那一层上，看起来像「这张图没有门」。
+// 无 FloorSamples 的图由 PickFloorKeyAt 内部整段退回老函数，行为逐字不变。
+func buildPointLayers(m mapstate.Map, src srcMap, keyName func(string) string) pointLayers {
+	var out pointLayers
+	floorKeyAt := func(p srcPos) string { return PickFloorKeyAt(m, p.Y, p.X, p.Z) }
+
+	for _, l := range src.Locks {
+		if l.LockType != "door" || l.Key == "" {
+			continue
+		}
+		u, v := MapProjection(m, l.Position.X, l.Position.Z)
+		if !InsideBase(u, v) {
+			continue
+		}
+		out.Doors = append(out.Doors, doorPoint{N: keyName(l.Key), U: roundTo(u, 4), V: roundTo(v, 4), F: floorKeyAt(l.Position)})
+	}
+	for _, c := range src.LootContainers {
+		u, v := MapProjection(m, c.Position.X, c.Position.Z)
+		if !InsideBase(u, v) {
+			continue
+		}
+		if c.LootContainer == containerBarrel || c.LootContainer == containerBox {
+			name := "埋藏桶"
+			if c.LootContainer == containerBox {
+				name = "草盖埋藏点"
+			}
+			out.Caches = append(out.Caches, doorPoint{N: name, U: roundTo(u, 4), V: roundTo(v, 4), F: floorKeyAt(c.Position)})
+		}
+		out.Loot = append(out.Loot, lootPoint{U: roundTo(u, 3), V: roundTo(v, 3), F: floorKeyAt(c.Position)})
+	}
+	for _, s := range src.Spawns {
+		u, v := MapProjection(m, s.Position.X, s.Position.Z)
+		if !InsideBase(u, v) {
+			continue
+		}
+		kind := "bot"
+		if hasString(s.Categories, "boss") {
+			kind = "boss"
+		} else if hasString(s.Sides, "pmc") || hasString(s.Categories, "botpmc") {
+			kind = "pmc"
+		} else if hasString(s.Sides, "scav") {
+			kind = "scav"
+		}
+		out.Spawns = append(out.Spawns, spawnPoint{U: roundTo(u, 4), V: roundTo(v, 4), F: floorKeyAt(s.Position), T: kind})
+	}
+	for _, sw := range src.Switches {
+		u, v := MapProjection(m, sw.Position.X, sw.Position.Z)
+		if !InsideBase(u, v) {
+			continue
+		}
+		name := sw.SwitchType
+		if name == "" {
+			name = "开关"
+		}
+		out.Switches = append(out.Switches, namedPoint{U: roundTo(u, 4), V: roundTo(v, 4), F: floorKeyAt(sw.Position), N: name})
+	}
+	for _, tr := range src.Transits {
+		u, v := MapProjection(m, tr.Position.X, tr.Position.Z)
+		if !InsideBase(u, v) {
+			continue
+		}
+		out.Transits = append(out.Transits, namedPoint{U: roundTo(u, 4), V: roundTo(v, 4), F: floorKeyAt(tr.Position), N: "转移点"})
+	}
+	for _, w := range src.StationaryWeapons {
+		u, v := MapProjection(m, w.Position.X, w.Position.Z)
+		if !InsideBase(u, v) {
+			continue
+		}
+		out.Weapons = append(out.Weapons, namedPoint{U: roundTo(u, 4), V: roundTo(v, 4), F: floorKeyAt(w.Position), N: "固定武器"})
+	}
+	return out
+}
+
+// buildTaskZone 重算任务目标的一个区域（纯函数）。Image / Floor 同样必须走三维判层，
+// 否则区域框会画在玩家永远不在的那一层，表现为「这个任务在图上没有区域」。
+func buildTaskZone(m mapstate.Map, key string, z srcTaskZone) (TaskZoneOut, bool) {
+	poly := make([][2]float64, 0, len(z.Outline))
+	for _, p := range z.Outline {
+		u, v := MapProjection(m, p.X, p.Z)
+		poly = append(poly, [2]float64{roundTo(u, 4), roundTo(v, 4)})
+	}
+	cu, cv := MapProjection(m, z.Position.X, z.Position.Z)
+	if !InsideBase(cu, cv) {
+		return TaskZoneOut{}, false
+	}
+	return TaskZoneOut{
+		Map:    key,
+		Image:  PickFloorImageAt(m, z.Position.Y, z.Position.X, z.Position.Z),
+		Floor:  PickFloorKeyAt(m, z.Position.Y, z.Position.X, z.Position.Z),
+		Poly:   poly,
+		C:      [2]float64{roundTo(cu, 4), roundTo(cv, 4)},
+		Top:    z.Top,
+		Bottom: z.Bottom,
+	}, true
+}
+
 // roundTo 按十进制四舍六入五取偶（和 Python 的 round 一致），
 // 直接乘 10^n 再取整会受浮点误差影响，末尾 1 位会和旧数据对不上。
 func roundTo(v float64, digits int) float64 {
@@ -1030,70 +1145,16 @@ func Run(dir string) error {
 			continue
 		}
 		infos[key] = mapInfo{Duration: src.RaidDuration, Players: src.Players, Enemies: len(src.Enemies)}
-		for _, l := range src.Locks {
-			if l.LockType != "door" || l.Key == "" {
-				continue
-			}
-			u, v := MapProjection(m, l.Position.X, l.Position.Z)
-			if !InsideBase(u, v) {
-				continue
-			}
-			doors[key] = append(doors[key], doorPoint{N: keyName(l.Key), U: roundTo(u, 4), V: roundTo(v, 4), F: PickFloorKey(m, l.Position.Y)})
-		}
-		for _, c := range src.LootContainers {
-			u, v := MapProjection(m, c.Position.X, c.Position.Z)
-			if !InsideBase(u, v) {
-				continue
-			}
-			if c.LootContainer == containerBarrel || c.LootContainer == containerBox {
-				name := "埋藏桶"
-				if c.LootContainer == containerBox {
-					name = "草盖埋藏点"
-				}
-				caches[key] = append(caches[key], doorPoint{N: name, U: roundTo(u, 4), V: roundTo(v, 4), F: PickFloorKey(m, c.Position.Y)})
-			}
-			loot[key] = append(loot[key], lootPoint{U: roundTo(u, 3), V: roundTo(v, 3), F: PickFloorKey(m, c.Position.Y)})
-		}
-		for _, s := range src.Spawns {
-			u, v := MapProjection(m, s.Position.X, s.Position.Z)
-			if !InsideBase(u, v) {
-				continue
-			}
-			kind := "bot"
-			if hasString(s.Categories, "boss") {
-				kind = "boss"
-			} else if hasString(s.Sides, "pmc") || hasString(s.Categories, "botpmc") {
-				kind = "pmc"
-			} else if hasString(s.Sides, "scav") {
-				kind = "scav"
-			}
-			spawns[key] = append(spawns[key], spawnPoint{U: roundTo(u, 4), V: roundTo(v, 4), F: PickFloorKey(m, s.Position.Y), T: kind})
-		}
-		for _, sw := range src.Switches {
-			u, v := MapProjection(m, sw.Position.X, sw.Position.Z)
-			if !InsideBase(u, v) {
-				continue
-			}
-			name := sw.SwitchType
-			if name == "" {
-				name = "开关"
-			}
-			switches[key] = append(switches[key], namedPoint{U: roundTo(u, 4), V: roundTo(v, 4), F: PickFloorKey(m, sw.Position.Y), N: name})
-		}
-		for _, tr := range src.Transits {
-			u, v := MapProjection(m, tr.Position.X, tr.Position.Z)
-			if !InsideBase(u, v) {
-				continue
-			}
-			transits[key] = append(transits[key], namedPoint{U: roundTo(u, 4), V: roundTo(v, 4), F: PickFloorKey(m, tr.Position.Y), N: "转移点"})
-		}
-		for _, w := range src.StationaryWeapons {
-			u, v := MapProjection(m, w.Position.X, w.Position.Z)
-			if !InsideBase(u, v) {
-				continue
-			}
-			weapons[key] = append(weapons[key], namedPoint{U: roundTo(u, 4), V: roundTo(v, 4), F: PickFloorKey(m, w.Position.Y), N: "固定武器"})
-		}
+		// 七个点图层统一由 buildPointLayers 生成（F 字段走三维判层）。
+		// 空切片不用自己滤：marshalByKey 只输出 len>0 的键，与旧版落盘结果逐字一致。
+		pts := buildPointLayers(m, src, keyName)
+		doors[key] = pts.Doors
+		caches[key] = pts.Caches
+		loot[key] = pts.Loot
+		spawns[key] = pts.Spawns
+		switches[key] = pts.Switches
+		transits[key] = pts.Transits
+		weapons[key] = pts.Weapons
 
 		counts := map[string]int{}
 		var order []string
@@ -1194,17 +1255,11 @@ func Run(dir string) error {
 				if len(z.Outline) < 3 {
 					continue
 				}
-				poly := make([][2]float64, 0, len(z.Outline))
-				for _, p := range z.Outline {
-					u, v := MapProjection(m, p.X, p.Z)
-					poly = append(poly, [2]float64{roundTo(u, 4), roundTo(v, 4)})
-				}
-				cu, cv := MapProjection(m, z.Position.X, z.Position.Z)
-				if !InsideBase(cu, cv) {
+				zone, ok := buildTaskZone(m, key, z)
+				if !ok {
 					continue
 				}
-				image := PickFloorImage(m, z.Position.Y)
-				zones = append(zones, TaskZoneOut{Map: key, Image: image, Floor: PickFloorKey(m, z.Position.Y), Poly: poly, C: [2]float64{roundTo(cu, 4), roundTo(cv, 4)}, Top: z.Top, Bottom: z.Bottom})
+				zones = append(zones, zone)
 				mapSet[key] = true
 			}
 			desc := tasksZh.Data[o.ID]
