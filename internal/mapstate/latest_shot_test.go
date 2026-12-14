@@ -299,6 +299,7 @@ func TestLatestWithTimeSnapshotWindow(t *testing.T) {
 	latestShotCache.Lock()
 	latestShotCache.entry.built = time.Now().Add(-2 * latestShotCacheTTL)
 	latestShotCache.Unlock()
+	DefaultShotIndex.Invalidate(dir)
 
 	pos3, at3, err := LatestWithTime(dir, m, since)
 	if err != nil || pos3 == nil {

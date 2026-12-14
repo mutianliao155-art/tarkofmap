@@ -1,0 +1,5 @@
+2026-12-14 10:00:00.100|1.3.5.1.48982|Info|output|application|PrepareSelectedProfileLocally ProfileId:000000000000000000000001 AccountId:1000001
+2026-12-14 10:08:20.250|1.3.5.1.48982|Info|output|push-notifications|Got notification | ChatMessageReceived
+2026-12-14 10:08:20.251|1.3.5.1.48982|Info|output|{"type":12,"text":"quest started","params":{"templateId":"aaaaaaaaaaaaaaaaaaaa0001 successMessageText 999999999999999999999999 0","items":[]}}
+2026-12-14 10:12:30.400|1.3.5.1.48982|Info|output|push-notifications|Got notification | ChatMessageReceived
+2026-12-14 10:12:30.401|1.3.5.1.48982|Info|output|{"type":10,"text":"quest started","params":{"templateId":"cccccccccccccccccccc0003 description 999999999999999999999999 0"}}
