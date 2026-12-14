@@ -2,7 +2,7 @@
 
 > 这份是**入口文件**：读完你就能跑起来、知道东西在哪、知道哪些地方一碰就坏。
 > 深一点的规则在 `AGENTS.md`（每轮自动加载），历史根因在 `docs/history/`。
-> 事实基线：**2026-12-14 19:14** 出包实测（`.\.build\go\bin\go.exe vet ./...` 无输出、`go test -count=1 ./...` 14 个包全 `ok`、`python tools/contract_check.py` 23 项全 PASS、exe FileVersion 1.3.14、产物 24,450,560 字节、pid 275688、`/app-version` = `{"build":"2026-12-14T19:14","line":"v1.3.14 (2026-12-14T19:14)","name":"塔科夫本地地图","version":"1.3.14"}`）。**当前已出包版本 v1.3.14** —— 本文件写的版本号以已部署的 exe 为准。
+> 事实基线：**2026-12-14 21:49** 出包实测（`.\.build\go\bin\go.exe vet ./...` 无输出、`go test -count=1 ./...` 14 个包全 `ok`、`python tools/contract_check.py` 23 项全 PASS、exe FileVersion 1.3.15、产物 24,596,992 字节、pid 288796、`/app-version` = `{"build":"2026-12-14T21:49","line":"v1.3.15 (2026-12-14T21:49)","name":"塔科夫本地地图","version":"1.3.15"}`）。**当前已出包版本 v1.3.15** —— 本文件写的版本号以已部署的 exe 为准。
 
 ---
 
@@ -119,12 +119,14 @@ internal/
 `floor_sync_test.go`（前端 `../../web/app.js`）、`routes_contract_test.go`、
 `routes_phone_cache_test.go`、`routes_task_etag_test.go`、`security_p2_test.go`。
 
-**端点总数 51 个**（40 个无方法限定 + 11 个 `"POST /xxx"` 方法限定；另 `routes_items.go` 的
-`serveImageDir` 用变量前缀注册了 `/item-icons/`、`/guide-images/` 两个静态目录，算上它们 53）。
+**端点总数 54 个**（41 个无方法限定 + 11 个 `"POST /xxx"` + 2 个 `"GET /xxx"` 方法限定；另 `routes_items.go` 的
+`serveImageDir` 用变量前缀注册了 `/item-icons/`、`/guide-images/` 两个静态目录，算上它们 56）。
+v1.3.14 → v1.3.15 新增 3 条，全是只读或桌面独有：`GET /diagnose`（桌面/回环才能访问）、
+`GET /data-sources`（同上）、`GET /phone/map`（手机局域网白名单内的纯只读地图）。
 路径、方法门禁、状态码、ETag/304、no-store、JSON 字段名与前端契约与拆分前**逐字一致**。核对命令：
 
 ```powershell
-Select-String -Path main.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
+Select-String -Path *.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
   ForEach-Object { $_.Matches } | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
 ```
 
@@ -284,20 +286,20 @@ Select-String -Path main.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*
 
 ---
 
-## 七、当前状态（2026-12-14 实测）
+## 七、当前状态（2026-12-14 21:49 实测）
 
 ### 事实
 
 | 项 | 值 |
 | --- | --- |
-| 版本 | **v1.3.14**（`version.go` 的 `appVersion`，`versioninfo.json`，exe 属性三处一致） |
-| exe | `TarkovLocalMap.exe` 23.32 MB（24,450,560 字节），mtime 2026-12-14 19:14:09，构建戳 `2026-12-14T19:14` |
-| 单测 | `.\.build\go\bin\go.exe vet ./...` 无输出 exit 0；`go test -count=1 ./...` → 14 个包全 `ok`（58 个测试文件 / 374 个 `func Test*` + 5 个 `TestMain`，路由契约集中在 `internal/server`） |
-| 端点 | 51 个唯一路径（40 全方法 + 11 个 `POST /x` 限定）+ 2 个外部图片目录（`/item-icons/`、`/guide-images/`） |
+| 版本 | **v1.3.15**（`version.go` 的 `appVersion`，`versioninfo.json`，exe 属性三处一致） |
+| exe | `TarkovLocalMap.exe` 23.46 MB（24,596,992 字节），mtime 2026-12-14 21:49:41，构建戳 `2026-12-14T21:49` |
+| 单测 | `.\.build\go\bin\go.exe vet ./...` 无输出 exit 0；`go test -count=1 ./...` → 14 个包全 `ok`（63 个测试文件 / 400 个 `func Test*` + 5 个 `TestMain`，`-v` 明细 394 PASS + 6 SKIP + 0 FAIL，6 条 SKIP 全是要真实样本的实拍用例） |
+| 端点 | 54 个唯一路径（41 全方法 + 11 个 `POST /x` + 2 个 `GET /x` 限定）+ 2 个外部图片目录（`/item-icons/`、`/guide-images/`）；本版新增 `GET /diagnose`、`GET /data-sources`、`GET /phone/map` |
 | 数据规模 | `maps.json` 30 条（15 张图 × 昼夜/活动别名）、`maps/` 35 个文件（15 svg + 20 张楼层 png）、攻略图 2084、物品图标 4992、语音 296 段 ogg（+`pack.json`）、点位 682（`task-points.json` 14 张图 / 246 个任务） |
 | 任务库 | `tasks.json` **502 条任务**；`yx-tasks.json` 1.3 MB（任务树 848 卡）；`items.json` **4993 件物品** / 4.29 MB |
-| 工作区体积 | **1.56 GB**（1560.49 MB），其中 `.build` 1212.15 MB（`.build\gocache` **839.65 MB**） |
-| 进程 | v1.3.14 已出包部署（exe mtime 2026-12-14 19:14:09）。**本单只做出包与文档归档**；进程是否在跑请在出包单确认（`127.0.0.1:8787` + `/app-version`，本次出包实测构建 pid 275688、重启复测 pid 274960，均回 `v1.3.14 (2026-12-14T19:14)`） |
+| 工作区体积 | **8196.59 MB**（约 8.0 GB），其中 `.build` 7670.49 MB（`.build\gocache` **7243.64 MB**） |
+| 进程 | v1.3.15 已出包部署（exe mtime 2026-12-14 21:49:41）。**本单只做出包与文档归档**；进程是否在跑请在出包单确认（`127.0.0.1:8787` + `/app-version`，本次出包实测构建 pid 288796、重启复测 pid 80332，均回 `v1.3.15 (2026-12-14T21:49)`） |
 
 ### 仓库状态：**已提交（2026-12-09），历史断层仍在，但已按「一版一提交」走**
 
@@ -316,7 +318,7 @@ Select-String -Path main.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*
 
 | 项 | 说明 | 建议动作 |
 | --- | --- | --- |
-| `.build\gocache` 定期清理 | 当前 839.65 MB（2026-12-09 23:18 实测），持续构建还会涨 | 长到 GB 级时按 `AGENTS.md` §目录约定的命令清（`GOCACHE`/`GOROOT` **必须是 Windows 路径**，MSYS 的 `/c/...` 会报 `cannot find GOROOT`） |
+| `.build\gocache` 定期清理 | 当前 **7243.64 MB**（2026-12-14 21:49 实测，已到 GB 级），持续构建还会涨 | 按 `AGENTS.md` §目录约定的命令清（`GOCACHE`/`GOROOT` **必须是 Windows 路径**，MSYS 的 `/c/...` 会报 `cannot find GOROOT`） |
 | `app.log` 232 KB 持续增长 | 每分钟 `alive` + `task sync` 心跳 | 已有轮转逻辑，不用管 |
 | 模块化的"层"只写了 L0~L4 的分级 | 各子包的包内 `import` 没有机械门禁（靠 review 与分单约束），`internal/server` 也不禁止反向去调更低的层 | 要做自动化就在 CI 里加一条 import 方向检查；短期仍按本文章程表 review |
 
@@ -325,7 +327,7 @@ Select-String -Path main.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*
 | 想看什么 | 去哪 |
 | --- | --- |
 | 当前有效规则（每轮自动加载） | `AGENTS.md`（约 32 KB，顶部有目录表） |
-| 一版改了什么 | `CHANGELOG.md`（索引，覆盖 v1.0.0→v1.3.14）→ `docs/releases/v1.x/v*.md`（60 个） |
+| 一版改了什么 | `CHANGELOG.md`（索引，覆盖 v1.0.0→v1.3.15）→ `docs/releases/v1.x/v*.md`（61 个） |
 | 前端契约怎么快速核对 | `tools/contract_check.py`（`python tools/contract_check.py`，全 PASS 退出 0） |
 | **git 历史为什么是断的** | `docs/git-历史断层.md`（v1.1.0→v1.2.84 无提交、无源码快照、补不出来；一版一提交的规矩） |
 | 为什么这样改（根因/踩坑） | `docs/history/` 下：`history-tasks.md`(58K)、`questlog-history.md`(14K)、`history-mini-window.md`(22K)、`history-phone-panel.md`(32K)、`history-items.md`、`history-maps-official.md`、`voice-nav-history.md`、`v1.1.54-61-mini-history.md` |
