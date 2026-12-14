@@ -290,25 +290,33 @@ func SaveShotCleanConfig(cfg ShotCleanConfig) error {
 }
 
 // ListShotFiles 列出目录里的 PNG（按「旧 → 新」排好），复用 mapstate.ShotFile。
+//
+// 目录枚举与逐张 stat 全交给 mapstate 的共享索引（清单 30）：定位扫描、跟随循环、
+// 清理统计三处共用同一份缓存，3000+ 张的目录不再被反复 ReadDir + Info。
+// 这里只对索引给的副本做排序 —— 副本可以随便改，索引内部的切片不会被碰到。
 func ListShotFiles(dir string) ([]mapstate.ShotFile, error) {
-	entries, err := os.ReadDir(dir)
+	files, err := mapstate.DefaultShotIndex.ListShotFiles(dir)
 	if err != nil {
 		return nil, err
-	}
-	files := make([]mapstate.ShotFile, 0, len(entries))
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".png") {
-			continue
-		}
-		info, err := e.Info()
-		if err != nil {
-			continue
-		}
-		files = append(files, mapstate.ShotFile{Name: e.Name(), Mod: info.ModTime(), Size: info.Size()})
 	}
 	sortShots(files)
 	return files, nil
 }
+
+// ListShotFilesFresh 与 ListShotFiles 一样，但本次一定重新枚举目录。
+//
+// 给「不能让缓存挡住刚落盘的新截图」的采样点用（自动截图跟随循环）。
+func ListShotFilesFresh(dir string) ([]mapstate.ShotFile, error) {
+	files, err := mapstate.DefaultShotIndex.ListShotFilesFresh(dir)
+	if err != nil {
+		return nil, err
+	}
+	sortShots(files)
+	return files, nil
+}
+
+// InvalidateShotIndex 让共享索引下次重新枚举目录（截图目录内有文件进出后调用）。
+func InvalidateShotIndex(dir string) { mapstate.InvalidateShotIndex(dir) }
 
 // ShotTrashDir 返回截图目录里的可恢复暂存区路径（dir\.tarkovmap-trash）。
 //
@@ -413,6 +421,11 @@ func RestoreStagedShots(dir string, names []string) (int, error) {
 			continue // 单张失败不拖累其余，最后只回传成功张数
 		}
 		restored++
+	}
+	if restored > 0 {
+		// 两个目录都变了：截图目录多了文件、暂存区少了文件，共享索引两边都要作废。
+		InvalidateShotIndex(dir)
+		InvalidateShotIndex(trash)
 	}
 	return restored, nil
 }
@@ -646,6 +659,12 @@ func RunShotClean(dir string, force bool) (deleted int, freed int64, err error) 
 	shotClean.Lock()
 	shotClean.LastStaged = staged
 	shotClean.Unlock()
+	if staged > 0 {
+		// 目录里的文件刚被挪走：共享索引必须立刻作废，否则定位 / 跟随 / 计数在
+		// 下一次轻量检测之前还会把这些已经不存在的文件当成截图（选图会选中空路径）。
+		InvalidateShotIndex(dir)
+		InvalidateShotIndex(ShotTrashDir(dir))
+	}
 	if len(blocked) > 0 {
 		paths := make([]string, 0, len(blocked))
 		var sum int64

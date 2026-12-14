@@ -39,7 +39,9 @@ func loadPhoneItems() *catalog.ItemIndex {
 	return catalog.LoadItems(defaultAssetStore, exeFolder)
 }
 
-const defaultFolder = `D:\TarkovScreenshots`
+// 截图目录不再写死（清单 05）：解析顺序是「命令行位置参数 > 程序目录下的
+// screenshots-folder.txt > 自动探测系统实际文档目录（含重定向）下的
+// `Escape from Tarkov\Screenshots`」，实现与单测都在 internal/mapstate/shotfolder*.go。
 
 // init 集中完成全部 13 个 internal/* 子包的启动装配（T12 方案 A 收官：原来散在
 // 12 个 *_bridge.go 里的注入与钩子绑定全部收编到这里）。
@@ -179,7 +181,6 @@ func main() {
 		}
 		positional = append(positional, arg)
 	}
-	folder := defaultFolder
 	// os.Executable() 只调一次：以前这里调一次、下面 exeFolder 又调一次，而且两次都
 	// `err == nil` / `err = _` 地把错误吞掉。拿不到自身路径时 exeFolder 会退化成 "."
 	// （进程当前工作目录），于是所有「磁盘优先、embed 兜底」的覆盖层 JSON 全都落空、
@@ -188,15 +189,14 @@ func main() {
 	if err != nil {
 		winos.Fatal(err)
 	}
-	config := filepath.Join(filepath.Dir(exePath), "screenshots-folder.txt")
-	if data, err := os.ReadFile(config); err == nil {
-		folder = strings.TrimSpace(strings.TrimPrefix(string(data), "\uFEFF"))
-	} else if !os.IsNotExist(err) {
+	// 截图目录解析（清单 05）：命令行 > screenshots-folder.txt > 自动探测系统文档目录。
+	// 读配置文件的错误语义与改造前完全一致：读不了（不是「文件不存在」）就拒绝启动，
+	// 空配置仍然按「截图目录为空」拒绝启动，绝不悄悄换一个目录。
+	resolved, err := mapstate.ResolveScreenshotsFolder(filepath.Dir(exePath), positional)
+	if err != nil {
 		winos.Fatal(err)
 	}
-	if len(positional) > 0 {
-		folder = positional[0]
-	}
+	folder := resolved.Path
 	if folder == "" {
 		winos.Fatal("Screenshot folder is empty.")
 	}
@@ -206,8 +206,9 @@ func main() {
 	}
 	url := "http://" + listener.Addr().String() + "/"
 	// windowsgui 子系统没有控制台，写 stdout 等于丢进黑洞；启动信息一律进 app.log。
+	// 截图目录连**来源**一起记：出问题时一眼看出这个路径是参数给的、配置给的还是探测的。
 	fsutil.LogEvent("ready url=%s", url)
-	fsutil.LogEvent("screenshots %s", folder)
+	fsutil.LogEvent("screenshots %s (来源：%s)", folder, resolved.Source)
 	exeFolder = filepath.Dir(exePath)
 	fsutil.WriteURLFile(exeFolder, url)
 	fsutil.LogEvent("listening %s", url)
@@ -217,6 +218,9 @@ func main() {
 	}
 	fsutil.LogEvent("logs %s", logs)
 	automation.StartAutoShot(folder, logs)
+	// 共享截图目录索引的后台清理：访问过的目录记录 10 分钟没被查询就丢掉，
+	// 免得换目录（改配置 / 换机器）之后旧目录的元数据一直挂在内存里。
+	mapstate.DefaultShotIndex.StartShotIndexReaper(10 * time.Minute)
 	// 任务日志同步：把上一局/本局已经交完的任务先读一遍缓存起来，
 	// 网页第一次轮询只处理「之后新发生的」，不会把旧事件重新报一遍。
 	go quest.QuestStartupScan(logs)

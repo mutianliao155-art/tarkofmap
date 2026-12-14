@@ -146,7 +146,7 @@ func LatestShotCached(folder string, m Map, since time.Time) (*Position, time.Ti
 
 // ScanLatestShot 扫目录找「since 之后最新的一张带坐标截图」。
 //
-// 快路径：os.ReadDir 按文件名排序，截图文件名（`2026-12-05[17-08]_x,y,z_...png`）
+// 快路径：目录按文件名排序，截图文件名（`2026-12-05[17-08]_x,y,z_...png`）
 // 里只有前 17 个字符（`2006-01-02[15-04]`）是时间，精确到分钟；同一分钟之内紧接着
 // 就是坐标字段。所以「文件名顺序 == 落盘顺序」只在跨分钟时成立：同一分钟里 X 递减
 // （或负坐标）时，更晚拍的新图在字典序上反而排在前面。曾经这里「只倒着看末尾 12 张」，
@@ -159,25 +159,30 @@ func LatestShotCached(folder string, m Map, since time.Time) (*Position, time.Ti
 //     别的分钟的分组在字典序上可能更晚拍吗？不会：文件名前 17 个字符就是分钟。
 //  3. 按 mtime 最新（同一时刻比文件名）选，且必须不早于 since。
 //
-// 一张带坐标的都找不到（目录里混着别的 PNG、或者有人手改过文件名）就整段回退到全量扫描，
-// 保证「遍历所有 PNG 取 mtime 最新」的原语义不丢。
+// 文件清单来自共享索引（shotindex.go）：3000+ 张截图的目录不再每轮全量 stat，
+// 但**判据与 ScanLatestShotAll 一个字都没变** —— 索引只是替我们省掉重复的
+// ReadDir / Info，选图仍由下面这段完全相同的水位比较决定。
 func ScanLatestShot(folder string, m Map, since time.Time) (*Position, time.Time, error) {
-	entries, err := os.ReadDir(folder)
+	return scanLatestShotWith(DefaultShotIndex, folder, m, since)
+}
+
+// scanLatestShotWith 是 ScanLatestShot 的实现体：索引可注入，单测才能用私有索引 +
+// 可控时钟验证「缓存感知延迟」与「与全量扫描一致」这两件事。
+func scanLatestShotWith(idx *ShotIndex, folder string, m Map, since time.Time) (*Position, time.Time, error) {
+	files, err := idx.listShots(folder)
 	if err != nil {
 		return nil, time.Time{}, err
 	}
+	// 索引给的是升序切片（与 os.ReadDir 同一顺序），这里倒着走与原实现一致。
 	var result *Position
 	var newest time.Time
 	anchorMinute, prevMinute := "", ""
 	sawCoords := false
-	for i := len(entries) - 1; i >= 0; i-- {
-		entry := entries[i]
-		if !shotEntry(entry) {
-			continue
-		}
-		name := entry.Name()
+	for i := len(files) - 1; i >= 0; i-- {
+		entry := files[i]
+		name := entry.Name
 		// 已经锁定分钟分组之后，别的分钟的分组既不可能是锚点分钟、也不可能更晚拍，
-		// 只做一次字符串前缀比较就跳过，不 parse、更不 stat。
+		// 只做一次字符串前缀比较就跳过，不 parse、更不比较 mtime。
 		if anchorMinute != "" && !ShotInMinuteGroup(name, anchorMinute, prevMinute) {
 			continue
 		}
@@ -190,12 +195,11 @@ func ScanLatestShot(folder string, m Map, since time.Time) (*Position, time.Time
 			prevMinute = ShotPrevMinuteKey(anchorMinute)
 		}
 		sawCoords = true
-		info, err := entry.Info()
-		if err != nil || info.ModTime().Before(since) {
+		if entry.Mod.Before(since) {
 			continue
 		}
-		if result == nil || info.ModTime().After(newest) || (info.ModTime().Equal(newest) && name > result.Name) {
-			result, newest = position, info.ModTime()
+		if result == nil || entry.Mod.After(newest) || (entry.Mod.Equal(newest) && name > result.Name) {
+			result, newest = position, entry.Mod
 		}
 	}
 	if result != nil {
@@ -208,24 +212,39 @@ func ScanLatestShot(folder string, m Map, since time.Time) (*Position, time.Time
 	}
 	// 快路径连一张带坐标的都没看到：目录里混着别的 PNG（`0成就.png`）、或者有人手改过文件名。
 	// 分不清是哪种，只能退回全量扫描，否则会静默少找一张。
-	return ScanLatestShotAll(entries, m, since)
+	return scanLatestShotFiles(files, m, since)
 }
 
 // ScanLatestShotAll 是原来的全量扫描，作为快路径的兜底，语义逐字节保持不变。
 func ScanLatestShotAll(entries []os.DirEntry, m Map, since time.Time) (*Position, time.Time, error) {
-	var result *Position
-	var newest time.Time
+	files := make([]ShotFile, 0, len(entries))
 	for _, entry := range entries {
 		if !shotEntry(entry) {
 			continue
 		}
-		position := ParsePosition(entry.Name(), m)
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		files = append(files, ShotFile{Name: entry.Name(), Mod: info.ModTime(), Size: info.Size()})
+	}
+	return scanLatestShotFiles(files, m, since)
+}
+
+// scanLatestShotFiles 是全量语义的实现：遍历所有带坐标的 PNG，按 mtime 最新选一张。
+//
+// 快路径（ScanLatestShot）与兜底（ScanLatestShotAll）共用这一份，所以「回退到全量扫描」
+// 与「直接调全量扫描」不可能给出不同答案。
+func scanLatestShotFiles(files []ShotFile, m Map, since time.Time) (*Position, time.Time, error) {
+	var result *Position
+	var newest time.Time
+	for _, entry := range files {
+		position := ParsePosition(entry.Name, m)
 		if position == nil {
 			continue
 		}
-		info, err := entry.Info()
-		if err == nil && !info.ModTime().Before(since) && (result == nil || info.ModTime().After(newest) || (info.ModTime().Equal(newest) && entry.Name() > result.Name)) {
-			result, newest = position, info.ModTime()
+		if !entry.Mod.Before(since) && (result == nil || entry.Mod.After(newest) || (entry.Mod.Equal(newest) && entry.Name > result.Name)) {
+			result, newest = position, entry.Mod
 		}
 	}
 	return result, newest, nil

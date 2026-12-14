@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"tarkovmap/internal/mapstate"
 )
 
 // withTempAppDir 把程序目录指到本次临时目录，用例结束后还原。
@@ -880,5 +882,151 @@ func TestListShotFilesSkipsTrash(t *testing.T) {
 	}
 	if got := ShotTrashDir(dir); got != filepath.Join(dir, shotTrashDirName) {
 		t.Fatalf("ShotTrashDir = %q，应为截图目录下的 %s", got, shotTrashDirName)
+	}
+}
+
+// ===== 清单 30：共享截图目录索引接入清理统计 =====
+
+// TestListShotFilesUsesSharedIndex 锁住「清理统计不再自己枚举目录」：
+// 同一个目录列举两次，共享索引的 os.ReadDir 只应该增加 1 次（第二次命中缓存），
+// 而旧实现是每次调用都 os.ReadDir + 逐张 Info。
+func TestListShotFilesUsesSharedIndex(t *testing.T) {
+	dir := t.TempDir()
+	base := time.Date(2026, 12, 11, 9, 0, 0, 0, time.UTC)
+	for i := 0; i < 40; i++ {
+		touchShot(t, dir, shotNameAt(base.Add(time.Duration(i)*time.Minute), "s"+itoa(i)),
+			base.Add(time.Duration(i)*time.Minute))
+	}
+
+	first, err := ListShotFiles(dir)
+	if err != nil {
+		t.Fatalf("ListShotFiles: %v", err)
+	}
+	if len(first) != 40 {
+		t.Fatalf("应有 40 张，实际 %d", len(first))
+	}
+	before := mapstate.ShotIndexStatsSnapshot()
+
+	// 立刻再列一次：目录没变，索引直接给缓存，不该再读目录。
+	second, err := ListShotFiles(dir)
+	if err != nil {
+		t.Fatalf("ListShotFiles（第二次）: %v", err)
+	}
+	after := mapstate.ShotIndexStatsSnapshot()
+	if grew := after.DirReads - before.DirReads; grew != 0 {
+		t.Fatalf("目录没变化时第二次列举不该再读目录，实际读了 %d 次", grew)
+	}
+	if len(second) != len(first) {
+		t.Fatalf("两次列举结果不一致：%d vs %d", len(first), len(second))
+	}
+
+	// 排序仍是「旧 → 新」：第一条必须是最早那张。
+	if second[0].Name != first[0].Name || !second[0].Mod.Equal(first[0].Mod) {
+		t.Fatalf("排序结果不稳定：%v vs %v", second[0], first[0])
+	}
+}
+
+// TestRunShotCleanInvalidatesIndex 锁住「挪走文件后主动失效」：
+// 清理把几张图挪进暂存区之后，跟着 Index 的定位 / 计数不能还看得见它们。
+func TestRunShotCleanInvalidatesIndex(t *testing.T) {
+	dir := t.TempDir()
+	resetShotMarksForClean(t)
+	resetShotCleanForTest(t)
+
+	if err := SaveShotCleanConfig(ShotCleanConfig{Enabled: true, Keep: 20}); err != nil {
+		t.Fatalf("SaveShotCleanConfig: %v", err)
+	}
+	base := time.Now().Add(-3 * time.Hour).Truncate(time.Minute)
+	for i := 0; i < 25; i++ {
+		when := base.Add(time.Duration(i) * time.Minute)
+		name := shotNameAt(when, "auto"+itoa(i))
+		touchShot(t, dir, name, when)
+		MarkAutoShotFile(name)
+	}
+	// 先列一次，把索引填满（否则「失效了吗」根本测不出来）。
+	if files, err := ListShotFiles(dir); err != nil || len(files) != 25 {
+		t.Fatalf("前置条件：应先看到 25 张，实际 %d / %v", len(files), err)
+	}
+
+	if _, _, err := RunShotClean(dir, false); err != nil {
+		t.Fatalf("RunShotClean: %v", err)
+	}
+	if staged := stagedNames(t, dir); len(staged) != 5 {
+		t.Fatalf("暂存区应有 5 张，实际 %d：%v", len(staged), staged)
+	}
+
+	left, err := ListShotFiles(dir)
+	if err != nil {
+		t.Fatalf("ListShotFiles: %v", err)
+	}
+	if len(left) != 20 {
+		t.Fatalf("挪走 5 张后应只剩 20 张，实际 %d（索引没失效）", len(left))
+	}
+	for _, f := range left {
+		if _, err := os.Stat(filepath.Join(dir, f.Name)); err != nil {
+			t.Fatalf("索引里还留着已经不存在的文件 %q：%v", f.Name, err)
+		}
+	}
+}
+
+// TestRestoreStagedShotsInvalidatesIndex 锁住恢复方向的失效：
+// 文件搬回截图目录之后，索引必须马上看得见它们（否则定位/计数会漏掉刚恢复的图）。
+func TestRestoreStagedShotsInvalidatesIndex(t *testing.T) {
+	dir := t.TempDir()
+	trash := ShotTrashDir(dir)
+	if err := os.MkdirAll(trash, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	// 先列一次目录（此时为空），让索引里有一份「空清单」。
+	if files, err := ListShotFiles(dir); err != nil || len(files) != 0 {
+		t.Fatalf("前置条件：空目录应列成 0 张，实际 %d / %v", len(files), err)
+	}
+	for i := 0; i < 3; i++ {
+		name := shotNameAt(time.Date(2026, 12, 12, 10, i, 0, 0, time.UTC), "back"+itoa(i))
+		if err := os.WriteFile(filepath.Join(trash, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	n, err := RestoreStagedShots(dir, nil)
+	if err != nil {
+		t.Fatalf("RestoreStagedShots: %v", err)
+	}
+	if n != 3 {
+		t.Fatalf("应恢复 3 张，实际 %d", n)
+	}
+	files, err := ListShotFiles(dir)
+	if err != nil {
+		t.Fatalf("ListShotFiles: %v", err)
+	}
+	if len(files) != 3 {
+		t.Fatalf("恢复后索引应立刻看到 3 张，实际 %d（索引没失效）", len(files))
+	}
+}
+
+// TestListShotFilesFreshSeesNewFile 锁住跟随模式用的 Fresh 语义：
+// 新图落盘后立刻可见，且**不依赖目录时间戳**（本机实测删/改名有 40% 不动目录 mtime，
+// 新增同样不能只靠它）—— 所以这里同时断言 Fresh 确实重新读了一次目录。
+func TestListShotFilesFreshSeesNewFile(t *testing.T) {
+	dir := t.TempDir()
+	base := time.Date(2026, 12, 13, 8, 0, 0, 0, time.UTC)
+	touchShot(t, dir, shotNameAt(base, "a"), base)
+	if files, err := ListShotFiles(dir); err != nil || len(files) != 1 {
+		t.Fatalf("前置条件：应先看到 1 张，实际 %d / %v", len(files), err)
+	}
+	before := mapstate.ShotIndexStatsSnapshot()
+
+	newest := shotNameAt(base.Add(time.Minute), "b")
+	touchShot(t, dir, newest, base.Add(time.Minute))
+	files, err := ListShotFilesFresh(dir)
+	if err != nil {
+		t.Fatalf("ListShotFilesFresh: %v", err)
+	}
+	if len(files) != 2 || files[len(files)-1].Name != newest {
+		t.Fatalf("Fresh 应立刻看到刚落盘的 %q，实际 %v", newest, files)
+	}
+	after := mapstate.ShotIndexStatsSnapshot()
+	if grew := after.DirReads - before.DirReads; grew < 1 {
+		t.Fatalf("Fresh 必须重新读一次目录（否则跟随模式可能漏看新图），实际读了 %d 次", grew)
 	}
 }

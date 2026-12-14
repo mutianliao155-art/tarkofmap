@@ -538,7 +538,13 @@ func StartAutoShot(folder, logs string) {
 			if followMode {
 				// 跟随模式：等玩家自己截一张（带坐标），之后按间隔接管；
 				// 连续三张没有坐标（已经回藏身处/菜单）就停。
-				files, err := ListShotFiles(shotFolder)
+				//
+				// 这里必须走 ListShotFilesFresh（每次真的重新枚举目录）：跟随模式 500ms
+				// 一拍，判的就是「有没有刚落盘的新图」。共享索引的「目录 mtime 没变就不读」
+				// 这条捷径在某些文件系统上会看不到刚写进来的文件，一旦漏看，玩家的手动
+				// 截图就不算数、接管要晚一拍甚至一直不接管。Fresh 只跳过那条捷径，
+				// 已知条目的元数据仍然复用，所以它不会退化成逐张 stat。
+				files, err := ListShotFilesFresh(shotFolder)
 				if err != nil {
 					continue
 				}
