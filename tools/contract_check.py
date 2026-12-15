@@ -75,7 +75,8 @@ def css_rules(css, sel):
 def main():
     # Batch 4.4b: front-end split into 4 in-order scripts; checks read the
     # concatenated load-order view so every assertion stays byte-exact.
-    JS_PARTS = ["app-state.js", "app.js", "app-route.js", "app-mini.js", "app-panels.js"]
+    JS_PARTS = ["app-state.js", "app.js", "app-tasks.js", "app-overlay.js",
+                "app-route.js", "app-mini.js", "app-panels.js"]
     js = "".join((WEB / f).read_text(encoding="utf-8") for f in JS_PARTS)
     css = (WEB / "app.css").read_text(encoding="utf-8")
     phone = (WEB / "phone.html").read_text(encoding="utf-8")
@@ -89,8 +90,9 @@ def main():
     for attrs in script_tags:
         m_src = re.search(r'\bsrc\s*=\s*["\']([^"\']+)["\']', attrs, flags=re.I)
         script_srcs.append(m_src.group(1) if m_src else "")
-    expected_scripts = ["qr.js", "ui-shell.js", "app-state.js", "app.js", "app-route.js",
-                        "app-mini.js", "app-panels.js", "items-ui.js", "task-tree.js"]
+    expected_scripts = ["qr.js", "ui-shell.js", "app-state.js", "app.js", "app-tasks.js",
+                        "app-overlay.js", "app-route.js", "app-mini.js", "app-panels.js",
+                        "items-ui.js", "task-tree.js"]
     check("index.html 脚本加载顺序严格符合三层约定",
           script_srcs == expected_scripts, "实际=" + repr(script_srcs))
     check("index.html 脚本均无 async / defer",

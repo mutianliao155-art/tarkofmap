@@ -90,7 +90,7 @@ v1.0.4 修掉的三条**静默丢行**：
 3. `bestNameIn` 同距时先到先得，无编号短名字抢走带编号的行 → 改成同距挑**更长**的名字。
 
 `tasksync.go`：`pickTaskIDs` 只返回 **1 个** id（active 优先 → 未完成里等级最低 → 否则最低），杜绝「新起点」25/30/35/40 四段同时挂进行中。
-`web/app.js`：`pickTaskByName` 同规则；`pruneMissingTasks` 在本轮 `page>=3 && matches>=8` 时才把没再出现的取消勾选（防掉页误删）。
+`web/app-tasks.js`：`pickTaskByName` 同规则；`pruneMissingTasks` 在本轮 `page>=3 && matches>=8` 时才把没再出现的取消勾选（防掉页误删）。
 `taskscan_all.go`：每页滚 5 格；连续两页名字集合不变 → `finish("翻页没反应：把鼠标停到游戏里任务列表那一列上再点「全扫」")`。
 
 ## 验证手段
@@ -109,7 +109,7 @@ v1.0.4 修掉的三条**静默丢行**：
   未设 `TARKOV_PHONE_SHOT` 就 `t.Skip`（不再自动回落截图目录）；跑起来时先断「连续两遍行数/件数/名字序列一致」，
   再断命中件数 > 0，基线图另断 98/23。
 - **前端契约静态检查**：`python tools/contract_check.py`（全 PASS 退出 0，不用起 exe）。
-  它按 `web/app-state.js → web/app.js → web/app-route.js → web/app-mini.js → web/app-panels.js` 的加载顺序拼成一份再断言：
+  它按 `web/app-state.js → web/app.js → web/app-tasks.js → web/app-overlay.js → web/app-route.js → web/app-mini.js → web/app-panels.js` 的加载顺序拼成一份再断言：
   `mergeNearSteps` 三处调用、`layoutPlaceLabel`/`centerViewOn` 各自唯一、`revealTaskCard` 不挂
   `pointerdown`、`/tasks-selected` 同时发 ids+done、`EXIT_SHORT_NAMES`、`.qpin/.exit/.kdoor` 的
   `scale(var(--inv,1))`、面板不自己滚、`web/phone.html` 只走 `__back()`，以及脚本加载顺序与
@@ -119,15 +119,19 @@ v1.0.4 修掉的三条**静默丢行**：
 
 - `web/index.html` 的 `<script src>` 按三层顺序加载，且一律不写 `async` / `defer`：
   1. 基础壳层：`qr.js` → `ui-shell.js` → `app-state.js`
-  2. 核心主流程：`app.js` → `app-route.js` → `app-mini.js` → `app-panels.js`
+  2. 核心主流程：`app.js` → `app-tasks.js` → `app-overlay.js` → `app-route.js` → `app-mini.js` → `app-panels.js`
   3. 独立弹窗：`items-ui.js` → `task-tree.js`
+- `web/app-tasks.js` 承载任务面板/集合/同步、任务总览与剧情章节、任务扫描与日志同步；
+  `web/app-overlay.js` 承载测距、指引线、本局轨迹与最近撤离点域。二者都只保留全局函数名与变量绑定，
+  供 `app.js` / `app-route.js` / `app-panels.js` / `task-tree.js` 调用。
 - `web/app-state.js` 定义受控分域状态容器 `window.TarkovState`，固定六个分域：
   `map`（地图/视口）、`position`（位置与截图时间）、`layers`（图层与点位数据）、
   `tasks`（任务/剧情进度与同步状态）、`route`（路线）、`mini`（小地图模式与跟随）。
   只通过 `TarkovState.patch(domain, partial)` 合并更新、`TarkovState.snapshot()` 取浅拷贝快照；
   `web/app.js` 的 `syncTarkovState()` 把全局变量引用同步进去。
-- 新增前端脚本必须同时登记 `web/index.html` 对应层与 `tools/contract_check.py` 的 `JS_PARTS`
-  （加载顺序列表），否则契约检查会失败。
+- 新增前端脚本必须同时登记 `web/index.html` 对应层与 `tools/contract_check.py` 的
+  `expected_scripts` / `JS_PARTS`（加载顺序列表，`app-state.js` 始终排在 `JS_PARTS` 最前），
+  否则契约检查会失败。
 
 ## 任务点位渲染契约（v1.2.43 起）
 
