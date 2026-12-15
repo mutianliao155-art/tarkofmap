@@ -109,7 +109,7 @@ v1.0.4 修掉的三条**静默丢行**：
   未设 `TARKOV_PHONE_SHOT` 就 `t.Skip`（不再自动回落截图目录）；跑起来时先断「连续两遍行数/件数/名字序列一致」，
   再断命中件数 > 0，基线图另断 98/23。
 - **前端契约静态检查**：`python tools/contract_check.py`（全 PASS 退出 0，不用起 exe）。
-  它按 `web/app-state.js → web/app.js → web/app-extracts.js → web/app-tasks.js → web/app-overlay.js → web/app-route.js → web/app-mini.js → web/app-panels.js → web/app-tools.js` 的加载顺序拼成一份再断言：
+  它按 `web/app-state.js → web/app.js → web/app-layers.js → web/app-extracts.js → web/app-tasks.js → web/app-overlay.js → web/app-route.js → web/app-mini.js → web/app-panels.js → web/app-tools.js` 的加载顺序拼成一份再断言：
   `mergeNearSteps` 三处调用、`layoutPlaceLabel`/`centerViewOn` 各自唯一、`revealTaskCard` 不挂
   `pointerdown`、`/tasks-selected` 同时发 ids+done、`EXIT_SHORT_NAMES`、`.qpin/.exit/.kdoor` 的
   `scale(var(--inv,1))`、面板不自己滚、`web/phone.html` 只走 `__back()`，以及脚本加载顺序与
@@ -119,7 +119,7 @@ v1.0.4 修掉的三条**静默丢行**：
 
 - `web/index.html` 的 `<script src>` 按三层顺序加载，且一律不写 `async` / `defer`：
   1. 基础壳层：`qr.js` → `ui-shell.js` → `app-state.js`
-  2. 核心主流程：`app.js` → `app-extracts.js` → `app-tasks.js` → `app-overlay.js` → `app-route.js` → `app-mini.js` → `app-panels.js` → `app-tools.js`
+  2. 核心主流程：`app.js` → `app-layers.js` → `app-extracts.js` → `app-tasks.js` → `app-overlay.js` → `app-route.js` → `app-mini.js` → `app-panels.js` → `app-tools.js`
   3. 独立弹窗：`items-ui.js` → `task-tree.js`
 - `web/app-tasks.js` 承载任务面板/集合/同步、任务总览与剧情章节、任务扫描与日志同步；
   `web/app-overlay.js` 承载测距、指引线、本局轨迹与最近撤离点域。二者都只保留全局函数名与变量绑定，
