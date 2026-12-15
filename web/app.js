@@ -108,7 +108,7 @@ verEl?.addEventListener('click', () => {
     ta.remove();
   }
 });
-loadVersion();
+// 由统一启动入口 bootstrapApp() 在 DOMContentLoaded 后调用
 
 let extractData = {};
 // 要先拉闸/通电才能用的撤离点：{"<mapId>":{"<出口名>":["原文句子"]}}，由
@@ -509,20 +509,25 @@ function miniFit() {
   clampView();
   applyView();
 }
-if (typeof ResizeObserver === 'function') {
-  let lastW = 0, lastH = 0;
-  new ResizeObserver(() => {
-    const w = mapEl.clientWidth, h = mapEl.clientHeight;
-    if (w === lastW && h === lastH) return;
-    lastW = w; lastH = h;
-    poiPerReset();   // 宽度变了：poiPer 的缓存（屏幕像素 ↔ viewBox 的换算率）必须重算
-    // 小地图：底图是异步插进来的，尺寸一变就得重新等比塞一遍，否则会一直停在上一次的空尺寸上。
-    if (MINI_MODE) miniFit();
-    applyView();
-  }).observe(mapEl);
+let mapObserversBound = false;
+function bindMapObservers() {
+  if (mapObserversBound) return;
+  mapObserversBound = true;
+  if (typeof ResizeObserver === 'function') {
+    let lastW = 0, lastH = 0;
+    new ResizeObserver(() => {
+      const w = mapEl.clientWidth, h = mapEl.clientHeight;
+      if (w === lastW && h === lastH) return;
+      lastW = w; lastH = h;
+      poiPerReset();   // 宽度变了：poiPer 的缓存（屏幕像素 ↔ viewBox 的换算率）必须重算
+      // 小地图：底图是异步插进来的，尺寸一变就得重新等比塞一遍，否则会一直停在上一次的空尺寸上。
+      if (MINI_MODE) miniFit();
+      applyView();
+    }).observe(mapEl);
+  }
+  // 兜底：窗口尺寸变了（#screen 的宽度是按视口算的）直接作废 poiPer 缓存，不等下一帧的观察器。
+  window.addEventListener('resize', () => poiPerReset());
 }
-// 兜底：窗口尺寸变了（#screen 的宽度是按视口算的）直接作废 poiPer 缓存，不等下一帧的观察器。
-window.addEventListener('resize', () => poiPerReset());
 screenEl.addEventListener('wheel', e => {
   if (e.target.closest('#floorbar')) return;
   hideExitTip();
@@ -606,7 +611,20 @@ function renderKeys() {
   }
   keysBox.hidden = entry.length === 0;
 }
-fetch('keys.json').then(r => r.ok ? r.json() : null).then(d => { allKeys = d; renderKeys(); renderGear(); }).catch(() => {});
+function loadKeysData() {
+  fetch('keys.json')
+    .then(r => (r.ok ? r.json() : null))
+    .catch(err => {
+      console.error('[keys] fetch keys.json failed:', err);
+      return null;
+    })
+    .then(d => {
+      if (!d) return;
+      allKeys = d;
+      renderKeys();
+      renderGear();
+    });
+}
 
 // ===== 外部链接：窗口模式下改用系统默认浏览器打开，别把地图界面本身导航走 =====
 document.addEventListener('click', (ev) => {
@@ -736,7 +754,7 @@ function syncMapStrip(id) {
     b.classList.toggle('on', (b.dataset.id || '') === (id || ''));
   }
 }
-buildMapStrip();
+// 由统一启动入口 bootstrapApp() 在 DOMContentLoaded 后调用
 let stopped = false;
 let generation = 0;
 let pending;
@@ -813,14 +831,27 @@ async function refresh() {
   // 一分钟一次，ring buffer 里堆一堆过期回调。回到前台由下面的 visibilitychange 立刻补一拍。
   if (document.hidden) { if (!stopped) pending = setTimeout(refresh, 2000); return; }
   const request = ++generation;
+  let data = null;
   try {
     const response = await fetchT('position', {cache:'no-store'}, 10000);
     if (!response.ok) throw new Error('HTTP ' + response.status);
-    const data = await response.json();
-    // 代次检查必须紧跟 await：晚一行就已经在改全局状态了（shotAt / raidKey / condOk.clear()），
-    // 一个被新一轮取代的旧请求晚到，就会把这些值按旧数据覆盖回去，并且顺手清掉
-    // 新请求刚算好的条件缓存 —— 表现为"切图后位置偶尔不更新/路线闪一下"。
-    if (request !== generation) return;
+    data = await response.json();
+  } catch (err) {
+    if (request === generation) {
+      try {
+        render(null, '连接中断，请检查程序窗口是否仍在运行。');
+      } catch (renderErr) {
+        console.error('[refresh] render disconnect notice failed:', renderErr);
+      }
+    }
+    if (request === generation && !stopped) pending = setTimeout(refresh, 750);
+    return;
+  }
+  // 代次检查必须紧跟 await：晚一行就已经在改全局状态了（shotAt / raidKey / condOk.clear()），
+  // 一个被新一轮取代的旧请求晚到，就会把这些值按旧数据覆盖回去，并且顺手清掉
+  // 新请求刚算好的条件缓存 —— 表现为"切图后位置偶尔不更新/路线闪一下"。
+  if (request !== generation) return;
+  try {
     // 后端把那张截图的落盘时间带过来了：位置「是不是还新鲜」只看它，不看页面自己刷了几次。
     if (data.ShotAt) shotAt = data.ShotAt;
     raidKey = data.ID + '|' + (data.Raid || '');
@@ -845,8 +876,9 @@ async function refresh() {
       else msg = '已切图，等待本局截图…';
       render(data.Position, msg, data.Folder, data.Map, data.ID);
     }
-  } catch {
-    if (request === generation) render(null, '连接中断，请检查程序窗口是否仍在运行。');
+  } catch (renderErr) {
+    // 绘制/渲染异常不伪装成"连接中断"，仅记录错误并保证下一拍轮询继续调度。
+    console.error('[refresh] render failed:', renderErr);
   }
   if (request === generation && !stopped) pending = setTimeout(refresh, 750);
 }
@@ -935,3 +967,27 @@ fsBtn.onclick = async () => {
 document.addEventListener('fullscreenchange', () => {
   fsBtn.textContent = document.fullscreenElement ? '退出全屏' : '全屏';
 });
+
+// ===== 统一前端启动入口（DOMContentLoaded 后单次启动）=====
+let appBootstrapped = false;
+function bootstrapApp() {
+  if (appBootstrapped) return;
+  appBootstrapped = true;
+  if (typeof syncTarkovState === 'function') syncTarkovState();
+  loadVersion();
+  bindMapObservers();
+  loadKeysData();
+  buildMapStrip();
+  if (typeof initExtracts === 'function') initExtracts();
+  if (typeof initLayers === 'function') initLayers();
+  if (typeof initMapInfo === 'function') initMapInfo();
+  if (typeof initRouteRuntime === 'function') initRouteRuntime();
+  if (typeof bindMiniHost === 'function') bindMiniHost();
+  if (typeof refresh === 'function') refresh();
+  if (typeof syncTarkovState === 'function') syncTarkovState();
+}
+if (document.readyState === 'loading') {
+  document.addEventListener('DOMContentLoaded', bootstrapApp, { once: true });
+} else {
+  bootstrapApp();
+}

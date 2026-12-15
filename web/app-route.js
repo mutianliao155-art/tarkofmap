@@ -622,7 +622,7 @@ function publishRoute() {
 // 于是开着小地图看着线，过一会儿线就自己消失了。开着路线时每 10 秒重发一次保鲜。
 // 小地图不挂这条保鲜定时器：它是发布方（主页面），小地图只是读 route 的那一端，
 // 挂上去只会每 10 秒空跑一次 `routeOn && false`。
-if (!MINI_MODE) setInterval(() => { if (routeOn) publishRoute(); }, 10000);
+// 定时器在 initRouteRuntime() 里统一启动。
 
 function planRouteSoon(delay) {
   if (!routeOn) return;
@@ -1233,25 +1233,8 @@ function setVoice(on) {
   }
 }
 
-if (document.querySelector('#routevoice')) {
-  try { VOICE.on = !MINI_MODE && localStorage.getItem('voice-nav-on') === '1'; } catch (e) {}
-  document.querySelector('#routevoice').onclick = () => setVoice(!VOICE.on);
-  if (VOICE.on) {
-    const btn = document.querySelector('#routevoice');
-    btn.classList.add('on');
-    btn.textContent = '语音 · 开';
-    voicePackLoad();
-  }
-  document.addEventListener('pointerdown', voiceUnlock, true);
-  document.addEventListener('keydown', voiceUnlock, true);
-  // 每 1.2 秒评估一次：位置只在截图时更新，但走路时同一张截图也要能连续提醒
-  // 小地图（mini 模式）不播报：它和主页面放同一个声音就是双份回声。
-  if (!MINI_MODE) setInterval(voiceTick, 1200);
-// 摘要条上的「位置 N 秒未更新」得跟着走：那只在 refresh() 里画一次的话，
-// 秒数会永远停在第一次渲染那一格，看着像卡住了。小地图没有这条摘要，不挂。
-if (!MINI_MODE) setInterval(() => { if (lastPosition) renderSummary(); }, 1000);
-  window.__voice = VOICE;   // 排查用：控制台看 __voice.ready / .playing / .el.currentTime
-}
+// 语音导航、摘要条定时刷新、route-want 轮询、阵营切换、宿主置顶/手机链接与首次 refresh()
+// 均收敛到 initRouteRuntime()，由 bootstrapApp() 在 DOMContentLoaded 后统一单次启动。
 
 function setRoute(on, byWant) {
   routeOn = on;
@@ -1299,8 +1282,9 @@ if (routeBtn) {
 // 小地图窗口和手机自己算不了路线：它们点「连线」会 POST /route-want，
 // 这里轮询到 want 就替它们把路线打开并算一次（算好的折线由 publishRoute 推回去）。
 // mini 模式本身就是被服务的那一端，不能既当作者又当消费者。
+// route-want 轮询随 initRouteRuntime() 一起启动
 let wantPollBusy = false;
-if (!MINI_MODE) setInterval(async () => {
+async function pollRouteWantTick() {
   if (wantPollBusy) return;
   wantPollBusy = true;
   try {
@@ -1323,7 +1307,7 @@ if (!MINI_MODE) setInterval(async () => {
   } finally {
     wantPollBusy = false;
   }
-}, 2500);
+}
 
 const sideSwitch = document.querySelector('#sideswitch');
 function sideHint() {
@@ -1348,6 +1332,7 @@ function applyDetectedSide(raw) {
   if (raidKey !== sideRaid) { sideRaid = raidKey; sideManual = false; }
   if (s && !sideManual && raidSide !== s) {
     raidSide = s;
+    syncTarkovState();
     try { localStorage.setItem(SIDE_KEY, s); } catch (e) {}
     renderedKey = undefined;
     renderExtracts();
@@ -1359,8 +1344,13 @@ function applyDetectedSide(raw) {
 function setSide(side) {
   const next = side === 'scav' ? 'scav' : 'pmc';
   sideManual = true;
-  if (next === raidSide) { syncSide(); return; }
+  if (next === raidSide) {
+    syncSide();
+    syncTarkovState();
+    return;
+  }
   raidSide = next;
+  syncTarkovState();
   syncSide();
   try { localStorage.setItem(SIDE_KEY, next); } catch (e) {}
   renderedKey = undefined;
@@ -1368,89 +1358,116 @@ function setSide(side) {
   renderNearby();
   if (routeOn) { routeTickSoon(); planRouteSoon(120); }
 }
-if (sideSwitch) {
-  for (const b of sideSwitch.querySelectorAll('button[data-side]')) b.onclick = () => setSide(b.dataset.side);
-  syncSide();
-}
 
-refresh();
-if (location.hostname === '127.0.0.1') {
-  // 置顶开关。状态存在程序里（不是 localStorage），这样重启后也还知道现在的层级。
-  const pin = document.querySelector('#pin');
-  const paintPin = (on) => {
-    pin.classList.toggle('on', !!on);
-    pin.textContent = on ? '置顶 · 开' : '置顶';
-  };
-  fetch('topmost', {cache:'no-store'}).then(r => r.json()).then(d => paintPin(d && d.on)).catch(() => {});
-  pin.onclick = async () => {
-    const next = !pin.classList.contains('on');
-    try {
-      const r = await fetch('topmost?on=' + (next ? '1' : '0'), {method:'POST'});
-      const d = await r.json();
-      if (d && d.error) { pin.title = d.error; return; }
-      paintPin(d && d.on);
-    } catch {}
-  };
-  const quit = document.querySelector('#quit');
-  quit.hidden = false;
-  quit.onclick = async () => {
-    if (!window.confirm('关闭塔科夫地图程序？（手机端会同时断开）')) return;
-    quit.disabled = true;
-    stopped = true;
-    clearTimeout(pending);
-    try { await fetch('quit', {method:'POST'}); } catch {}
-    quit.textContent = '已关闭';
-    document.querySelector('#detail').textContent = '';
-    document.querySelector('#status').textContent = '程序已关闭，可以关掉这个页面了。';
-  };
-  fetch('mobile-links').then(r => r.json()).then(({Enabled, URLs, HostURLs}) => {
-    const phone = document.querySelector('#phone');
-    const links = document.querySelector('#links');
-    phone.hidden = false;
-    if (!Enabled || !URLs?.length) {
-      links.textContent = Enabled ? '未找到可用局域网地址。请连接 Wi-Fi 后重启。' : '手机连接已关闭（本次以 --desktop 启动）。';
-      return;
+let routeRuntimeInited = false;
+function initRouteRuntime() {
+  if (routeRuntimeInited) return;
+  routeRuntimeInited = true;
+  if (!MINI_MODE) {
+    setInterval(() => { if (routeOn) publishRoute(); }, 10000);
+    setInterval(pollRouteWantTick, 2500);
+  }
+  if (document.querySelector('#routevoice')) {
+    try { VOICE.on = !MINI_MODE && localStorage.getItem('voice-nav-on') === '1'; } catch (e) {}
+    document.querySelector('#routevoice').onclick = () => setVoice(!VOICE.on);
+    if (VOICE.on) {
+      const btn = document.querySelector('#routevoice');
+      btn.classList.add('on');
+      btn.textContent = '语音 · 开';
+      voicePackLoad();
     }
-    const hint = document.createElement('p');
-    hint.textContent = '手机和电脑连接同一个局域网。地址固定不变，收藏一次以后直接打开，不用再扫码。';
-    links.append(hint);
-    for (const url of URLs) {
-      const item = document.createElement('section');
-      const qr = document.createElement('div');
-      const link = document.createElement('a');
-      link.href = url;
-      link.textContent = url;
-      item.append(qr, link);
-      const panel = document.createElement('a');
-      panel.href = url.replace(/\/+$/, '') + '/phone/';
-      panel.textContent = '📱 开局面板：看要带什么 / 拿到的留不留 / 任务详情图';
-      panel.style.display = 'block';
-      panel.style.marginTop = '6px';
-      item.append(panel);
-      links.append(item);
-      if (window.QRCode) new QRCode(qr, {text:url, width:144, height:144});
-    }
-    if (HostURLs?.length) {
-      const alt = document.createElement('p');
-      alt.textContent = '电脑 IP 换了也能打开（同一个 Wi-Fi）：' + HostURLs.join(' ');
-      links.append(alt);
-    }
-    // 手机插着无线调试时可以一键推过去：亮屏 + 打开面板，不用在手机上点。
-    const push = document.createElement('button');
-    push.textContent = '📲 直接在手机上打开面板（要连无线调试）';
-    const pushNote = document.createElement('p');
-    push.onclick = async () => {
-      push.disabled = true;
-      pushNote.textContent = '正在推到手机…';
-      try {
-        const r = await fetch('phone/open', {method: 'POST'});
-        const d = await r.json();
-        pushNote.textContent = d.ok ? '已推开：' + d.url : (d.error || '推送失败');
-      } catch (e) {
-        pushNote.textContent = '推送失败：' + e.message;
-      }
-      push.disabled = false;
+    document.addEventListener('pointerdown', voiceUnlock, true);
+    document.addEventListener('keydown', voiceUnlock, true);
+    // 每 1.2 秒评估一次：位置只在截图时更新，但走路时同一张截图也要能连续提醒
+    // 小地图（mini 模式）不播报：它和主页面放同一个声音就是双份回声。
+    if (!MINI_MODE) setInterval(voiceTick, 1200);
+    // 摘要条上的「位置 N 秒未更新」得跟着走：那只在 refresh() 里画一次的话，
+    // 秒数会永远停在第一次渲染那一格，看着像卡住了。小地图没有这条摘要，不挂。
+    if (!MINI_MODE) setInterval(() => { if (lastPosition) renderSummary(); }, 1000);
+    window.__voice = VOICE;   // 排查用：控制台看 __voice.ready / .playing / .el.currentTime
+  }
+  if (sideSwitch) {
+    for (const b of sideSwitch.querySelectorAll('button[data-side]')) b.onclick = () => setSide(b.dataset.side);
+    syncSide();
+  }
+  if (location.hostname === '127.0.0.1') {
+    // 置顶开关。状态存在程序里（不是 localStorage），这样重启后也还知道现在的层级。
+    const pin = document.querySelector('#pin');
+    const paintPin = (on) => {
+      pin.classList.toggle('on', !!on);
+      pin.textContent = on ? '置顶 · 开' : '置顶';
     };
-    links.append(push, pushNote);
-  }).catch(() => {});
+    fetch('topmost', {cache:'no-store'}).then(r => r.json()).then(d => paintPin(d && d.on)).catch(() => {});
+    pin.onclick = async () => {
+      const next = !pin.classList.contains('on');
+      try {
+        const r = await fetch('topmost?on=' + (next ? '1' : '0'), {method:'POST'});
+        const d = await r.json();
+        if (d && d.error) { pin.title = d.error; return; }
+        paintPin(d && d.on);
+      } catch {}
+    };
+    const quit = document.querySelector('#quit');
+    quit.hidden = false;
+    quit.onclick = async () => {
+      if (!window.confirm('关闭塔科夫地图程序？（手机端会同时断开）')) return;
+      quit.disabled = true;
+      stopped = true;
+      clearTimeout(pending);
+      try { await fetch('quit', {method:'POST'}); } catch {}
+      quit.textContent = '已关闭';
+      document.querySelector('#detail').textContent = '';
+      document.querySelector('#status').textContent = '程序已关闭，可以关掉这个页面了。';
+    };
+    fetch('mobile-links').then(r => r.json()).then(({Enabled, URLs, HostURLs}) => {
+      const phone = document.querySelector('#phone');
+      const links = document.querySelector('#links');
+      phone.hidden = false;
+      if (!Enabled || !URLs?.length) {
+        links.textContent = Enabled ? '未找到可用局域网地址。请连接 Wi-Fi 后重启。' : '手机连接已关闭（本次以 --desktop 启动）。';
+        return;
+      }
+      const hint = document.createElement('p');
+      hint.textContent = '手机和电脑连接同一个局域网。地址固定不变，收藏一次以后直接打开，不用再扫码。';
+      links.append(hint);
+      for (const url of URLs) {
+        const item = document.createElement('section');
+        const qr = document.createElement('div');
+        const link = document.createElement('a');
+        link.href = url;
+        link.textContent = url;
+        item.append(qr, link);
+        const panel = document.createElement('a');
+        panel.href = url.replace(/\/+$/, '') + '/phone/';
+        panel.textContent = '📱 开局面板：看要带什么 / 拿到的留不留 / 任务详情图';
+        panel.style.display = 'block';
+        panel.style.marginTop = '6px';
+        item.append(panel);
+        links.append(item);
+        if (window.QRCode) new QRCode(qr, {text:url, width:144, height:144});
+      }
+      if (HostURLs?.length) {
+        const alt = document.createElement('p');
+        alt.textContent = '电脑 IP 换了也能打开（同一个 Wi-Fi）：' + HostURLs.join(' ');
+        links.append(alt);
+      }
+      // 手机插着无线调试时可以一键推过去：亮屏 + 打开面板，不用在手机上点。
+      const push = document.createElement('button');
+      push.textContent = '📲 直接在手机上打开面板（要连无线调试）';
+      const pushNote = document.createElement('p');
+      push.onclick = async () => {
+        push.disabled = true;
+        pushNote.textContent = '正在推到手机…';
+        try {
+          const r = await fetch('phone/open', {method: 'POST'});
+          const d = await r.json();
+          pushNote.textContent = d.ok ? '已推开：' + d.url : (d.error || '推送失败');
+        } catch (e) {
+          pushNote.textContent = '推送失败：' + e.message;
+        }
+        push.disabled = false;
+      };
+      links.append(push, pushNote);
+    }).catch(() => {});
+  }
 }

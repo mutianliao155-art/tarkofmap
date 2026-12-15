@@ -294,16 +294,35 @@ function renderExtracts() {
     return label;
   }));
 }
-fetch('extracts.json').then(r => r.json()).then(data => {
-  extractData = data;
-  renderedKey = undefined;
-  renderExtracts();
-}).catch(() => {});
-// 「这个撤离点要先拉闸」：switches.json 里的开关点没有名字（n 只有 Open/Close），
-// 硬绑「最近的开关」会指错方向，所以这里只标出**确定要先动开关**的出口，
-// 闸在哪仍然由「开关」图层自己画（悬停出口时那层会把它点亮）。
-fetch('extract-switchneed.json').then(r => r.json()).then(d => {
-  switchNeed = (d && d.maps) || {};
-  renderedKey = undefined;
-  renderExtracts();
-}).catch(() => {});
+let extractsInited = false;
+function initExtracts() {
+  if (extractsInited) return;
+  extractsInited = true;
+  fetch('extracts.json')
+    .then(r => (r.ok ? r.json() : null))
+    .catch(err => {
+      console.error('[extracts] fetch extracts.json failed:', err);
+      return null;
+    })
+    .then(data => {
+      if (!data) return;
+      extractData = data;
+      renderedKey = undefined;
+      renderExtracts();
+    });
+  // 「这个撤离点要先拉闸」：switches.json 里的开关点没有名字（n 只有 Open/Close），
+  // 硬绑「最近的开关」会指错方向，所以这里只标出**确定要先动开关**的出口，
+  // 闸在哪仍然由「开关」图层自己画（悬停出口时那层会把它点亮）。
+  fetch('extract-switchneed.json')
+    .then(r => (r.ok ? r.json() : null))
+    .catch(err => {
+      console.error('[extracts] fetch extract-switchneed.json failed:', err);
+      return null;
+    })
+    .then(d => {
+      if (!d) return;
+      switchNeed = (d && d.maps) || {};
+      renderedKey = undefined;
+      renderExtracts();
+    });
+}

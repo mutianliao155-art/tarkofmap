@@ -111,17 +111,23 @@ function ensureLoaded(name) {
   if (layerLoads[name]) return layerLoads[name];
   const file = name === 'doors' ? 'doors.json' : poiFiles[name];
   if (!file) return Promise.resolve();
-  layerLoads[name] = fetch(file).then(r => r.ok ? r.json() : null).then(d => {
-    if (!d) return;
-    if (name === 'doors') doorData = d;
-    else if (name === 'tasksteps') { stepNames = d.tasks || {}; poiData.tasksteps = d.maps || {}; }
-    else poiData[name] = d;
-    renderedDoorKey = undefined;
-    renderedDots[name] = undefined;
-    renderDoors();
-    renderDots(name);
-    updateCounts();
-  }).catch(() => {});
+  layerLoads[name] = fetch(file)
+    .then(r => (r.ok ? r.json() : null))
+    .catch(err => {
+      console.error('[layers] fetch ' + file + ' failed:', err);
+      return null;
+    })
+    .then(d => {
+      if (!d) return;
+      if (name === 'doors') doorData = d;
+      else if (name === 'tasksteps') { stepNames = d.tasks || {}; poiData.tasksteps = d.maps || {}; }
+      else poiData[name] = d;
+      renderedDoorKey = undefined;
+      renderedDots[name] = undefined;
+      renderDoors();
+      renderDots(name);
+      updateCounts();
+    });
   return layerLoads[name];
 }
 function renderDoors() {
@@ -788,15 +794,39 @@ if (layersAll) layersAll.onclick = () => {
   renderAllLayers();
   syncTarkovState();
 };
-fetch('layers').then(r => r.ok ? r.json() : null).then(d => {
-  if (!d) return;
-  Object.assign(layerState, d);
-  syncLayerBoxes();
-  renderAllLayers();
+function preloadAllPoiLayers() {
   for (const name of Object.keys(poiFiles)) ensureLoaded(name);
-}).catch(() => {});
-fetch('mapinfo.json').then(r => r.ok ? r.json() : null).then(d => {
+}
+let layersInited = false;
+async function initLayers() {
+  if (layersInited) return;
+  layersInited = true;
+  let d = null;
+  try {
+    const r = await fetch('layers');
+    if (r.ok) d = await r.json();
+  } catch (err) {
+    console.error('[layers] fetch layers failed:', err);
+  }
+  if (d) Object.assign(layerState, d);
+  syncLayerBoxes();
+  // 先预加载全部点位数据（含默认关闭的 spawns.json 等），再统一绘制并刷新计数。
+  preloadAllPoiLayers();
+  renderAllLayers();
+  syncTarkovState();
+}
+let mapInfoInited = false;
+async function initMapInfo() {
+  if (mapInfoInited) return;
+  mapInfoInited = true;
+  let d = null;
+  try {
+    const r = await fetch('mapinfo.json');
+    if (r.ok) d = await r.json();
+  } catch (err) {
+    console.error('[layers] fetch mapinfo.json failed:', err);
+  }
   if (!d) return;
   mapInfo = d;
   renderSummary();
-}).catch(() => {});
+}

@@ -162,6 +162,40 @@ def main():
     check("phone.html 零 history.back / history.go",
           not re.search(r"history\s*\.\s*(back|go)\s*\(", phone))
 
+    # 13) 统一前端启动入口（DOMContentLoaded 后单次启动）、异常隔离与阵营同步。
+    app_layers = (WEB / "app-layers.js").read_text(encoding="utf-8")
+    app_route = (WEB / "app-route.js").read_text(encoding="utf-8")
+    app_mini = (WEB / "app-mini.js").read_text(encoding="utf-8")
+    boot_body = body_of(app_js, "function bootstrapApp(") or ""
+    check("app.js 定义 bootstrapApp 并收敛 ResizeObserver / DOMContentLoaded",
+          bool(boot_body) and "appBootstrapped" in boot_body
+          and "DOMContentLoaded" in app_js
+          and "bindMapObservers()" in boot_body
+          and "initLayers" in boot_body
+          and "initRouteRuntime" in boot_body
+          and "bindMiniHost" in boot_body
+          and "refresh" in boot_body)
+    route_tail = app_route.split("function initRouteRuntime", 1)[0]
+    check("app-route.js 不在顶层直接调用 refresh()",
+          not re.search(r"(?m)^refresh\s*\(", app_route)
+          and "refresh();" not in route_tail)
+    check("app-mini.js 不在顶层直接调用 bindMiniHost()",
+          not re.search(r"(?m)^bindMiniHost\s*\(", app_mini))
+    refresh_body = body_of(app_js, "async function refresh(") or ""
+    check("app.js refresh() 隔离网络与渲染异常且不发假断线",
+          "fetchT('position'" in refresh_body
+          and refresh_body.count("catch (") >= 2
+          and "setTimeout(refresh, 750)" in refresh_body)
+    init_layers_body = body_of(app_layers, "async function initLayers(") or ""
+    check("app-layers.js initLayers() 先预加载后绘制且无空 catch",
+          "preloadAllPoiLayers()" in init_layers_body
+          and "renderAllLayers()" in init_layers_body
+          and init_layers_body.find("preloadAllPoiLayers()") < init_layers_body.find("renderAllLayers()")
+          and ".catch(() => {})" not in init_layers_body)
+    set_side_body = body_of(app_route, "function setSide(") or ""
+    check("app-route.js setSide() 切换阵营立即调用 syncTarkovState()",
+          "syncTarkovState()" in set_side_body)
+
     print("")
     if fails:
         print("FAIL：%d 项不满足" % len(fails))

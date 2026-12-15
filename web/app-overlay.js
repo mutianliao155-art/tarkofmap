@@ -376,4 +376,4 @@ document.addEventListener('keydown', e => {
   }
 });
 
-syncTarkovState();
+// 状态同步统一在 bootstrapApp() 完成。

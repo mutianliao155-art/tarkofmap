@@ -56,6 +56,11 @@ jobs:
           python tools/contract_check.py
           if ($LASTEXITCODE -ne 0) { throw "contract_check 失败（exit $LASTEXITCODE）" }
 
+      - name: 前端浏览器启动竞态与延迟加载测试
+        run: |
+          python tools/frontend_startup_test.py
+          if ($LASTEXITCODE -ne 0) { throw "frontend_startup_test 失败（exit $LASTEXITCODE）" }
+
       - name: Go 静态检查（go vet）
         run: |
           go vet ./...

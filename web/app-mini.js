@@ -4,8 +4,10 @@
 /* ===== 小地图壳页的遥控通道（只有 mini 模式用）=====
    mini.html 是壳：22px 标题条 + iframe(就是本页面 ?mini=1) + 27px 按钮栏。
    壳上的按钮不重新实现渲染，只把动作发进来，由这份页面按主地图同一套代码执行。 */
+let miniHostBound = false;
 function bindMiniHost() {
-  if (!MINI_MODE) return;
+  if (!MINI_MODE || miniHostBound) return;
+  miniHostBound = true;
   window.addEventListener('message', ev => {
     const d = ev.data;
     if (!d || d.type !== 'tarkov-mini-cmd') return;
@@ -128,5 +130,4 @@ function miniFollowTick() {
   centerOnArrow(0);
 }
 
-// 装上遥控通道：文件尾这一句必须有，否则壳上的按钮（缩放/复位/跟随/图层/连线）全都没人接。
-bindMiniHost();
+// 遥控通道在 bootstrapApp() 中统一挂载。
