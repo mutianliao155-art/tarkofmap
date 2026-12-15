@@ -2,7 +2,7 @@
 
 > 这份是**入口文件**：读完你就能跑起来、知道东西在哪、知道哪些地方一碰就坏。
 > 深一点的规则在 `AGENTS.md`（每轮自动加载），历史根因在 `docs/history/`。
-> 事实基线：**2026-12-14 21:49** 出包实测（`.\.build\go\bin\go.exe vet ./...` 无输出、`go test -count=1 ./...` 14 个包全 `ok`、`python tools/contract_check.py` 23 项全 PASS、exe FileVersion 1.3.15、产物 24,596,992 字节、pid 288796、`/app-version` = `{"build":"2026-12-14T21:49","line":"v1.3.15 (2026-12-14T21:49)","name":"塔科夫本地地图","version":"1.3.15"}`）。**当前已出包版本 v1.3.15** —— 本文件写的版本号以已部署的 exe 为准。
+> 事实基线：**2026-12-15 14:00** 出包实测（`.\.build\go\bin\go.exe vet ./...` 无输出、`go test -count=1 ./...` 14 个包全 `ok`、`python tools/contract_check.py` 27 项全 PASS、exe FileVersion 1.3.16、产物 24,604,672 字节、pid 359048、`/app-version` = `{"build":"2026-12-15T14:00","line":"v1.3.16 (2026-12-15T14:00)","name":"塔科夫本地地图","version":"1.3.16"}`）。**当前已出包版本 v1.3.16** —— 本文件写的版本号以已部署的 exe 为准。
 
 ---
 
@@ -154,22 +154,28 @@ Select-String -Path *.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*"([
 
 | 文件 | 行数 | 说明 |
 | --- | --- | --- |
-| `web/app.js` | **4748** | 主页面逻辑（v1.2.94 起是 4 个**按序加载**的零构建链脚本的第 1 段）。改前先 `grep -n` 定位，**别整文件读** |
-| `web/app-route.js` | 1348 | 第 2 段：路线/标记/登记表等 |
-| `web/app-mini.js` | 293 | 第 3 段：小地图壳页遥控通道 + 背景抓帧兜底 |
-| `web/app-panels.js` | 518 | 第 4 段：侧栏面板、亮度滑块（`fetch('gamma/apply')`）等 |
-| `web/app.css` | 796 | 主页面样式 |
-| `web/index.html` | 240 | 主页面骨架（侧栏 + 地图 + 任务面板三块），按上面顺序引入 4 个脚本 |
+| `web/app-state.js` | 72 | 基础壳层：`window.TarkovState` 六分域受控状态容器 |
+| `web/app.js` | 798 | 核心主流程第 1 段：主入口、初始化调度、`syncTarkovState()`、`miniPublish()` 等 |
+| `web/app-layers.js` | 686 | 核心主流程第 2 段：图层开关与持久化 / 点位加载与渲染 / 地名去重叠 |
+| `web/app-extracts.js` | 287 | 核心主流程第 3 段：本局阵营 / 条件出口 / 撤离点短名 / `renderExtracts` |
+| `web/app-tasks.js` | 2167 | 核心主流程第 4 段：任务面板 / 集合 / 同步 / 总览 / 剧情 / 日志同步 |
+| `web/app-overlay.js` | 372 | 核心主流程第 5 段：测距 / 指引线 / 本局轨迹 / 最近撤离点 / 点位详情 |
+| `web/app-route.js` | 1359 | 核心主流程第 6 段：路线规划 / 标记 / 登记表等 |
+| `web/app-mini.js` | 106 | 核心主流程第 7 段：小地图壳页遥控通道与状态同步 |
+| `web/app-panels.js` | 658 | 核心主流程第 8 段：侧栏面板、攻略卡片与悬停避让、亮度滑块等 |
+| `web/app-tools.js` | 264 | 核心主流程第 9 段：侧栏运维工具（自动截图 / 截图清理 / 数据更新 / 一键诊断） |
+| `web/app.css` | 855 | 主页面样式 |
+| `web/index.html` | 261 | 主页面骨架，按三层约定严格同步引入 14 个零构建链脚本（禁用 `async`/`defer`） |
 | `web/items-ui.js` | 719 | 物品库 **4993 件**（`items.json.items` 键数）的跳壳页/价格/兑换（1137 条 barters）/制造（191 条 crafts） |
 | `web/task-tree.js` | 756 | 任务树（848 张任务卡的绝对坐标 + 117 条依赖连线 + 商人分区框） |
 | `web/ui-shell.js` | 46 | 侧栏页签切换（localStorage 记选择） |
 | `web/qr.js` | 1（单行压缩） | 手机连接二维码 |
-| `web/mini.html` | 272 | 小地图页面 |
-| `web/phone.html` | 670 | 手机面板页面（含返回栈 `backLayer()`） |
+| `web/mini.html` | 269 | 小地图页面 |
+| `web/phone.html` | 1823 | 手机面板页面（含返回栈 `backLayer()` 与只读地图视图） |
 | `web/manifest.webmanifest` | 小 | 手机面板 PWA 清单（`/phone/manifest.webmanifest` 由 `internal/server/routes_phone.go` 提供） |
 
-**前端契约静态检查**：`python tools/contract_check.py`（全 PASS 退出 0）。它按上面 4 段的加载顺序拼成一份再断言，
-覆盖 `mergeNearSteps` 三处调用、`layoutPlaceLabel`/`centerViewOn` 唯一、攻略卡片不挂 `pointerdown`、
+**前端契约静态检查**：`python tools/contract_check.py`（27 项全 PASS 退出 0）。它按 `app-state.js` → `app.js` → `app-layers.js` → `app-extracts.js` → `app-tasks.js` → `app-overlay.js` → `app-route.js` → `app-mini.js` → `app-panels.js` → `app-tools.js` 的加载顺序拼接并校验，
+覆盖三层 14 脚本加载顺序与零 `async`/`defer`、`window.TarkovState` 六分域、`syncTarkovState`、`mergeNearSteps` 三处调用、`layoutPlaceLabel`/`centerViewOn` 唯一、攻略卡片不挂 `pointerdown`、
 `/tasks-selected` 同发 ids+done、`EXIT_SHORT_NAMES`、三处 `scale(var(--inv,1))`、面板不自己滚、`web/phone.html` 只走 `__back()`。
 **改前端后先跑它再出包**，不用起 exe。
 
@@ -210,9 +216,9 @@ Select-String -Path *.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*"([
 | 场景 | 命令 |
 | --- | --- |
 | 编译 + 全部单测 | `& powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -SkipDeploy` |
-| 只跑单测 | `.\.build\go\bin\go.exe test -count=1 ./...`（14 个包 / 58 个 `*_test.go` / 374 个 `func Test*` + 5 个 `TestMain` 装配。业务覆盖见 §三 的逐包表；路由契约集中在 `internal/server`） |
+| 只跑单测 | `.\.build\go\bin\go.exe test -count=1 ./...`（14 个包 / 64 个 `*_test.go` / `go test -list '.*' ./...` 402 条 + 5 个 `TestMain` 装配。业务覆盖见 §三 的逐包表；路由契约集中在 `internal/server`） |
 | 只跑路由契约 | `.\.build\go\bin\go.exe test -count=1 ./internal/server`（楼层同步 / 契约形状 / 手机缓存与 ETag / 数据路由 ETag / 安全门禁） |
-| 前端契约（不用起 exe） | `python tools/contract_check.py` —— 按 `web/app.js → web/app-route.js → web/app-mini.js → web/app-panels.js` 拼接后断言 10 组契约（`mergeNearSteps` 三处、唯一公式、不挂 `pointerdown`、ids+done、`--inv` 反缩放、面板不自己滚、返回栈），全 PASS 退出 0 |
+| 前端契约（不用起 exe） | `python tools/contract_check.py` —— 按 10 个核心脚本顺序拼接后断言 27 项契约（14 脚本加载顺序与零 `async`/`defer`、`window.TarkovState` 六分域、`syncTarkovState`、`mergeNearSteps` 三处、唯一公式、不挂 `pointerdown`、ids+done、`--inv` 反缩放、面板不自己滚、返回栈），全 PASS 退出 0 |
 | 截图回放识别 | `$env:TARKOV_SHOT_DIR='D:\TarkovScreenshots'; $env:TARKOV_SHOT_GLOB='2026-11-30*00-2[78]*.png'; .\.build\go\bin\go.exe test -run TestScanRealShots -v ./...`（不设 `TARKOV_SHOT_DIR` 或目录里没匹配图 → `t.Skip`；跑通但合计 0 命中 → 失败） |
 | 抓一张识别回归 | `$env:TARKOV_PHONE_SHOT='<装备界面 png>'; .\.build\go\bin\go.exe test -run TestPhoneScanRealShot -v .` —— **必须走 `ocrRowsMulti`**（1.0+2.0 双档合并）；未设变量 → `t.Skip`（不再回落截图目录）；跑起来时断「连续两遍行数/件数/名字序列一致」+ 命中 > 0，基线图 `2026-12-05[17-08]…_7.01 (0).png` 另断 98 行 / 23 件 |
 | 单页 OCR 复核 | `$env:OCR_IMAGE='<png 绝对路径>'; $env:OCR_SCALE='1.0'; & powershell -NoProfile -ExecutionPolicy Bypass -File .\ocr.ps1` → 输出 `---TEXT---` / `---ROWS---`（`x\ty\tw\th\ttext`，坐标已除回原图） |
@@ -286,20 +292,20 @@ Select-String -Path *.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*"([
 
 ---
 
-## 七、当前状态（2026-12-14 21:49 实测）
+## 七、当前状态（2026-12-15 14:00 实测）
 
 ### 事实
 
 | 项 | 值 |
 | --- | --- |
-| 版本 | **v1.3.15**（`version.go` 的 `appVersion`，`versioninfo.json`，exe 属性三处一致） |
-| exe | `TarkovLocalMap.exe` 23.46 MB（24,596,992 字节），mtime 2026-12-14 21:49:41，构建戳 `2026-12-14T21:49` |
-| 单测 | `.\.build\go\bin\go.exe vet ./...` 无输出 exit 0；`go test -count=1 ./...` → 14 个包全 `ok`（63 个测试文件 / 400 个 `func Test*` + 5 个 `TestMain`，`-v` 明细 394 PASS + 6 SKIP + 0 FAIL，6 条 SKIP 全是要真实样本的实拍用例） |
-| 端点 | 54 个唯一路径（41 全方法 + 11 个 `POST /x` + 2 个 `GET /x` 限定）+ 2 个外部图片目录（`/item-icons/`、`/guide-images/`）；本版新增 `GET /diagnose`、`GET /data-sources`、`GET /phone/map` |
+| 版本 | **v1.3.16**（`version.go` 的 `appVersion`，`versioninfo.json`，exe 属性三处一致） |
+| exe | `TarkovLocalMap.exe` 23.46 MB（24,604,672 字节），mtime 2026-12-15 14:00:07，构建戳 `2026-12-15T14:00` |
+| 单测 | `.\.build\go\bin\go.exe vet ./...` 无输出 exit 0；`go test -count=1 ./...` → 14 个包全 `ok`（64 个测试文件 / `go test -list '.*' ./...` 402 条 + 5 个 `TestMain`，`-v` 明细 396 PASS + 6 SKIP + 0 FAIL，6 条 SKIP 全是要真实样本的实拍用例） |
+| 端点 | 54 个唯一路径（41 全方法 + 11 个 `POST /x` + 2 个 `GET /x` 限定）+ 2 个外部图片目录（`/item-icons/`、`/guide-images/`） |
 | 数据规模 | `maps.json` 30 条（15 张图 × 昼夜/活动别名）、`maps/` 35 个文件（15 svg + 20 张楼层 png）、攻略图 2084、物品图标 4992、语音 296 段 ogg（+`pack.json`）、点位 682（`task-points.json` 14 张图 / 246 个任务） |
 | 任务库 | `tasks.json` **502 条任务**；`yx-tasks.json` 1.3 MB（任务树 848 卡）；`items.json` **4993 件物品** / 4.29 MB |
 | 工作区体积 | **8196.59 MB**（约 8.0 GB），其中 `.build` 7670.49 MB（`.build\gocache` **7243.64 MB**） |
-| 进程 | v1.3.15 已出包部署（exe mtime 2026-12-14 21:49:41）。**本单只做出包与文档归档**；进程是否在跑请在出包单确认（`127.0.0.1:8787` + `/app-version`，本次出包实测构建 pid 288796、重启复测 pid 80332，均回 `v1.3.15 (2026-12-14T21:49)`） |
+| 进程 | v1.3.16 已出包部署（exe mtime 2026-12-15 14:00:07）。**本单只做出包与文档归档**（`build.ps1` 健康检查 pid `359048`，`/app-version` 返回 `v1.3.16 (2026-12-15T14:00)`） |
 
 ### 仓库状态：**已提交（2026-12-09），历史断层仍在，但已按「一版一提交」走**
 
@@ -327,7 +333,7 @@ Select-String -Path *.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*"([
 | 想看什么 | 去哪 |
 | --- | --- |
 | 当前有效规则（每轮自动加载） | `AGENTS.md`（约 32 KB，顶部有目录表） |
-| 一版改了什么 | `CHANGELOG.md`（索引，覆盖 v1.0.0→v1.3.15）→ `docs/releases/v1.x/v*.md`（61 个） |
+| 一版改了什么 | `CHANGELOG.md`（索引，覆盖 v1.0.0→v1.3.16）→ `docs/releases/v1.x/v*.md`（62 个） |
 | 前端契约怎么快速核对 | `tools/contract_check.py`（`python tools/contract_check.py`，全 PASS 退出 0） |
 | **git 历史为什么是断的** | `docs/git-历史断层.md`（v1.1.0→v1.2.84 无提交、无源码快照、补不出来；一版一提交的规矩） |
 | 为什么这样改（根因/踩坑） | `docs/history/` 下：`history-tasks.md`(58K)、`questlog-history.md`(14K)、`history-mini-window.md`(22K)、`history-phone-panel.md`(32K)、`history-items.md`、`history-maps-official.md`、`voice-nav-history.md`、`v1.1.54-61-mini-history.md` |
@@ -345,7 +351,7 @@ Select-String -Path *.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*"([
 ## 八、协作约定（给 agent 的硬要求）
 
 1. **改前端必须重新出包**。`web/app.js`/`web/app.css`/`web/index.html`/`web/mini.html`/`web/phone.html` 全是 `//go:embed web/*`，服务端只读 embed。改完不 `.build.ps1` 就等于没改。
-2. **长文件定点 `edit`，禁止 `read → write` 全量回写**。`web/app.js` 4748 行、`web/app-route.js` 1348 行、`mini_window.go` 835 行、`questlog.go` 1161 行、`phone_board.go` 1005 行（`phone.go` 已拆成 7 个文件）——全量回写会截断（历史上把 850 行 md 写成 367 行且无备份）。
+2. **长文件定点 `edit`，禁止 `read → write` 全量回写**。`web/app-tasks.js` 2167 行、`web/app-route.js` 1359 行、`mini_window.go` 835 行、`questlog.go` 1161 行、`phone_board.go` 1005 行（`phone.go` 已拆成 7 个文件）——全量回写会截断（历史上把 850 行 md 写成 367 行且无备份）。
 3. **改 `tasks-selected.json` 前先 `Stop-Process TarkovLocalMap`**。常驻进程内存里拿着旧状态，下一拍会覆盖回去。
 4. **别整目录 `gofmt`**。根目录 `.go` 不是全量格式化后的状态，这是既有状态，整目录格式化会造出巨大 diff（`docs/releases/v1.0/v1.0.0.md` 明写）。
 5. **新增 embed 文件要同步改 `main.go` 顶部 `//go:embed` 行**，否则编译报错。
@@ -377,7 +383,7 @@ Select-String -Path *.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*"([
 ### A. 改前端行为（`web/app.js` / `web/app.css` / `web/*.html`）
 
 ```
-1. grep -n '<函数名或元素 id>' web/app.js        # 定位，别整文件读（4748 行；其它三段 web/app-route.js、web/app-mini.js、web/app-panels.js）
+1. grep -n '<函数名或元素 id>' web/app.js        # 定位（按域已拆为 web/app-state.js、app.js、app-layers.js、app-extracts.js、app-tasks.js、app-overlay.js、app-route.js、app-mini.js、app-panels.js、app-tools.js）
 2. 定点 edit
 3. powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Bump patch
 4. 起程序 → 打开 127.0.0.1:8787 → 在 Console 里确认新函数/新元素真的存在
@@ -397,7 +403,7 @@ Select-String -Path *.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*"([
 
 ```
 1. .\.build\go\bin\go.exe vet ./... ; .\.build\go\bin\go.exe test -count=1 ./...
-2. 补/改对应 *_test.go（58 个测试文件、374 个 `func Test*` + 5 个 `TestMain`；改路由就落在 internal/server）
+2. 补/改对应 *_test.go（64 个测试文件、402 条 `go test -list` + 5 个 `TestMain`；改路由就落在 internal/server）
 3. .\build.ps1 -Bump patch 出包（自检会验 Subsystem=2 与 FileVersion）
 4. 看 app.log 最后几行确认起来了
 ```
