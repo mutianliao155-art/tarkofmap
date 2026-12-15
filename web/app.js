@@ -18,6 +18,24 @@ if (MINI_MODE) {
   // 小地图壳页（mini.html）通过 postMessage 控制缩放/跟随/图层，见文件末尾 bindMiniHost。
   window.tarkovMini = true;
 }
+// 把当前全局状态同步进受控分域容器 window.TarkovState（引用实时绑定，值随最新状态走）。
+// app-state.js 在 app.js 之前加载；这里只做同步，不改变任何既有逻辑。
+function syncTarkovState() {
+  const st = window.TarkovState;
+  if (!st || typeof st.patch !== 'function') return;
+  st.patch('map', {
+    id: mapID, obj: currentMapObj, floorImage, floorKey, raidKey, raidSide,
+    extractData, switchNeed, view,
+  });
+  st.patch('position', {last: lastPosition, posAt, shotAt});
+  st.patch('layers', {state: layerState, poiData});
+  st.patch('tasks', {
+    selected: selectedTasks, done: doneTasks, storyActive, storyDone,
+    ready: taskStateReady, sync: taskSync(),
+  });
+  st.patch('route', {guideTo, preferExit});
+  st.patch('mini', {mode: MINI_MODE, follow: miniFollow, autoFit: miniAutoFit});
+}
 // 把「标题/楼层/图层/路线/跟随」这些壳页面要显示的状态推给 mini.html。
 // 主页面里没人在听，postMessage 到 window.parent === window 自己，直接跳过。
 function miniPublish() {
@@ -1240,6 +1258,7 @@ for (const box of layerBoxes) {
     if (name.startsWith('yx_')) applyYxGroups();
     else if (name === 'showdonepoi') refreshPoiLayers();
     else renderLayer(name);
+    syncTarkovState();
   };
 }
 const layersAll = document.querySelector('#layersall');
@@ -1252,6 +1271,7 @@ if (layersAll) layersAll.onclick = () => {
   layersAll.textContent = allOn ? '全开' : '全关';
   persistLayers();
   renderAllLayers();
+  syncTarkovState();
 };
 fetch('layers').then(r => r.ok ? r.json() : null).then(d => {
   if (!d) return;
@@ -2155,6 +2175,7 @@ function flushTaskSave() {
           try { refreshPoiLayers(); } catch (_) {}
         }
         routeTickSoon();
+        syncTarkovState();
         return;
       }
       // 返回期间玩家又点了新勾选：本地改动一个都不能丢，所以**不**用回包覆盖本地集合；
@@ -2179,6 +2200,7 @@ function flushTaskSave() {
       // 立刻排下一轮串行保存：它基于刚更新的 base* 算出「玩家最后那几下」的增量。
       clearTimeout(saveTimer);
       saveTimer = setTimeout(flushTaskSave, 150);
+      syncTarkovState();
     })
     .catch(e => {
       savingNow = false;
@@ -2191,6 +2213,7 @@ function flushTaskSave() {
       if (!saveRetryTimer) {
         saveRetryTimer = setTimeout(() => { saveRetryTimer = 0; flushTaskSave(); }, TASK_SAVE_RETRY_MS);
       }
+      syncTarkovState();
     });
 }
 // 服务端保存时会再按前置链补一次完成（手机端、旧页面走的是同一条保存路径，
@@ -4123,6 +4146,7 @@ function applyTaskState(d) {
   // 截图自动同步、手机端改的进度都从这里进来：点位层也要跟着撤掉已完成的任务。
   // 万一点位层还没就绪（数据没加载、DOM 还没铺完），这里失败也不能影响任务列表刷新。
   try { refreshPoiLayers(); } catch (_) {}
+  syncTarkovState();
 }
 function pollTaskState() {
   // saveRetryTimer 也挡：保存失败正排着重试时本地有未落盘的改动，读回来的旧状态
@@ -4457,6 +4481,7 @@ function render(position, message, folder = '', map = {}, id = '') {
   if (MINI_MODE && miniAutoFit) miniFit();
   miniFollowTick();
   miniPublish();
+  syncTarkovState();
 }
 /* ===== 测距 · 指引线 · 本局轨迹 · 最近撤离点 · 点位详情 ===== */
 let currentMapObj = {};
@@ -5050,3 +5075,4 @@ fsBtn.onclick = async () => {
 document.addEventListener('fullscreenchange', () => {
   fsBtn.textContent = document.fullscreenElement ? '退出全屏' : '全屏';
 });
+syncTarkovState();

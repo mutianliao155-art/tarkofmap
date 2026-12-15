@@ -69,6 +69,7 @@
   function take(payload) {
     if (!payload) return;
     state = payload.state ? payload.state : payload;
+    if (window.TarkovState) window.TarkovState.patch('map', {gamma: state});
     if (sliders.gamma) showSliders();
     render();
     if (payload.state && payload.message) {
@@ -617,8 +618,10 @@ function stepTipShow(g, ev) {
     const u = loc.x / poiW, v = loc.y / poiH;
     const per = poiPer();
     // 屏幕 15px 折算成归一化坐标里的半径（横竖分开，图不是正方形）
-    const ru = HOVER_PX * per / Math.max(view.z, 0.0001) / poiW;
-    const rv = HOVER_PX * per / Math.max(view.z, 0.0001) / poiH;
+    const vz = (window.TarkovState && window.TarkovState.map && window.TarkovState.map.view)
+      ? window.TarkovState.map.view.z : view.z;
+    const ru = HOVER_PX * per / Math.max(vz, 0.0001) / poiW;
+    const rv = HOVER_PX * per / Math.max(vz, 0.0001) / poiH;
     if (u < -0.05 || u > 1.05 || v < -0.05 || v > 1.05) return [];
     const hits = [];
     for (const m of stepMarkers) {

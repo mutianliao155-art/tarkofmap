@@ -12,15 +12,28 @@ function bindMiniHost() {
     const w = screenEl.clientWidth || 1;
     const h = screenEl.clientHeight || 1;
     switch (d.cmd) {
-      case 'zoomIn': miniAutoFit = false; zoomAt(w / 2, h / 2, 1.45); if (miniFollow) centerOnArrow(0); break;
-      case 'zoomOut': miniAutoFit = false; zoomAt(w / 2, h / 2, 1 / 1.45); if (miniFollow) centerOnArrow(0); break;
-      case 'reset': miniAutoFit = true; miniFit(); break;
-      case 'center': miniAutoFit = false; centerOnArrow(Math.max(4, view.z)); break;
+      case 'zoomIn':
+        miniAutoFit = false; zoomAt(w / 2, h / 2, 1.45); if (miniFollow) centerOnArrow(0);
+        if (window.TarkovState) window.TarkovState.patch('mini', {mode: MINI_MODE, follow: miniFollow, autoFit: miniAutoFit});
+        break;
+      case 'zoomOut':
+        miniAutoFit = false; zoomAt(w / 2, h / 2, 1 / 1.45); if (miniFollow) centerOnArrow(0);
+        if (window.TarkovState) window.TarkovState.patch('mini', {mode: MINI_MODE, follow: miniFollow, autoFit: miniAutoFit});
+        break;
+      case 'reset':
+        miniAutoFit = true; miniFit();
+        if (window.TarkovState) window.TarkovState.patch('mini', {mode: MINI_MODE, follow: miniFollow, autoFit: miniAutoFit});
+        break;
+      case 'center':
+        miniAutoFit = false; centerOnArrow(Math.max(4, view.z));
+        if (window.TarkovState) window.TarkovState.patch('mini', {mode: MINI_MODE, follow: miniFollow, autoFit: miniAutoFit});
+        break;
       case 'follow':
         miniFollow = !!d.on;
         // 不再有 `view.z > 1.02` 那道门槛：整图塞进小窗时也要立刻把人拉到正中，
         // 否则用户在边缘打开跟随，看起来像「点了没反应」。
         if (miniFollow) centerOnArrow(0);
+        if (window.TarkovState) window.TarkovState.patch('mini', {mode: MINI_MODE, follow: miniFollow, autoFit: miniAutoFit});
         break;
       case 'layer': {
         // 壳上只有「任务 / 物资」两个粗粒度开关，落到主页面具体的图层上。
@@ -37,6 +50,7 @@ function bindMiniHost() {
           updateCounts();
         }
         syncLayerBoxes();
+        if (window.TarkovState) window.TarkovState.patch('layers', {state: layerState});
         break;
       }
       case 'route':
@@ -46,6 +60,7 @@ function bindMiniHost() {
         //      不自己算的话点了「连线」只有主界面有反应，小窗上什么都不出现。
         askRouteWant(!!d.on);
         setRoute(!!d.on);
+        if (window.TarkovState) window.TarkovState.patch('route', {on: !!d.on});
         break;
       case 'refresh': centerOnArrow(0); break;
       case 'alpha': {
@@ -115,4 +130,3 @@ function miniFollowTick() {
 
 // 装上遥控通道：文件尾这一句必须有，否则壳上的按钮（缩放/复位/跟随/图层/连线）全都没人接。
 bindMiniHost();
-

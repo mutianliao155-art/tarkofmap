@@ -466,6 +466,8 @@ async function planRoute() {
     drawRoute();
     paintRoutePanel('还没有本局截图位置。进战局后按截图键截一张，或在左侧打开「自动截图定位」。');
     publishRoute();
+    if (window.TarkovState) window.TarkovState.patch('route', {
+      on: routeOn, busy: routeBusy, calc: routeCalc, guideTo, preferExit});
     return;
   }
   if (routeBusy) { planRouteSoon(250); return; }
@@ -483,6 +485,8 @@ async function planRoute() {
       drawRoute();
       paintRoutePanel('这个底图读不出可行走区域，暂时算不了路线。');
       publishRoute();
+      if (window.TarkovState) window.TarkovState.patch('route', {
+        on: routeOn, busy: routeBusy, calc: routeCalc, guideTo, preferExit});
       return;
     }
     const W = nav.W, H = nav.H;
@@ -585,6 +589,8 @@ async function planRoute() {
     publishRoute();
   } finally {
     routeBusy = false;
+    if (window.TarkovState) window.TarkovState.patch('route', {
+      on: routeOn, busy: routeBusy, calc: routeCalc, guideTo, preferExit});
   }
 }
 
@@ -1266,14 +1272,20 @@ function setRoute(on, byWant) {
     drawRoute();
     paintRoutePanel();
     publishRoute();
+    if (window.TarkovState) window.TarkovState.patch('route', {
+      on: routeOn, busy: routeBusy, calc: routeCalc, guideTo, preferExit});
     return;
   }
   if (!lastPosition) {
     paintRoutePanel('还没有本局截图位置。进战局后按截图键截一张，或在左侧打开「自动截图定位」。');
     publishRoute();
+    if (window.TarkovState) window.TarkovState.patch('route', {
+      on: routeOn, busy: routeBusy, calc: routeCalc, guideTo, preferExit});
     return;
   }
   planRouteSoon(0);
+  if (window.TarkovState) window.TarkovState.patch('route', {
+    on: routeOn, busy: routeBusy, calc: routeCalc, guideTo, preferExit});
 }
 
 if (routeBtn) {
@@ -1442,4 +1454,3 @@ if (location.hostname === '127.0.0.1') {
     links.append(push, pushNote);
   }).catch(() => {});
 }
-

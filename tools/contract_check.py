@@ -75,10 +75,34 @@ def css_rules(css, sel):
 def main():
     # Batch 4.4b: front-end split into 4 in-order scripts; checks read the
     # concatenated load-order view so every assertion stays byte-exact.
-    JS_PARTS = ["app.js", "app-route.js", "app-mini.js", "app-panels.js"]
+    JS_PARTS = ["app-state.js", "app.js", "app-route.js", "app-mini.js", "app-panels.js"]
     js = "".join((WEB / f).read_text(encoding="utf-8") for f in JS_PARTS)
     css = (WEB / "app.css").read_text(encoding="utf-8")
     phone = (WEB / "phone.html").read_text(encoding="utf-8")
+    index_html = (WEB / "index.html").read_text(encoding="utf-8")
+    app_js = (WEB / "app.js").read_text(encoding="utf-8")
+    app_state = (WEB / "app-state.js").read_text(encoding="utf-8")
+
+    # 11) 三层脚本加载顺序契约：基础壳层 → 核心主流程 → 独立弹窗，且无 async/defer。
+    script_tags = re.findall(r"<script\b([^>]*)>", index_html, flags=re.I)
+    script_srcs = []
+    for attrs in script_tags:
+        m_src = re.search(r'\bsrc\s*=\s*["\']([^"\']+)["\']', attrs, flags=re.I)
+        script_srcs.append(m_src.group(1) if m_src else "")
+    expected_scripts = ["qr.js", "ui-shell.js", "app-state.js", "app.js", "app-route.js",
+                        "app-mini.js", "app-panels.js", "items-ui.js", "task-tree.js"]
+    check("index.html 脚本加载顺序严格符合三层约定",
+          script_srcs == expected_scripts, "实际=" + repr(script_srcs))
+    check("index.html 脚本均无 async / defer",
+          all(not re.search(r"\b(async|defer)\b", attrs, flags=re.I) for attrs in script_tags))
+    # 12) 受控状态容器：六分域定义 + app.js 通过 syncTarkovState 同步。
+    check("app-state.js 定义 window.TarkovState 六分域",
+          bool(re.search(r"window\.TarkovState\s*=", app_state))
+          and all(re.search(r"\b" + d + r"\s*:", app_state)
+                  for d in ("map", "position", "layers", "tasks", "route", "mini")))
+    check("app.js 定义并调用 syncTarkovState",
+          bool(re.search(r"function\s+syncTarkovState\s*\(", app_js))
+          and count(app_js, r"\bsyncTarkovState\s*\(") >= 2)
 
     # 1) 一个位置一个圈：三个调用点缺一就会「左边 16 个、图上 7 个」。
     for fn in ("renderDots", "countLayer", "taskShotsOnMap"):

@@ -240,12 +240,17 @@
 </div>
 </div>
 <div id="trlight" hidden><img id="trlightimg" alt=""><button type="button" id="trlightclose" title="关闭（Esc / 点空白）">✕</button></div>
+<!-- 脚本加载顺序契约（清单 11，contract_check.py 静态校验，勿改顺序/勿加 async/defer）：
+     第一层 基础壳层 -->
 <script src="qr.js"></script>
 <script src="ui-shell.js"></script>
+<script src="app-state.js"></script>
+<!-- 第二层 核心主流程 -->
 <script src="app.js"></script>
 <script src="app-route.js"></script>
 <script src="app-mini.js"></script>
 <script src="app-panels.js"></script>
+<!-- 第三层 独立弹窗 -->
 <script src="items-ui.js"></script>
 <script src="task-tree.js"></script>
 </html>
