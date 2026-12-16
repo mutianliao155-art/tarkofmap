@@ -886,3 +886,8 @@ html.mini #stepTip img { margin-top: 6px; }
 html.mini #stepTip .st-task { font-size: 11.5px; }
 /* 小地图的海拔/楼层徽章与「别的楼层」提示：小窗塞不下两行，留一行就好··?*/
 html.mini #mlabels { font-size: 10.5px; }
+
+/* 三个搜索框键盘焦点提示：仅 :focus-visible 生效，不改变原边框与尺寸 */
+#tasksearch:focus-visible,
+#to-search:focus-visible,
+#io-search:focus-visible{outline:2px solid #5eead4;outline-offset:2px}
