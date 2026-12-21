@@ -5,12 +5,14 @@
 
 ## 用法
 
-**先复制到桌面再跑**（在项目目录里会被火绒静默拦掉，见文末）：
+源码位于 `tools/flashwatch.go.txt`。需要时先按需编译到项目目录之外（在项目目录里会被火绒静默拦掉，见文末）：
 
+```powershell
+Copy-Item .\tools\flashwatch.go.txt "$env:TEMP\flashwatch.go"
+D:\AI\04-开发环境\Go\bin\go.exe build -o "$env:USERPROFILE\Desktop\FlashWatch.exe" "$env:TEMP\flashwatch.go"
 ```
-C:\Users\XOS\Desktop\FlashWatch.exe    ← 已经放好一份，直接双击
-```
-双击之后就别管它，去玩游戏。
+
+编译完成后双击生成的 `FlashWatch.exe` 即可，不用管它，去玩游戏。
 
 日志写在 `%LOCALAPPDATA%\FlashWatch\flash-YYYYMMDD.log`（可用环境变量 `FLASHWATCH_DIR` 改），每行一条：
 
@@ -39,9 +41,8 @@ C:\Users\XOS\Desktop\FlashWatch.exe    ← 已经放好一份，直接双击
 ## 重要：不要在项目目录里启动它
 
 实测这个 exe 在
-`...\塔科夫地图\` 及其子目录下**静默退出**（退出码 0，`main()` 一行都没执行，事件日志查不到）。
+`D:\AI\02-开发项目\tarkov-map\` 及其子目录下**静默退出**（退出码 0，`main()` 一行都没执行，事件日志查不到）。
 最可能是火绒拦的（同目录下别的小程序能跑、同一个文件换目录就能跑），但没有拿到直接证据。
 同一个文件放到 `C:\Users\XOS\Desktop\` 就正常跑。
 
-**所以：先把 FlashWatch.exe 复制到桌面（或任意不含游戏文件的目录）再双击。**
-桌面上已经放了一份可直接用的 `C:\Users\XOS\Desktop\FlashWatch.exe`。
+**所以：将编译出的 `FlashWatch.exe` 放到桌面（或任意不含游戏文件的目录）再双击运行。**

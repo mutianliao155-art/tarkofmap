@@ -1,7 +1,7 @@
 # 塔科夫本地地图 · 项目笔记
 
-工作区：`C:\Users\XOS\Desktop\自定义\塔科夫地图`（Go + WebView2 + 静态页面）
-当前版本：**v1.3.16**（`version.go` appVersion / `versioninfo.json` / `rsrc_windows_amd64.syso` 由 `build.ps1` 统一维护，不要手改单个文件）
+工作区：`D:\AI\02-开发项目\tarkov-map`（Go + WebView2 + 静态页面）
+当前版本：**v1.3.17**（`version.go` appVersion / `versioninfo.json` / `rsrc_windows_amd64.syso` 由 `build.ps1` 统一维护，不要手改单个文件）
 
 ## 目录（找东西从这里进）
 
@@ -24,7 +24,6 @@
 | 官方底图按楼层拆组，为什么要切层、后缀怎么写、覆盖率判据 | `docs/history/history-maps-official.md` |
 | 用户可见的版本说明 | `CHANGELOG.md` |
 | **git 历史为什么是断的、能不能补** | `docs/git-历史断层.md`（v1.1.0→v1.2.84 无提交、无源码快照；一版一提交的规矩） |
-| 本次拆分前的完整原件 | `docs/archive/AGENTS-20261203-v1.1.83.md` |
 
 **新版本迭代时**：功能细节写进 `docs/history/` 下对应的主题文件（在文件顶部追加一节），
 `AGENTS.md` 只在「当前规则真的变了」时才改，且只改规则、不记过程。
@@ -61,14 +60,14 @@
 （负控：`server -> tarkovmap`、`assets -> mapstate`、`automation -> quest`、`mapstate -> server`、环 `a -> b -> a`
 五组违规必须被拦下并点出包名）。**扫描直接走文件系统，不看当前构建标签** ——
 `//go:build windows` / `!windows` 与 `*_test.go` 都在视野里，`go list` 会漏掉这一半。
-新增 endpoint 或新包后跑 `.\.build\go\bin\go.exe test -count=1 -run TestArchImport .`。
+新增 endpoint 或新包后跑 `go test -count=1 -run TestArchImport .`（`D:\AI\04-开发环境\Go\bin\go.exe`）。
 
 ## 构建与部署（唯一正解）
 
 ```powershell
 # 只编译（调试用，产物 tarkovmap.exe）
-$env:GOPROXY="https://goproxy.cn,direct"
-.\.build\go\bin\go.exe build -o tarkovmap.exe . ; .\.build\go\bin\go.exe vet ./... ; .\.build\go\bin\go.exe test ./...
+$env:GOPROXY="off"
+D:\AI\04-开发环境\Go\bin\go.exe build -o tarkovmap.exe . ; D:\AI\04-开发环境\Go\bin\go.exe vet ./... ; D:\AI\04-开发环境\Go\bin\go.exe test ./...
 
 # 正式出包（自动 bump 版本、生成 syso、停旧进程、起新进程）
 & powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Bump patch
@@ -82,7 +81,7 @@ $env:GOPROXY="https://goproxy.cn,direct"
 
 ## 扫任务链路
 
-`taskscan.go`：`scanShot` → `matchRowTasks`（按行带分组，scale 1.0 / 2.0 取行多者）→ `matchTasks` → `bestNameIn`。
+`internal/quest/taskscan.go`：`scanShot` → `matchRowTasks`（按行带分组，scale 1.0 / 2.0 取行多者）→ `matchTasks` → `bestNameIn`。
 匹配规则：包含关系 + 编辑距离，容差 `tolerance(name)` = <4字 0 / <6字 1 / <10字 2 / 其余 3。
 
 v1.0.4 修掉的三条**静默丢行**：
@@ -90,20 +89,20 @@ v1.0.4 修掉的三条**静默丢行**：
 2. 编号整个被吃掉（`惩罚者 - 1` → `惩罚者`），库里没有无编号名字 → 落进 unknown。`bestNameIn` 第二遍兜底：按 `stripDigits` 同名找候选，取 `taskLevelByName` 等级最低那段。
 3. `bestNameIn` 同距时先到先得，无编号短名字抢走带编号的行 → 改成同距挑**更长**的名字。
 
-`tasksync.go`：`pickTaskIDs` 只返回 **1 个** id（active 优先 → 未完成里等级最低 → 否则最低），杜绝「新起点」25/30/35/40 四段同时挂进行中。
+`internal/quest/tasksync.go`：`pickTaskIDs` 只返回 **1 个** id（active 优先 → 未完成里等级最低 → 否则最低），杜绝「新起点」25/30/35/40 四段同时挂进行中。
 `web/app-tasks.js`：`pickTaskByName` 同规则；`pruneMissingTasks` 在本轮 `page>=3 && matches>=8` 时才把没再出现的取消勾选（防掉页误删）。
-`taskscan_all.go`：每页滚 5 格；连续两页名字集合不变 → `finish("翻页没反应：把鼠标停到游戏里任务列表那一列上再点「全扫」")`。
+`internal/quest/taskscan_all.go`：每页滚 5 格；连续两页名字集合不变 → `finish("翻页没反应：把鼠标停到游戏里任务列表那一列上再点「全扫」")`。
 
 ## 验证手段
 
-- 截图回放：`taskscan_live_test.go` 的 `TestScanRealShots`，环境变量 `TARKOV_SHOT_DIR`（**必须显式设置**，
+- 截图回放：`internal/quest/taskscan_live_test.go` 的 `TestScanRealShots`，环境变量 `TARKOV_SHOT_DIR`（**必须显式设置**，
   没设或目录里没匹配图就 `t.Skip`）、`TARKOV_SHOT_GLOB`。
   `filepath.Glob` 里 `[` 必须配对，写 `[00-2*.png` 会 `syntax error in pattern`；用 `2026-11-30*00-2[78]*.png` 这种。
-  `.\.build\go\bin\go.exe test -run TestScanRealShots -v ./...`，末尾打「合计：命中 N 次 / 去重后 M 个任务」；
+  `D:\AI\04-开发环境\Go\bin\go.exe test -run TestScanRealShots -v ./...`，末尾打「合计：命中 N 次 / 去重后 M 个任务」；
   合计命中 0 条直接失败（OCR 跑通却一条没认出来 = 匹配链路坏了，不许绿灯）。
 - 单页 OCR 复核：`ocr.ps1`（Windows.Media.Ocr），`$env:OCR_IMAGE=<png 绝对路径>; $env:OCR_SCALE="1.0"; & powershell -NoProfile -ExecutionPolicy Bypass -File .\ocr.ps1`，输出 `---TEXT---` / `---ROWS---`（`x\ty\tw\th\ttext`，坐标已按 Scale 除回原图）。
 - 窗口像素验证：PowerShell `System.Drawing` `CopyFromScreen` + `GetPixel`，连拍多帧比 `distinct`。
-- 「抓一张」识别回归：`$env:TARKOV_PHONE_SHOT='<装备界面 png>'; .\.build\go\bin\go.exe test -run TestPhoneScanRealShot -v .`。
+- 「抓一张」识别回归：`$env:TARKOV_PHONE_SHOT='<装备界面 png>'; D:\AI\04-开发环境\Go\bin\go.exe test -run TestPhoneScanRealShot -v ./internal/phone`。
   **必须走 `ocrRowsMulti`**（1.0 + 2.0 两档合并），单跑 1.0 与手机上看到的不是同一套结果。
   基线：`2026-12-05[17-08]…_7.01 (0).png` → 98 行 / 命中 23 件 / 六次连跑一致。改匹配器先跑这条，
   数字变小说明丢件、变大要逐条核（`phoneLootRow.Text` 会带出认的那行原文）。
@@ -174,7 +173,7 @@ v1.0.4 修掉的三条**静默丢行**：
 - **带 `--inv` 的标记要同构**：`web/app.css` 里 `.qpin` / `.exit` / `.kdoor` 三者都必须写
   `translate(-50%,-50%) scale(var(--inv,1))`。少写 `scale` 就会随地图放大变成巨圆。
 - **静态资源改完必须重新出包**：`web/app.js` / `web/app.css` / `web/index.html` 都是 `//go:embed web/*`
-  （`main.go` 顶部那组 `//go:embed` 清单），服务端只读 embed、不读磁盘，浏览器强刷也没用。判断新脚本有没有真的加载，
+  （`embed.go` 顶部那组 `//go:embed` 清单），服务端只读 embed、不读磁盘，浏览器强刷也没用。判断新脚本有没有真的加载，
   看页面里某个新函数存不存在，别只看「刷新后好像变了」（本机没有 `node`，不能 `node --check`）。
 
 ## 地名文字层（v1.2.53 起）
@@ -208,7 +207,7 @@ v1.0.4 修掉的三条**静默丢行**：
 
 - 现状（v1.3.2 起）：**标准 windowed WebView2 + DirectComposition 视觉托管逐像素真透明** —— `Composition: true` + `PutDefaultBackgroundColor(A=0)` + 环境变量 `WEBVIEW2_DEFAULT_BACKGROUND_COLOR=0x00000000`，透明度在合成层逐像素生效：底板/建筑填充随 `--panel-alpha` / `--fill-alpha` 透明到 0%（直接看见游戏画面），而墙/路 `stroke`、房间号/地名 `<text>`、任务圈、红箭头与标题栏/底栏 **恒 100% 不透明**；v1.3.1 的整窗 `LWA_ALPHA` 淡化方案已彻底撤回（整窗乘 alpha 会把墙线一起冲淡）。
 - **Fixed Version 绕过 #5752 白底回归**：`third_party/go-webview2` 新增 `BrowserPath` 透传给 `CreateCoreWebView2EnvironmentWithOptions`，小地图优先加载程序目录下的微软官方 `webview2-runtime/`（133.0.3065.92 Fixed Version），目录不存在才回落系统 Evergreen（158 上 `PutDefaultBackgroundColor(A=0)` 不生效、页面是白底）；`webview2-runtime/` 已被 `.gitignore` 忽略、不进仓库。没有抓帧链路（`mini_backdrop.go`、`WDA_EXCLUDEFROMCAPTURE` 早已整文件移除）= **0% 抓帧 CPU**，录屏/串流里小地图**可见**；历史上两绘制源互相覆盖的闪帧（`PrintWindow → UpdateLayeredWindow` 每 160ms 推一帧 vs WebView2 自己的 DirectComposition）随那条链路一起消失，**别再把它加回来**。
-- `third_party\go-webview2\webview.go`：小地图不再要求 `Frameless` / `WS_POPUP` 无框，窗口按标准 windowed 创建；层级与点击穿透只由 `mini_window.go` 的样式位控制（`initLayered` 挂子类化 + 常驻 LAYERED，`applyMiniWindowState` 只切 `WS_EX_TRANSPARENT`）。
+- `third_party\go-webview2\webview.go`：小地图不再要求 `Frameless` / `WS_POPUP` 无框，窗口按标准 windowed 创建；层级与点击穿透只由 `internal/winos/mini_window.go` 的样式位控制（`initLayered` 挂子类化 + 常驻 LAYERED，`applyMiniWindowState` 只切 `WS_EX_TRANSPARENT`）。
 - 透明与热区：`miniOpacityMin = 0.0`（滑块 `min="0"`，底板/填充可拖到全透明），页面**取消双重乘透明**；`effectiveMiniAlpha` 只负责热区提亮 —— 穿透模式把顶部标题条/底栏热区提到 **95%**（不干扰游戏准星），非穿透模式悬停提亮，拖动滑块后 **1.5s 内保持实时透明预览**；全程 **零截屏**，录屏可见。
 - **「居中到某个点」只许走 `centerViewOn(u, v, zMin)`（v1.2.71）**：`u/v` 是相对**底图内容**的比例，
   系数必须是 `mapEl.offsetWidth/offsetHeight`，中心才是 `screenEl.clientWidth/Height`。
@@ -219,20 +218,23 @@ v1.0.4 修掉的三条**静默丢行**：
 
 ## 端点表
 
-**全部 54 个路由**（实测：41 条无方法限定 + 11 条 `POST /xxx` + 2 条 `GET /xxx`），按文件分组，新增端点请补进对应分组，
-别只写在代码里。另 `routes_items.go` 的 `serveImageDir` 用变量前缀挂了 `/item-icons/`、`/guide-images/`
-两个外部图片目录，算上它们共 56。
+**全部 57 个唯一路由**（实测：41 条无方法限定 + 13 条 `POST /xxx` + 3 条 `GET /xxx`），按文件分组，新增端点请补进对应分组，
+别只写在代码里。另 `internal/server/routes_items.go` 的 `serveImageDir` 用变量前缀挂了 `/item-icons/`、`/guide-images/`
+两个外部图片目录，算上它们共 **59**。
 
-**任务 / 数据（`routes_task.go`）**
+**任务 / 数据（`internal/server/routes_task.go`）**
 `/`（静态资源，`noCache` 包裹）、`/tasks.json`、`/keys.json`、`/tasks-selected`（GET/POST，**POST 只覆盖带过来的字段**）、
 `/close-prereqs`、`/scan-tasks`（POST，只扫最新一张）、`/scan-tasks-all`（GET 状态 / POST 开始）、
 `/task-points`、`/task-needs`、`/task-fir`、`/hideout-levels`、`/item-needs`、
 `/quest-events`（列日志里的任务事件；`?apply=1` 落盘，回包含 `added` / `failed` / **`accepted`**）
 
-**地图 / 定位（`routes_map.go`）**
+**地图 / 定位（`internal/server/routes_map.go`）**
 `/position`、`/route`、`/route-want`、`/manual-map`、`/manual-floor`、`/mini`
 
-**系统（`routes_system.go` / `diagnose.go`）**
+**健身房小游戏（`internal/server/routes_gym.go`）**
+`GET /gym/status`、`POST /gym/start`、`POST /gym/stop`
+
+**系统（`internal/server/routes_system.go` / `internal/server/diagnose.go`）**
 `/app-version`、`/quit`、`/topmost`、`/layers`、`/autoshot`、`/autoshot/test`、`/shotclean`、`/shotclean/run`、
 `/update-data`、`/update-status`、`/open-external`（只允许 http/https，窗口模式下打开外链）、`/open-screenshots`、
 `/peek`（POST，光标处取价；这个是**不弹浮层**的 HTTP 版，热键版走 `peekInteractive`）、
@@ -241,18 +243,17 @@ v1.0.4 修掉的三条**静默丢行**：
 `/data-sources`（**GET**，桌面/回环独有，返回 21 项核心数据文件当前生效来源 disk/embed、版本与校验值，
 只有文件名与元数据、不含本机绝对路径；清单在 `internal/assets/store.go` 的 `coreAssetNames`）
 
-**画面（`routes_gamma.go`）**
+**画面（`internal/server/routes_gamma.go`）**
 `/gamma`、`/gamma/apply`、`/gamma/reset`、`/hotkeys`（GET 列表 / POST 改键与总开关，实现在 `internal/winos/hotkeys.go`）。
 旧的 `POST /gamma/hotkey` 已删（与 `/hotkeys` 的 `enable` 写同一个值）。`/hotkeys` 的 POST 回包**必须带 `enabled`**，
 否则前端 `Object.assign` 后勾选框按旧值弹回，表现为「点了没反应」。
 
-**小地图 / 手机 / 语音（`internal/server/config.go`）**
-`/mini/state`（**不是** `/mini-window/state`，那是 404）、`/mini/backdrop`、`/mini/backdrop.jpg`、
-`/mini-window/toggle`、`/mini-window/reset-position`、`/mini-window/nudge`、`/mobile-links`、`/voice/`（磁盘优先、embed 兜底的 `.ogg` 语音包）
-—— 这组路由的注册代码**已从 `main.go` 迁到 `internal/server/config.go`**（`main.go` 只剩窗口侧装配），
-查 `Handle` 调用时必须同时扫 `internal\server\*.go`。
+**小地图 / 手机 / 语音（`internal/server/config.go` 与 `main.go`）**
+- `internal/server/config.go` 只注册：`/`（静态资源兜底）、`/mini/state`（**不是** `/mini-window/state`，那是 404）、`/voice/`（磁盘优先、embed 兜底的 `.ogg` 语音包）。
+- `main.go` 注册桌面独有路由：`/mini-window/toggle`、`/mini-window/reset-position`、`/mini-window/nudge`、`/mini/backdrop`、`/mini/backdrop.jpg`、`/mobile-links`（以及挂接 `desktop.Handle("/", app)`）。
+查 `Handle` 调用时必须同时扫根目录 `*.go` 与 `internal\server\*.go`。
 
-**手机行动面板（`routes_phone.go`）**
+**手机行动面板（`internal/server/routes_phone.go`）**
 `/phone/`（页面，含 `/phone/manifest.webmanifest`）、`/phone`（302 到带斜杠那个）、
 `/phone/board`（3 秒缓存，`?map=` 可指定）、`/phone/snap`（POST，抓图 OCR，**这是唯一抓图入口**；
 旧的 `GET /phone/scan` 已删，它只回上次抓图缓存、没人调）、
@@ -262,18 +263,18 @@ v1.0.4 修掉的三条**静默丢行**：
 
 **返回栈契约**：页面只暴露 `window.__back()`（true=已处理 / false=到底了），层级顺序写在 `web/phone.html` 的 `backLayer()`（放大图 → 任务详情 → 非本局 tab）。APK 的 `onBackPressed` 只负责转发，`'nojs'` 表示页面没这个函数（旧 exe）→ 退 WebView 历史。加新层只改 `backLayer()`。
 
-核对命令（**旧的 `grep -o 'HandleFunc("/[^"]*"'` 只数得到 2 条 —— 大量路由是 `mux.Handle("/x", …)` 或 `mux.HandleFunc("POST /x", …)`，正则漏了 `Handle(` 与方法前缀**；也**别只扫根目录 `*.go`**，`/mini/state`、`/voice/`、`/diagnose`、`/data-sources` 的注册点都在 `internal\server\`）：
+核对命令（**旧的 `grep -o 'HandleFunc("/[^"]*"'` 只数得到 2 条 —— 大量路由是 `mux.Handle("/x", …)` 或 `mux.HandleFunc("POST /x", …)`，正则漏了 `Handle(` 与方法前缀**；也**别只扫根目录 `*.go`**，`/mini/state`、`/voice/`、`/diagnose`、`/data-sources`、`/gym/*` 的注册点都在 `internal\server\`）：
 
 ```powershell
 Select-String -Path *.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*"([^"]*)"' -AllMatches |
   ForEach-Object { $_.Matches } | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
-# 实测 54 条；另 routes_items.go 的 serveImageDir 用变量前缀挂了 /item-icons/、/guide-images/（共 56）
+# 实测 57 条；另 internal/server/routes_items.go 的 serveImageDir 用变量前缀挂了 /item-icons/、/guide-images/（共 59）
 ```
 
 ## 截图清理与 HIPS 拦截（v1.2.75 起，改之前必读）
 
-`cleaner.go` 先走 `os.Remove`；删不掉的**不静默吞掉**，改成算清单、写 `清理截图.bat` 到程序目录，
-让用户双击一次（`cleaner_purge.go`）。
+`internal/automation/cleaner.go` 先走 `os.Remove`；删不掉的**不静默吞掉**，改成算清单、写 `清理截图.bat` 到程序目录，
+让用户双击一次（`internal/automation/cleaner_purge.go`）。
 
 - **为什么必须这样**：火绒 6.0 把本程序的整条进程树关进「只许写自己 exe 所在目录」的笼子。
   实测（2026-12-06）从 `TarkovLocalMap.exe` 起的进程，下面**全部 Access is denied**：
@@ -352,7 +353,7 @@ Select-String -Path *.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*"([
 - **撤离点是点位、不是长文字（v1.2.67 起）**：`#extracts` 的每个标签是 `.exit.pin`
   （17px 高、圆角胶囊），全名只在 `title` 里。
   `.pin` 不参与 `placeExitLabel` 的贴边夹取、也不进 `deconflictExitLabels`（叠在一起是真实地形重叠）。
-- **撤离点短名是人工表，不是算法（v1.2.69 起）**：`web/app.js` 的 `EXIT_SHORT_NAMES` 把
+- **撤离点短名是人工表，不是算法（v1.2.69 起）**：`web/app-extracts.js` 的 `EXIT_SHORT_NAMES` 把
   `extracts.json` 全部 **132 个唯一出口名**逐条映射到 1~4 字（少数英文名 6~8 字）短名，
   表里没有的新名字才走 `exitShortFallback()`（去括号 → 去「通往/前往」→ ≤4 字原样 →
   否则取类型词 → 否则前 3 字）。
@@ -364,8 +365,8 @@ Select-String -Path *.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*"([
   唯一一组合法同图同名是灯塔的「通往海岸线的路（PMC）」与「通往海岸线的路」—— 同一出口的
   PMC/Scav 双记录，坐标差 0.02‰，两条都叫「海岸线」是对的。
   **改短名不要靠重启 exe 试**（会反复弹窗打断用户）：改 `_probe/exit_short.json` 后跑
-  `python _probe/exit_verify.py`（直接从 `web/app.js` 抠表、按图查撞名），
-  `_probe/fix_short*.py` 再把表写回 `web/app.js`，最后一次性出包。
+  `python _probe/exit_verify.py`（直接从 `web/app-extracts.js` 抠表、按图查撞名），
+  `_probe/fix_short*.py` 再把表写回 `web/app-extracts.js`，最后一次性出包。
 - `POST /tasks-selected` 要 **`ids` 和 `done` 一起发**：只发 `{ids:[...]}` 会把 done 清成 0（缺的字段被 `filterTaskIDs(nil)` 变成空数组）。
 - 改 `tasks-selected.json` 前先 `Stop-Process`，常驻进程内存里拿着旧状态，下一拍会覆盖回去。
 
@@ -376,26 +377,24 @@ Select-String -Path *.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*"([
 | 东西 | 放哪 | 说明 |
 |---|---|---|
 | 交接入口 | `docs/` 顶层 | 只放 `HANDOFF-项目总览.md`、`HANDOFF-任务步骤连线.md`、`git-历史断层.md` 三份 |
-| 主题历史 / 单版踩坑笔记 | `docs/history/` | `history-*.md`、`questlog-history.md`、`voice-nav-history.md`、`v*.md`（旧手册在本地归档 `docs/archive/README-legacy.txt`，已不进 Git） |
+| 主题历史 / 单版踩坑笔记 | `docs/history/` | `history-*.md`、`questlog-history.md`、`voice-nav-history.md`、`v*.md` |
 | 一次性清理/调研/验收报告 | `docs/reports/` | 只读不改 |
 | 版本摘要 | `docs/releases/v1.x/v*.md` | 一版一个文件；索引在根目录 `CHANGELOG.md` |
-| 历史原件 | `docs/archive/` | 拆分前/重写前的完整备份，只读不改 |
 | 现场排查探针 | `_probe/` | 进程快照、闪窗日志、稳定性轮询；已 ignore |
 | 一次性实验脚本 | 别留项目里 | `pt*.py` / `tmp_patch*.py` 这类用完就删 |
-| 历史 exe | `backup/` | 只留最近 3 个，build.ps1 自动写 |
 | 验证截图 | `docs/shots/` | 小地图透明/对齐的历史实拍，按需引用 |
 
 `.build/gocache` 会长到 GB 级。清理时注意 GOCACHE / GOROOT **必须是 Windows 路径**，
 MSYS 的 `/c/...` 形式 go.exe 不认（会报 `cannot find GOROOT directory`）：
 
 ```bash
-export GOCACHE='C:\Users\XOS\Desktop\自定义\塔科夫地图\.build\gocache'
-export GOROOT='C:\Users\XOS\Desktop\自定义\塔科夫地图\.build\go'
-./.build/go/bin/go.exe clean -cache     # 1.7G -> 8K
+export GOCACHE='D:\AI\02-开发项目\tarkov-map\.build\gocache'
+export GOROOT='D:\AI\04-开发环境\Go'
+go clean -cache
 ```
 
 **别删根目录的磁盘 JSON**：`loadLayerFile` / `loadKeys` / `loadTasks` 都是
-**磁盘优先、embed 兜底**（`main.go` 的 `loadLayerFile`），所以下面这些是**可热替换的覆盖层**，
+**磁盘优先、embed 兜底**（`internal/assets/store.go` 的 `loadLayerFile`），所以下面这些是**可热替换的覆盖层**，
 删了会悄悄退回二进制里的旧数据：
 
 - 图层：`doors.json`、`loot.json`、`caches.json`、`spawns.json`、`switches.json`、`transits.json`、

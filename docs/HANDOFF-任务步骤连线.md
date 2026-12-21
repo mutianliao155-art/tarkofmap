@@ -31,42 +31,19 @@
 
 还有一处已修过的坑：`taskColor` 本来就有（别的功能在用），step 这套改名成 `stepTaskColor` 避免覆盖。
 
-## 没做完的（就这三件，崩在这里）
+## 已全部实现（2026-12-21 核对当前代码）
 
-### 1. 圈内改用「任务首字」代替步号
+| 项目 | 当前实现位置 |
+| --- | --- |
+| 1. 圈内用「任务首字」代替步号 | `web/app-layers.js` `stepNode()`（L425 起） |
+| 2. 连线默认隐藏，悬停/锁定才显示 | `web/app.css` L623–L628：`line.s-route` / `polygon.s-arrow` 默认 `opacity:0`，`#tasksteps.lit … .hi` 才亮 |
+| 3. 连线上加方向箭头并随缩放重算 | `web/app-layers.js` `placeArrow()`（L409）+ `web/app.js` L410–L416 的 `applyView()` 循环 |
 
-现在 `stepNode()` 里：
-```js
-num.textContent = group.length > 1 ? String(p.i) + '+' : String(p.i);
-```
+## 其他说明
 
-要改成任务名首字（中文取第一个汉字，英文取首字母大写）。同名冲突时退到第 2、3 个字，仍冲突再追加序号。
-
-**已知的尺寸算术（它最后算出来的结论，别再重算）：**
-- 屏幕像素 / poi 单位 ≈ **1.79**（实测，不是 `poiPer()` 返回值）
-- 当前圆点半径 `2.572` poi → 屏幕直径 **10.7px**，字号 `3.07` poi → 屏幕 **5.5px**，放汉字看不清
-- 目标：屏幕直径 16–18px（poi 半径 5.0–5.6），字屏幕 9–10px（poi 字号 ≈ 5.0）
-- 多步任务的点再大一点：poi 半径 6.0（屏幕直径 ≈ 21.5px）
-
-### 2. 连线默认隐藏，悬停才显示
-
-现在 `.s-route` 默认 `stroke-opacity:.42`，一直可见。要改成默认 0，只有 `.lit` 状态下的 `.hi` 才 0.95。
-
-改动点：`app.css:446` 那条规则。
-
-### 3. 连线上加箭头表示顺序
-
-计划是用**手绘三角形 polygon** 而不是 SVG `<marker>`（避免 marker id 冲突、也方便逐条控色）。每条线上取中点（或 60% 处）放一个小三角，朝向沿线段方向，size 跟着 `poiPer()/view.z` 缩放。
-
-新增 class `s-arrow`，在 `applyView()` 里和 `line.s-route` 一起重算尺寸（`app.js:637` 那段附近已有 `line.s-route` 的缩放循环，加进去即可）。
-
-## 其他注意事项
-
-- `app.js` 约 17 万字符、4000+ 行，改前先 `grep -n` 定位，别整文件读
-- 改 `app.js` 用 python 原地改（`io.open(...,encoding="utf-8")` + `assert old in s` 再 replace），改完必须起程序在浏览器里实测
-- 程序：`go build -trimpath -ldflags "-s -w"`（**不要**用 `-H windowsgui`，README 记过会产出控制台黑框），起在 `http://127.0.0.1:8787/`
-- 验证地图切 `#manual` select，`bigmap`（海关）和 `woods`（森林）任务步最多，用来测连线和箭头
-- 当前 `s-arrow` 出现 0 次、首字相关标识 0 次 —— 确认上述三件都没动过
+- 改前端后须通过 `.\build.ps1` 重新出包（服务端读 `//go:embed web/*`）。
+- 历史验证地图：`bigmap`（海关）和 `woods`（森林）任务步最多。
+- `app.js` 已按域拆分（含 `app-layers.js`、`app-tasks.js`、`app-route.js` 等），定位符号时请先按文件搜索。
 
 ## 已知的地图数据字段
 

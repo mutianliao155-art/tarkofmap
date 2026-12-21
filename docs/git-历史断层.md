@@ -15,15 +15,10 @@ f7a6ed2  2026-11-28 17:18  refactor: 拆 handler 与前端单文件，补 UTF-8 
 36e7280  2026-11-28 17:04  初始提交：地图 + 任务同步 + 攻略，作为后续重构的基线
 ```
 
-- 分支：`master`
-- tag：`v1.0.0`（指向 `317e7b0`，annotated tag 对象 `47c9be8`）
-- 对象总量：563 loose / 380 in-pack，仓库 13.58 MiB（pack 6.49 MiB）
-- `git fsck --lost-found` 只有那一个悬空 tag（就是 `v1.0.0` 的 tag 对象），**没有悬空 commit** ——
-  即没有「被 reset 掉、还能捡回来」的中间提交。
-- `git stash list` 空，`git reflog` 只有这 5 条。
-
-**时间跨度**：`36e7280`（11-28）→ `5826d3b`（12-09），中间 11 天、84 个版本号（v1.1.0…v1.2.84）
-全部落在**一个提交**里。
+- 分支：`master`（当前共 **58 个提交**，最新提交 `0a53d57`）
+- tag：`v1.0.0`、`v1.3.0`、`v1.3.13`、`v1.3.14`、`v1.3.15`
+- 早期 5 个提交中，`36e7280`（11-28）→ `5826d3b`（12-09）之间 11 天、84 个版本号（v1.1.0…v1.2.84）
+全部落在**一个提交**里；从 `5826d3b` 起按「一版一提交」持续累积至今。
 
 ---
 
@@ -31,9 +26,8 @@ f7a6ed2  2026-11-28 17:18  refactor: 拆 handler 与前端单文件，补 UTF-8 
 
 ### 1. 没有源码快照
 
-- `backup/` 里只有 **3 个编译后的 exe**：
-  `TarkovLocalMap.exe.20261208-131318`（24.73 MB）、`.20261208-132304`（23.12 MB）、`.20261209-083705`（23.12 MB）
-- 构建用 `-ldflags "-H windowsgui -s -w"`（`build.ps1:103-107`），**`-s -w` 已剥掉符号表与调试信息**，
+- 工作区当前没有 `backup/` 目录或历史源码归档。
+- 构建用 `-ldflags "-H windowsgui -s -w"`，**`-s -w` 已剥掉符号表与调试信息**，
   二进制里不含可反推的源码结构。
 - 全盘扫描 `*.zip` / `*.7z` / `*.tar` / `*.tar.gz`（排除 `.build`、`webview2*`、`node_modules`）：
   **零结果**。
@@ -46,7 +40,7 @@ f7a6ed2  2026-11-28 17:18  refactor: 拆 handler 与前端单文件，补 UTF-8 
 |---|---|
 | 2026-12-09 01:55 | `docs/HANDOFF-项目总览.md`（新建） |
 | 2026-12-09 08:32 | `AGENTS.md` |
-| 2026-12-09 08:34 | `cleaner_test.go` `phone.go` `taskfir.go` `taskneeds.go` `taskpoints.go` |
+| 2026-12-09 08:34 | `internal/automation/cleaner_test.go` `internal/phone/phone.go` `internal/quest/taskfir.go` `internal/quest/taskneeds.go` `internal/quest/taskpoints.go` |
 | 2026-12-09 08:36 | `version.go` `versioninfo.json` `rsrc_windows_amd64.syso` |
 
 `app.log` 只保留最近几版启动行（v1.2.83 / v1.2.84 / v1.2.85），更早的已被轮转掉。
@@ -65,7 +59,7 @@ f7a6ed2  2026-11-28 17:18  refactor: 拆 handler 与前端单文件，补 UTF-8 
 |---|---|---|
 | v1.1.0→v1.2.84 的逐版本 diff | **不能** | 无源码快照 |
 | v1.1.0→v1.2.84 的逐版本提交 | **不能** | 同上；伪造提交只会制造假历史 |
-| 版本清单与每版改了什么（文档级） | **已经补完** | `CHANGELOG.md` 索引 55 行覆盖 v1.0.0→v1.2.84（版本号合并成段，如 `v1.2.78-1.2.82`），链接全部有效 |
+| 版本清单与每版改了什么（文档级） | **已经补完** | `CHANGELOG.md` 索引覆盖 v1.0.0→v1.3.17（共 63 个版本说明文件），链接全部有效 |
 | 每版的根因与踩坑 | **已经补完** | `docs/history/` 共 9 个主题文件 |
 | v1.2.85 及以后的分版本历史 | **可以，且已开始** | 从 `5826d3b` 起，每版一个提交 |
 

@@ -15,12 +15,12 @@
 | 小地图 | 独立子进程运行的置顶透明悬浮窗，仅渲染当前地图、撤离点与玩家位置标记 |
 | 手机面板 | 通过局域网页面提供出战准备、拾取判断与 OCR 截图查询功能 |
 | 物品与取价 | 物品库 `items.json` 收录 4,993 件物品及兑换/制造配方；支持 `/peek` 光标处物品取价 |
-| 语音导航与亮度调节 | 内置 `voice/` 目录 296 段 Opus 语音片段；通过 `gamma.go` 调节显示器伽马/亮度 |
+| 语音导航与亮度调节 | 内置 `voice/` 目录 296 段 Opus 语音片段；通过 `internal/winos/gamma.go` 调节显示器伽马/亮度 |
 
 ## 环境要求
 
 - **操作系统**：Windows（依赖 WebView2）。程序优先加载同级目录下的 `webview2-runtime/`（Microsoft Fixed Version 运行时），目录不存在时回退至系统 Evergreen 运行时。该目录已在 `.gitignore` 中排除。
-- **Go**：需 Go 1.22 及以上（`go.mod` 声明 `go 1.22`，当前开发验证环境为 `go1.23.4 windows/amd64`）。仓库内默认使用自带工具链 `.\.build\go\bin\go.exe`（`build.ps1` 与之保持一致）。
+- **Go**：需 Go 1.22 及以上（`go.mod` 声明 `go 1.22`，当前开发验证环境为 `go1.23.4 windows/amd64`）。默认使用工具链 `D:\AI\04-开发环境\Go\bin\go.exe`（`build.ps1` 使用 `-ToolchainRoot 'D:\AI\04-开发环境'` 与离线 `$env:GOPROXY='off'`）。
 - **PowerShell**：构建与辅助脚本均使用 `powershell`（Windows PowerShell 5.1）。
 - **Python**：仅在重新生成数据（`tools/*.py`）或执行前端契约校验脚本时使用。
 
@@ -44,8 +44,8 @@
 日常开发快速编译与校验：
 
 ```powershell
-$env:GOPROXY="https://goproxy.cn,direct"
-.\.build\go\bin\go.exe build -o tarkovmap.exe . ; .\.build\go\bin\go.exe vet ./... ; .\.build\go\bin\go.exe test ./...
+$env:GOPROXY='off'
+D:\AI\04-开发环境\Go\bin\go.exe build -o tarkovmap.exe . ; D:\AI\04-开发环境\Go\bin\go.exe vet ./... ; D:\AI\04-开发环境\Go\bin\go.exe test ./...
 ```
 
 启动方式：双击 `启动地图.vbs`（无控制台窗口启动，等价于直接运行 `TarkovLocalMap.exe`）。部署后请勿继续运行临时调试产物 `tarkovmap.exe`，否则其占用的 `127.0.0.1:8787` 端口会导致后续出包健康检查失败。
@@ -59,9 +59,9 @@ $env:GOPROXY="https://goproxy.cn,direct"
 
 | 路径 | 说明 |
 | --- | --- |
-| 根目录 `*.go` | 仅保留 3 个 `package main` 入口文件：`main.go`（启动流程与 13 个子包装配）、`embed.go`（`//go:embed` 清单与 `voiceFSFolder()`）、`version.go`（版本常量）；另有 6 个横切集成测试。业务实现均位于 `internal/` 下，仅允许根目录单向依赖子包 |
-| `internal/` | L0～L4 共 13 个分层子包，遵循单向无环依赖：L0 基础设施（`fsutil`、`security`、`assets`、`ocr`）；L1 数据层（`catalog`、`mapstate`）；L2 领域层（`peek`、`updater`、`automation`、`quest`）；L3 平台层（`phone`、`winos`）；L4 装配层（`server`，含 6 个 `routes_*.go` 与 51 条唯一路由） |
-| `web/app-*.js`、`web/app.js` | 主页面业务逻辑，按三层约定顺序加载的 14 个零构建链脚本（`//go:embed web/*`）；`app-state.js` 提供 `window.TarkovState` 六分域状态容器 |
+| 根目录 `*.go` | 仅保留 3 个 `package main` 入口文件：`main.go`（启动流程与 14 个子包装配）、`embed.go`（`//go:embed` 清单与 `voiceFSFolder()`）、`version.go`（版本常量）；另有 7 个根目录测试文件。业务实现均位于 `internal/` 下，仅允许根目录单向依赖子包 |
+| `internal/` | L0～L4 共 14 个分层子包，遵循单向无环依赖：L0 基础设施（`fsutil`、`security`、`assets`、`ocr`）；L1 数据层（`catalog`、`mapstate`）；L2 领域层（`peek`、`updater`、`automation`、`quest`、`gym`）；L3 平台层（`phone`、`winos`）；L4 装配层（`server`，含 7 个 `routes_*.go` 与 57 条唯一路由，另加 2 个动态静态目录前缀） |
+| `web/` 脚本 | `web/` 共 14 个 `.js` 脚本（零构建链、`//go:embed web/*`），其中 `app-*.js` + `app.js` 10 个，另有 `qr.js`、`ui-shell.js`、`items-ui.js`、`task-tree.js`；`app-state.js` 提供 `window.TarkovState` 六分域状态容器 |
 | `web/app.css`、`web/*.html`、`web/items-ui.js`、`web/task-tree.js`、`web/ui-shell.js`、`web/qr.js`、`web/manifest.webmanifest` | 主页面样式与结构、小地图页面、手机面板与 PWA 清单、物品库及任务树模块 |
 | `maps/` | 地图底图：15 张 `.svg` 与 20 张楼层 `.png` |
 | `voice/` | 语音导航音频片段（296 段 `.ogg`）与 `pack.json` |
@@ -74,7 +74,7 @@ $env:GOPROXY="https://goproxy.cn,direct"
 
 ## 版本管理
 
-`version.go` 中的 `appVersion` 是版本号的唯一来源（当前 **1.3.16**），由 `build.ps1` 同步更新至 `versioninfo.json` 与 `rsrc_windows_amd64.syso`，请勿手动单独修改其中某一文件。详细变更记录见 `CHANGELOG.md` 与 `docs/releases/v1.x/v*.md`。
+`version.go` 中的 `appVersion` 是版本号的唯一来源（当前 **1.3.17**），由 `build.ps1` 同步更新至 `versioninfo.json` 与 `rsrc_windows_amd64.syso`，请勿手动单独修改其中某一文件。详细变更记录见 `CHANGELOG.md` 与 `docs/releases/v1.x/v*.md`。
 
 ## 相关文档
 
