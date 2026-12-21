@@ -1792,8 +1792,8 @@ try {
   }
 } catch (e) { /* matchMedia 不存在时按普通浏览器处理 */ }
 
-// boardSeq 是「请求代次」：每次发请求自增，回包时代次已经不是最新就直接丢掉。
-// 手选图（force 带 ?map=）和 3 秒轮询会同时在飞，没有这个令牌时晚到的旧回包会把新图覆盖回去。
+// 普通轮询复用当前代次，只有强制刷新才能使在途回包失效。
+let boardFlight = null;
 let boardSeq = 0;
 let boardFail = 0;          // 连续失败次数：一次失败多半是撞上换档，连着两次才算真断
 const LINK_FAIL_SHOW = 2;
@@ -1824,10 +1824,16 @@ function tickElapsed() {
 
 async function loadBoard(force) {
   if (document.hidden && !force) return;
-  const seq = ++boardSeq;
+  if (boardFlight && !force) return;
+  if (force) {
+    boardSeq++;
+    if (boardFlight) boardFlight.abort();
+  }
+  const seq = boardSeq;
   const url = 'board' + (force && state.board && state.board.map
     ? '?map=' + encodeURIComponent(state.board.map) : '');
   const ctl = new AbortController();
+  boardFlight = ctl;
   const timer = setTimeout(() => ctl.abort(), BOARD_TIMEOUT);   // 防休眠/弱网下永久挂着
   try {
     const headers = {};
@@ -1857,6 +1863,7 @@ async function loadBoard(force) {
     if (boardFail >= LINK_FAIL_SHOW) syncLinkBar();
   } finally {
     clearTimeout(timer);
+    if (boardFlight === ctl) boardFlight = null;
   }
 }
 
