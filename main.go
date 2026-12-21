@@ -44,7 +44,7 @@ func loadPhoneItems() *catalog.ItemIndex {
 // screenshots-folder.txt > 自动探测系统实际文档目录（含重定向）下的
 // `Escape from Tarkov\Screenshots`」，实现与单测都在 internal/mapstate/shotfolder*.go。
 
-// init 集中完成全部 13 个 internal/* 子包的启动装配（T12 方案 A 收官：原来散在
+// init 集中完成全部 14 个 internal/* 子包的启动装配（T12 方案 A 收官：原来散在
 // 12 个 *_bridge.go 里的注入与钩子绑定全部收编到这里）。
 //
 // 为什么放在 init 而不是 main()：根目录的横切测试（main_test.go / p2_ux_test.go …）
@@ -134,7 +134,7 @@ func openBookmark() {
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "--gym" {
-		if err := gym.RunRound(os.Args[2:], peek.CaptureRect); err != nil {
+		if err := gym.RunRound(os.Args[2:], peek.CaptureRect, peek.GrabRegion); err != nil {
 			winos.MessageBox(err.Error(), "健身房提示")
 		}
 		return

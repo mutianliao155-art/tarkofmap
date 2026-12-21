@@ -17,11 +17,15 @@ type Frame struct {
 	Focused           bool
 }
 
+// RectFunc computes a clamped local capture rectangle (matching peek.CaptureRect).
+type RectFunc func(cx, cy, sw, sh, w, h int) (x, y, rw, rh int)
+
+// GrabFunc captures a physical screen region as RGBA (matching peek.GrabRegion).
+type GrabFunc func(x, y, w, h int) (*image.RGBA, error)
+
 // CaptureAdapter accepts an existing, read-only screenshot implementation.
 // Geometry must query current client coordinates and foreground status without
 // cached focus results. Grab must return a local ROI image, without resampling.
-// The supplied peek implementation currently has no exported pixel capture API;
-// this adapter deliberately does not bypass package visibility.
 type CaptureAdapter struct {
 	Geometry func(context.Context) (image.Rectangle, bool, error)
 	Grab     func(context.Context, image.Rectangle) (image.Image, error)

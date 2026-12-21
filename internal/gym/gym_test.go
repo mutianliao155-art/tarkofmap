@@ -186,6 +186,72 @@ func TestInvalidConfig(t *testing.T) {
 	if _, err := New(c); err == nil {
 		t.Fatal("negative reaction time accepted")
 	}
+	for _, cx := range []float64{0.2, 0.8} {
+		c = DefaultConfig()
+		c.CenterX = cx
+		c.MaxRadius = 0.45
+		if _, err := New(c); err == nil {
+			t.Fatalf("out-of-bounds scanline accepted for CenterX=%v MaxRadius=%v", cx, c.MaxRadius)
+		}
+	}
+}
+
+func TestStripFrameDetection(t *testing.T) {
+	full := hexFrame(480, 60, 140, color.RGBA{230, 230, 230, 255})
+	strip := image.NewRGBA(image.Rect(0, 0, 480, 3))
+	for y := 0; y < 3; y++ {
+		for x := 0; x < 480; x++ {
+			strip.SetRGBA(x, y, full.RGBAAt(x, 239+y))
+		}
+	}
+	o, err := Detect(strip, DefaultConfig())
+	if err != nil {
+		t.Fatalf("strip detect failed: %v", err)
+	}
+	if math.Abs(o.Target-60) > 2 || math.Abs(o.Moving-140) > 2 {
+		t.Fatalf("unexpected strip observation: %+v", o)
+	}
+}
+
+func TestPredictorRetainsCurrentSampleOnReset(t *testing.T) {
+	c := DefaultConfig()
+	base := time.Unix(100, 0)
+	p := predictor{}
+	for i := 0; i < 3; i++ {
+		p.add(base.Add(time.Duration(i)*20*time.Millisecond), Observation{Target: 30, Moving: 100 - float64(i)*2}, c)
+	}
+	// Huge gap triggers reset, but the new valid frame must be retained as seed.
+	tNew := base.Add(time.Second)
+	if _, ok := p.add(tNew, Observation{Target: 30, Moving: 90}, c); ok {
+		t.Fatal("gap frame should not emit prediction")
+	}
+	if len(p.samples) != 1 || !p.samples[0].at.Equal(tNew) || p.samples[0].moving != 90 {
+		t.Fatalf("expected current valid sample retained, got %+v", p.samples)
+	}
+}
+
+func TestParseGymArgsAndNilAdapters(t *testing.T) {
+	lead, err := parseGymArgs(nil)
+	if err != nil || lead != 150*time.Millisecond {
+		t.Fatalf("default args got lead=%v err=%v", lead, err)
+	}
+	if lead, err = parseGymArgs([]string{"0ms"}); err != nil || lead != 0 {
+		t.Fatalf("0ms args got lead=%v err=%v", lead, err)
+	}
+	if _, err = parseGymArgs([]string{"notaduration"}); err == nil {
+		t.Fatal("invalid duration accepted")
+	}
+	if _, err = parseGymArgs([]string{"100ms", "extra"}); err == nil {
+		t.Fatal("extra arg accepted")
+	}
+	dummyRect := func(cx, cy, sw, sh, w, h int) (int, int, int, int) { return 0, 0, w, h }
+	dummyGrab := func(x, y, w, h int) (*image.RGBA, error) { return image.NewRGBA(image.Rect(0, 0, w, h)), nil }
+	if err := RunRound(nil, nil, dummyGrab); err == nil {
+		t.Fatal("nil rect accepted")
+	}
+	if err := RunRound(nil, dummyRect, nil); err == nil {
+		t.Fatal("nil grab accepted")
+	}
 }
 
 func TestJitterDropAndDeadline(t *testing.T) {

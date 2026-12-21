@@ -45,7 +45,7 @@
 | L2 领域层 | `peek` | `fsutil`、`ocr`、`catalog` |
 | L2 领域层 | `quest` | `assets`、`fsutil`、`ocr`、`mapstate`、`automation`（唯一一条合法同层边） |
 | L3 平台层 | `phone`、`winos` | L0–L2 全部：`assets`、`fsutil`、`ocr`、`security`、`catalog`、`mapstate`、`automation`、`updater`、`gym`、`peek`、`quest` |
-| L4 装配层 | `server` | L0–L3 全部（上面十个 + `phone`、`winos`） |
+| L4 装配层 | `server` | L0–L3 全部（上面十一个 + `phone`、`winos`） |
 
 `catalog` 的白名单要 `ocr`：它的匹配引擎（`match.go` 的 `LabelSegments` / `MatchSplitLabel`）直接拿
 `ocr.Row` / `ocr.Word` 当入参类型，而 `ocr` 是 L0，所以这条边仍是「只许 L0」。

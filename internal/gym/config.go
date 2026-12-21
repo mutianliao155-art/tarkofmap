@@ -38,6 +38,7 @@ func (c Config) Validate() error {
 	}
 	if c.CenterX <= 0 || c.CenterX >= 1 || c.CenterY <= 0 || c.CenterY >= 1 ||
 		c.MinRadius <= 0 || c.MaxRadius <= c.MinRadius || c.MaxRadius >= .5 ||
+		c.CenterX-c.MaxRadius < 0 || c.CenterX+c.MaxRadius > 1 ||
 		c.Contrast <= 0 || c.Contrast > 255 || c.SymmetryPX <= 0 || c.ResidualPX <= 0 {
 		return fmt.Errorf("gym: invalid calibration")
 	}
@@ -47,4 +48,19 @@ func (c Config) Validate() error {
 		return fmt.Errorf("gym: invalid timing configuration")
 	}
 	return nil
+}
+
+// parseGymArgs parses optional --gym CLI arguments into a reaction lead duration.
+func parseGymArgs(args []string) (time.Duration, error) {
+	if len(args) > 1 {
+		return 0, fmt.Errorf("用法 --gym [150ms]")
+	}
+	if len(args) == 0 {
+		return DefaultConfig().ReactionLead, nil
+	}
+	lead, err := time.ParseDuration(args[0])
+	if err != nil {
+		return 0, err
+	}
+	return lead, nil
 }

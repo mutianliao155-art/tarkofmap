@@ -1,143 +1,189 @@
+//go:build windows
+
 package gym
 
 import (
+	"context"
 	"errors"
 	"image"
+	"math"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 	"unsafe"
 )
 
-var user = syscall.NewLazyDLL("user32.dll")
-var gdi = syscall.NewLazyDLL("gdi32.dll")
-var beep = syscall.NewLazyDLL("kernel32.dll").NewProc("Beep")
+var (
+	user32   = syscall.NewLazyDLL("user32.dll")
+	kernel32 = syscall.NewLazyDLL("kernel32.dll")
 
-//go:uintptrescapes
-func win(d *syscall.LazyDLL, n string, args ...uintptr) uintptr {
-	r, _, _ := d.NewProc(n).Call(args...)
-	return r
-}
+	procGetForegroundWindow        = user32.NewProc("GetForegroundWindow")
+	procGetWindowTextW             = user32.NewProc("GetWindowTextW")
+	procGetClientRect              = user32.NewProc("GetClientRect")
+	procClientToScreen             = user32.NewProc("ClientToScreen")
+	procCreateWindowExW            = user32.NewProc("CreateWindowExW")
+	procDestroyWindow              = user32.NewProc("DestroyWindow")
+	procSetLayeredWindowAttributes = user32.NewProc("SetLayeredWindowAttributes")
+	procShowWindow                 = user32.NewProc("ShowWindow")
+	procUpdateWindow               = user32.NewProc("UpdateWindow")
+	procBeep                       = kernel32.NewProc("Beep")
+)
 
 func foreground() (uintptr, image.Rectangle) {
-	h := win(user, "GetForegroundWindow")
+	h, _, _ := procGetForegroundWindow.Call()
+	if h == 0 {
+		return 0, image.Rectangle{}
+	}
 	var title [256]uint16
-	win(user, "GetWindowTextW", h, uintptr(unsafe.Pointer(&title[0])), 256)
+	procGetWindowTextW.Call(h, uintptr(unsafe.Pointer(&title[0])), 256)
 	if syscall.UTF16ToString(title[:]) != "Escape from Tarkov" {
 		return 0, image.Rectangle{}
 	}
 	var rc [4]int32
 	var pt [2]int32
-	if win(user, "GetClientRect", h, uintptr(unsafe.Pointer(&rc))) == 0 || win(user, "ClientToScreen", h, uintptr(unsafe.Pointer(&pt))) == 0 {
+	okRect, _, _ := procGetClientRect.Call(h, uintptr(unsafe.Pointer(&rc)))
+	okPt, _, _ := procClientToScreen.Call(h, uintptr(unsafe.Pointer(&pt)))
+	if okRect == 0 || okPt == 0 {
 		return 0, image.Rectangle{}
 	}
 	return h, image.Rect(0, 0, int(rc[2]), int(rc[3])).Add(image.Pt(int(pt[0]), int(pt[1])))
 }
 
-// Same SRCCOPY path as peek.grabScreenPixels. Only copy three center rows.
-func strip(x, y, w int) *image.RGBA {
-	dc := win(user, "GetDC", 0)
-	if dc == 0 {
-		return nil
-	}
-	defer win(user, "ReleaseDC", 0, dc)
-	mem := win(gdi, "CreateCompatibleDC", dc)
-	if mem == 0 {
-		return nil
-	}
-	defer win(gdi, "DeleteDC", mem)
-	header := [11]int32{40, int32(w), -3, 1 | 32<<16}
-	var bits unsafe.Pointer
-	bm := win(gdi, "CreateDIBSection", dc, uintptr(unsafe.Pointer(&header)), 0, uintptr(unsafe.Pointer(&bits)), 0, 0)
-	if bm == 0 {
-		return nil
-	}
-	defer win(gdi, "DeleteObject", bm)
-	old := win(gdi, "SelectObject", mem, bm)
-	if old == 0 || bits == nil {
-		return nil
-	}
-	defer win(gdi, "SelectObject", mem, old)
-	if win(gdi, "BitBlt", mem, 0, 0, uintptr(w), 3, dc, uintptr(x), uintptr(y), 0xcc0020) == 0 || win(gdi, "GdiFlush") == 0 {
-		return nil
-	}
-	im := image.NewRGBA(image.Rect(0, 0, w, 3))
-	p := unsafe.Slice((*byte)(bits), w*12)
-	for i := 0; i < len(p); i += 4 {
-		im.Pix[i], im.Pix[i+1], im.Pix[i+2], im.Pix[i+3] = p[i+2], p[i+1], p[i], 255
-	}
-	return im
-}
-
-// White STATIC popup: no activation, no input handling, outside the sample row.
+// White STATIC popup: no activation, no input handling, positioned outside the sample row.
 func flash(r image.Rectangle) {
 	class, _ := syscall.UTF16PtrFromString("STATIC")
-	h := win(user, "CreateWindowExW", 0x080800A8, uintptr(unsafe.Pointer(class)), 0, 0x80000006, uintptr(r.Min.X+r.Dx()/2-48), uintptr(r.Min.Y+r.Dy()/4), 96, 16, 0, 0, 0, 0)
+	h, _, _ := procCreateWindowExW.Call(
+		0x080800A8,
+		uintptr(unsafe.Pointer(class)),
+		0,
+		0x80000006,
+		uintptr(r.Min.X+r.Dx()/2-48),
+		uintptr(r.Min.Y+r.Dy()/4),
+		96,
+		16,
+		0, 0, 0, 0,
+	)
 	if h == 0 {
 		return
 	}
-	defer win(user, "DestroyWindow", h)
-	win(user, "SetLayeredWindowAttributes", h, 0, 230, 2)
-	win(user, "ShowWindow", h, 4)
-	win(user, "UpdateWindow", h)
+	defer procDestroyWindow.Call(h)
+	procSetLayeredWindowAttributes.Call(h, 0, 230, 2)
+	procShowWindow.Call(h, 4)
+	procUpdateWindow.Call(h)
 	time.Sleep(75 * time.Millisecond)
 }
 
-// RunRound waits for the game once, then cancels on any focus or geometry change.
-func RunRound(args []string, rect func(int, int, int, int, int, int) (int, int, int, int)) error {
+// isFatalCaptureError distinguishes blank/exclusive-fullscreen or focus/geometry
+// failures (which should abort with feedback) from transient single-frame detection misses.
+func isFatalCaptureError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "画面全黑") ||
+		strings.Contains(msg, "纯色") ||
+		strings.Contains(msg, "focus lost") ||
+		strings.Contains(msg, "geometry changed") ||
+		strings.Contains(msg, "client changed")
+}
+
+// RunRound waits for the game window once, captures read-only 3-row strips via CaptureAdapter
+// backed by the injected peek.CaptureRect + peek.GrabRegion functions, and plays one audio/visual
+// cue before returning. Never generates input or reads game memory.
+func RunRound(args []string, rect RectFunc, grab GrabFunc) error {
+	if rect == nil || grab == nil {
+		return errors.New("gym: 截图适配函数未注入")
+	}
+	lead, err := parseGymArgs(args)
+	if err != nil {
+		return err
+	}
 	cfg := DefaultConfig()
-	if len(args) > 1 {
-		return errors.New("用法 --gym [150ms]")
-	}
-	if len(args) == 1 {
-		lead, err := time.ParseDuration(args[0])
-		if err != nil {
-			return err
-		}
-		cfg.ReactionLead = lead
-	}
+	cfg.ReactionLead = lead
 	e, err := New(cfg)
 	if err != nil {
 		return err
 	}
+	// Strip captures are already centered vertically on cfg.CenterY of the game client rect,
+	// so Detect scans the middle row (0.5) of the 3-row strip.
+	detectCfg := cfg
+	detectCfg.CenterY = 0.5
+
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	e.Arm()
+
 	var target uintptr
 	var client image.Rectangle
-	for end := time.Now().Add(45 * time.Second); time.Now().Before(end); {
-		time.Sleep(8 * time.Millisecond)
+
+	deadline := time.Now().Add(45 * time.Second)
+	for time.Now().Before(deadline) {
 		h, r := foreground()
-		if target == 0 {
-			if h == 0 || r.Dy() < 300 || r.Dx() < 300 {
-				continue
-			}
+		if h != 0 && r.Dy() >= 300 && r.Dx() >= 300 {
 			target, client = h, r
+			break
 		}
-		if h != target || r != client {
+		time.Sleep(8 * time.Millisecond)
+	}
+	if target == 0 {
+		return nil
+	}
+
+	adapter := CaptureAdapter{
+		Now: time.Now,
+		Geometry: func(context.Context) (image.Rectangle, bool, error) {
+			h, r := foreground()
+			if h == 0 || h != target {
+				return image.Rectangle{}, false, nil
+			}
+			return r, true, nil
+		},
+		Grab: func(_ context.Context, r image.Rectangle) (image.Image, error) {
+			cy := int(math.Round(cfg.CenterY * float64(r.Dy()-1)))
+			cx := int(math.Round(cfg.CenterX * float64(r.Dx()-1)))
+			x, y, w, h := rect(cx, cy, r.Dx(), r.Dy(), min(r.Dx(), r.Dy())/2, 3)
+			return grab(x+r.Min.X, y+r.Min.Y, w, h)
+		},
+	}
+
+	e.Arm()
+	e.cfg.CenterY = detectCfg.CenterY
+
+	for time.Now().Before(deadline) {
+		time.Sleep(8 * time.Millisecond)
+		f, cerr := adapter.Capture(context.Background())
+		if cerr != nil {
+			if isFatalCaptureError(cerr) {
+				return cerr
+			}
+			h, r := foreground()
+			if h != target || r != client {
+				return nil
+			}
+			continue
+		}
+		if f.Client != client {
 			return nil
 		}
-		x, y, w, _ := rect(r.Dx()/2, r.Dy()/2, r.Dx(), r.Dy(), min(r.Dx(), r.Dy())/2, 3)
-		start := time.Now()
-		im := strip(x+r.Min.X, y+r.Min.Y, w)
-		if im == nil {
-			return errors.New("GDI 截取失败")
+		cue, serr := e.Step(f, time.Now())
+		if isFatalCaptureError(serr) {
+			return serr
 		}
-		f := Frame{Image: im, Client: r, Focused: true, Started: start, Finished: time.Now()}
-		cue, _ := e.Step(f, time.Now())
 		if cue == nil {
 			if e.fired {
 				return nil
 			}
 			continue
 		}
-		time.Sleep(time.Until(cue.DispatchAt))
-		h, r = foreground()
+		if wait := time.Until(cue.DispatchAt); wait > 0 {
+			time.Sleep(wait)
+		}
+		h, r := foreground()
 		if h != target || r != client || time.Since(cue.DispatchAt) > cfg.LateTolerance || !time.Now().Before(cue.Arrival) {
 			return nil
 		}
 		done := make(chan struct{})
-		go func() { defer close(done); beep.Call(1050, 55) }()
+		go func() { defer close(done); procBeep.Call(1050, 55) }()
 		flash(r)
 		<-done
 		return nil

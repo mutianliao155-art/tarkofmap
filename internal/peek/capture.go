@@ -135,6 +135,23 @@ func CaptureRect(cx, cy, sw, sh, w, h int) (x, y, rw, rh int) {
 	return x, y, rw, rh
 }
 
+// GrabRegion 抓取屏幕指定物理矩形（x, y, w, h）并返回 RGBA 图像。
+// 内部直接复用 grabScreenPixels（含 CAPTUREBLT 与零 GDI 泄漏 defer）及 checkNotBlank，
+// 独占全屏全黑或纯色时返回明确错误，不写磁盘。
+func GrabRegion(x, y, w, h int) (*image.RGBA, error) {
+	if w <= 0 || h <= 0 {
+		return nil, fmt.Errorf("无效截图尺寸（%d×%d）", w, h)
+	}
+	rgba, err := grabScreenPixels(x, y, w, h)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkNotBlank(rgba, w, h); err != nil {
+		return nil, err
+	}
+	return &image.RGBA{Pix: rgba, Stride: w * 4, Rect: image.Rect(0, 0, w, h)}, nil
+}
+
 // captureAroundCursor 以光标为中心抓一块 w×h 的屏幕，编码成 PNG 落到临时目录。
 //
 // 返回的 cursorRelX / cursorRelY 是[光标在**这张图**里的相对位置]（0~1）。
