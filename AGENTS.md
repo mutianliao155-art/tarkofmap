@@ -41,6 +41,7 @@
 | L1 数据层 | `catalog` | `assets`、`fsutil`、`ocr` |
 | L1 数据层 | `mapstate` | `fsutil` |
 | L2 领域层 | `automation`、`updater` | `fsutil`、`mapstate` |
+| L2 领域层 | `gym` | 仅标准库 |
 | L2 领域层 | `peek` | `fsutil`、`ocr`、`catalog` |
 | L2 领域层 | `quest` | `assets`、`fsutil`、`ocr`、`mapstate`、`automation`（唯一一条合法同层边） |
 | L3 平台层 | `phone`、`winos` | L0–L2 全部：`assets`、`fsutil`、`ocr`、`security`、`catalog`、`mapstate`、`automation`、`updater`、`peek`、`quest` |
@@ -56,7 +57,7 @@
    否则直接报错（不静默放行）。
 3. **无环**：`internal/*` 依赖图必须是有向无环图，DFS 检出任何环即失败。
 
-门禁 `TestArchImportHierarchy`（正控：真实仓库 13 个子包全部合规、无环）+ `TestArchImportRulesCatchViolations`
+门禁 `TestArchImportHierarchy`（正控：真实仓库 14 个子包全部合规、无环）+ `TestArchImportRulesCatchViolations`
 （负控：`server -> tarkovmap`、`assets -> mapstate`、`automation -> quest`、`mapstate -> server`、环 `a -> b -> a`
 五组违规必须被拦下并点出包名）。**扫描直接走文件系统，不看当前构建标签** ——
 `//go:build windows` / `!windows` 与 `*_test.go` 都在视野里，`go list` 会漏掉这一半。

@@ -72,6 +72,7 @@ var archHierarchy = map[string]archRule{
 	// L2 领域层：只许 L0–L1（quest 另有唯一一条合法同层 DAG 边 quest -> automation）。
 	"automation": {Layer: 2, Allow: []string{"fsutil", "mapstate"}},
 	"updater":    {Layer: 2, Allow: []string{"fsutil", "mapstate"}},
+	"gym":        {Layer: 2},
 	"peek":       {Layer: 2, Allow: []string{"fsutil", "ocr", "catalog"}},
 	"quest":      {Layer: 2, Allow: []string{"assets", "fsutil", "ocr", "mapstate", "automation"}},
 
@@ -533,8 +534,8 @@ func TestArchImportHierarchy(t *testing.T) {
 		t.Fatalf("分层表与磁盘子包不一致：磁盘 [%s]，登记 [%s]（新增子包必须补 archHierarchy 与 AGENTS.md）",
 			strings.Join(diskNames, ", "), strings.Join(ruleNames, ", "))
 	}
-	if len(diskNames) != 13 {
-		t.Fatalf("internal/ 子包应为 13 个，实际 %d 个：%s", len(diskNames), strings.Join(diskNames, ", "))
+	if len(diskNames) != 14 {
+		t.Fatalf("internal/ 子包应为 14 个，实际 %d 个：%s", len(diskNames), strings.Join(diskNames, ", "))
 	}
 
 	if errs := archValidateHierarchy(archHierarchy); len(errs) > 0 {
