@@ -2206,8 +2206,9 @@ fetch('tasks-selected', {cache: 'no-store'}).then(r => r.ok ? r.json() : null).t
   lastStateSig = stateSigOf(d);
   applyTaskState(d);
 }).catch(() => {});
-// mini 模式不挂这个定时器：小地图里没有任务面板，读回来只会白跑一遍 renderTasks。
-if (!MINI_MODE) setInterval(pollTaskState, 3000);
+// mini 模式也要轮询任务状态：主程序勾选/完成任务或自动同步后，小地图的任务点与 POI 层必须跟着刷新，
+// 否则必须重开小地图才会同步。pollTaskState 只读不写，sig 没变就直接跳过，开销很小。
+setInterval(pollTaskState, 3000);
 // 任务日志同步：交完任务 / 任务失败会写进游戏日志（output_*.log 里的
 // "<模板id> successMessageText <商人id>" 那行），后端解出来后这里轮询一遍，
 // 自动把进度勾上，不用再截图 OCR。日志里认不出的任务 id 只报不改，交给截图那边。

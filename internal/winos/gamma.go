@@ -203,6 +203,7 @@ var gammaState struct {
 func init() {
 	gammaState.preset = "default"
 	gammaState.params = defaultGammaParams
+	gammaState.hotkeys = true
 }
 
 // HotkeysEnabled 读全局快捷键总开关（存在 gamma-state.json 的 hotkeys 字段里）。
