@@ -54,7 +54,7 @@ func (c HotkeyCombo) Label() string {
 	return strings.Join(parts, "+")
 }
 
-// keyCode 把可读键名换成虚拟键码。只收字母、数字、F1~F12，外加几个常用键。
+// keyCode 把可读键名换成虚拟键码。支持字母、数字、小键盘、F1~F12，外加几个常用键。
 func keyCode(name string) (int, bool) {
 	name = strings.ToUpper(strings.TrimSpace(name))
 	if name == "" {
@@ -75,6 +75,27 @@ func keyCode(name string) (int, bool) {
 		if _, err := fmt.Sscanf(name[1:], "%d", &n); err == nil && n >= 1 && n <= 12 && strings.HasPrefix(name, fmt.Sprintf("F%d", n)) {
 			return 0x70 + n - 1, true
 		}
+	}
+	if strings.HasPrefix(name, "NUMPAD") {
+		rest := name[len("NUMPAD"):]
+		if len(rest) == 1 && rest[0] >= '0' && rest[0] <= '9' {
+			return 0x60 + int(rest[0]-'0'), true
+		}
+		switch rest {
+		case "MULTIPLY", "MUL":
+			return 0x6A, true
+		case "ADD":
+			return 0x6B, true
+		case "SUBTRACT", "SUB":
+			return 0x6D, true
+		case "DECIMAL", "DEC":
+			return 0x6E, true
+		case "DIVIDE", "DIV":
+			return 0x6F, true
+		case "ENTER":
+			return 0x0D, true
+		}
+		return 0, false
 	}
 	switch name {
 	case "SPACE":
@@ -283,7 +304,7 @@ func SetHotkey(id string, combo HotkeyCombo) error {
 	}
 	if !combo.empty() {
 		if _, ok := keyCode(combo.Key); !ok {
-			return fmt.Errorf("不支持的键：%s（只支持字母、数字、F1~F12）", combo.Key)
+			return fmt.Errorf("不支持的键：%s（支持字母、数字、小键盘、F1~F12、Space/Tab/Home/End/Insert/Delete）", combo.Key)
 		}
 	}
 	hotkeyMu.Lock()

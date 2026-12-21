@@ -26,7 +26,8 @@ param(
     [string]$Bump = '',
     [switch]$SkipDeploy,
     [switch]$SkipTests,
-    [string]$ToolchainRoot = 'D:\AI\04-开发环境'
+    [string]$ToolchainRoot = 'D:\AI\04-开发环境',
+    [string]$DeployDir = 'D:\AI\11-独立AI应用\塔科夫地图'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -195,8 +196,10 @@ if ($Bump -eq '' -and $touchedVersionFiles) {
 
 # --- 6. 部署 -------------------------------------------------------------
 if (-not $SkipDeploy) {
-    $tgt = Join-Path $W 'TarkovLocalMap.exe'
-    $bakDir = Join-Path $W 'backup'
+    $deployRoot = if ($DeployDir -and (Test-Path -LiteralPath $DeployDir)) { $DeployDir } else { $W }
+    $tgt = Join-Path $deployRoot 'TarkovLocalMap.exe'
+    $bakDir = Join-Path $deployRoot 'backup'
+    Write-Host "  部署目录    $deployRoot"
 
     # 停旧进程：先按进程对象停掉，再等它真的退出。
     # 以前是固定 Start-Sleep 900ms —— 慢机上句柄还没放完就开始拷，会拷出半个 exe。
@@ -248,9 +251,9 @@ if (-not $SkipDeploy) {
     # --- 7. 健康检查：进程活着 + /app-version 回的就是这个版本 -------------
     # 以前 Start-Process 之后只 Start-Sleep 3 秒看一眼进程在不在，进程在就报「完成」。
     # 端口被占、bind 失败、起的是上一版 exe，全都照样 exit 0。
-    $urlFile = Join-Path $W 'url.txt'
+    $urlFile = Join-Path $deployRoot 'url.txt'
     $startAt = Get-Date
-    $proc = Start-Process -FilePath $tgt -WorkingDirectory $W -PassThru
+    $proc = Start-Process -FilePath $tgt -WorkingDirectory $deployRoot -PassThru
     $okUrl = ''
     $okBody = ''
     $lastErr = '还没拿到任何应答'

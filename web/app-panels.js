@@ -154,6 +154,13 @@
   }
 
   function keyName(e) {
+    const code = e.code || '';
+    if (/^Numpad([0-9]|Add|Subtract|Multiply|Divide|Decimal|Enter)$/.test(code)) {
+      return code.toUpperCase();
+    }
+    if (/^(Space|Tab|Home|End|Insert|Delete)$/.test(code)) {
+      return code.toUpperCase();
+    }
     const k = e.key;
     if (!k) return '';
     if (k.length === 1) {
@@ -184,7 +191,7 @@
       rec.textContent = listening === a.id ? '取消' : '改键';
       rec.onclick = () => {
         listening = listening === a.id ? '' : a.id;
-        if (listening) note('按下组合键（要字母/数字/F1~F12，可带 Ctrl/Alt/Shift）…');
+        if (listening) note('按下组合键（支持字母/数字/小键盘/F1~F12/Space/Tab/Home/End/Insert/Delete，可带 Ctrl/Alt/Shift）…');
         else note('');
         render();
       };
