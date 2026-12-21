@@ -7,7 +7,7 @@
 //     会污染被观测对象，而且慢到进程已经退出了才查到（拿到 ppid=0）。
 //     改用 CreateToolhelp32Snapshot 读全表，纯内存查。
 //  2. 只在 EVENT_OBJECT_SHOW（0x8002）触发，过滤顶层 + 可见 + 有实际大小。
-//  3. 控制台类窗口打 ***CONSOLE*** 标记 —— 那就是用户说的"cmd 一闪"。
+//  3. 控制台类窗口打 ***CONSOLE*** 标记 —— 用于定位控制台闪窗问题。
 package main
 
 import (

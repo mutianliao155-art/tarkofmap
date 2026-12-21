@@ -20,7 +20,7 @@ D:\Python\Python314\python.exe tools\gen_voice_pack.py --only a-on,n35   # 只�
 - 音色取 `D:\dafeiyu\indextts-voice\active_voice.txt` 指向的 wav（当前 auto_live_20261123.wav），端口 8138。
 - 产物 `voice/<id>.wav`（1 声道 22050Hz 16bit）+ `voice/pack.json`（id/text/dur/bytes）。
 - 片段表 = 8 个方向 + n1..n99 + 整百档（n100/120/…/900）+ 「米/米后/左转/右转/掉头/到了/目标不在这层，先找楼梯/…」，见脚本 `build_clips()`。
-- **v1.1.28 起整句包**：照滢汐「方向×距离」的说过法，`build_clips()` 末尾追加
+- **v1.1.28 起整句包**：采用「方向×距离」组合播报句式，`build_clips()` 末尾追加
   `p-<dir>-<m>`（`d_txt + "，还有" + meter_cn(m) + "米。"`），`DIRS` 8 个方向 × `SEG_METERS`
   `[1,5,10,15,20,25,30,35,40,45,50,60,70,80,90,100,150,200,300]` = **152 句**，整包 143 → **295 段 / 23.9 MB**。
   `app.js` 里 `VOICE_PHRASE_M` **必须与 `SEG_METERS` 逐字一致**，`voicePhrase()` 按最近档取（容差 `max(3, m*0.12)`），

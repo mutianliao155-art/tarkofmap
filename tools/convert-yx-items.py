@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""把「塔科夫滢汐助手」的物品库数据转成本程序用的精简格式。
+"""将第三方物品库数据转换为本程序使用的精简格式。
 
 源：D:\\dsh-work\\yx-helper\\app\\data\\items.json（9.5MB，4993 件）
      D:\\dsh-work\\yx-helper\\app\\data\\images\\items\\*.webp（4992 张，41MB）

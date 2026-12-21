@@ -1,4 +1,4 @@
-"""把滢汐助手（yx-helper）地图里的「任务点位」抽成我们程序用的 yx-taskpoints.json。
+"""从第三方地图数据中提取任务点位，生成本程序使用的 yx-taskpoints.json。
 
 ## ⚠️ 坐标系：必须走 world 中转，不能直接拿像素归一化
 

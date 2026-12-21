@@ -18,7 +18,7 @@ TASKS = os.path.join(W, "tasks.json")
 GUIDE = os.path.join(W, "yx-tasks.json")
 OUT = os.path.join(W, "task-steps.json")
 
-# 攻略图：从滢汐那份 yx-tasks.json 里按「这一步的文字」匹配，命中就用她那一步的实拍图。
+# 攻略图：从 yx-tasks.json 中按步骤文本匹配对应实拍图。
 # go[] 的 t 是这一步的标题（和 objective 的 desc 几乎逐字相同，只差前导的 ">1 "）。
 PUNCT = re.compile(r"[\s，。、：；！？\"'（）\[\]·—…,.!?:;()<>*#-]+")
 

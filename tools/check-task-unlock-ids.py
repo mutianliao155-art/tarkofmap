@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """核对 task-unlock.json 的任务 id 是否落在 yx-tasks.json / tasks.json 里。
 
-task-unlock 的 key 是 tarkov.dev 的任务 id（24 位 hex）；yx-tasks.json 是滢汐那边的
+task-unlock 的 key 是 tarkov.dev 的任务 id（24 位 hex）；yx-tasks.json 使用第三方数据源的
 任务表，如果它的 key 是同一套 id，前端 task-tree.js 才能直接 unlock[tid] 取到。
 """
 import json

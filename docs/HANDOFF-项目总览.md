@@ -192,7 +192,7 @@ Select-String -Path *.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*"([
 | 脚本 | 生成 |
 | --- | --- |
 | `gen_point_merge.py` | `task-points.json`（29KB 脚本 → 176KB 数据；两源合并 + 覆盖判据，**最复杂的一个，改前读 `AGENTS.md` §点位渲染契约**） |
-| `convert-yx-taskpoints.py` / `convert-yx-markers.py` / `convert-yx-items.py` / `convert-yx-tasks.py` | 滢汐系数据 → 本程序坐标 |
+| `convert-yx-taskpoints.py` / `convert-yx-markers.py` / `convert-yx-items.py` / `convert-yx-tasks.py` | 第三方点位/任务源数据 → 本程序坐标 |
 | `gen-task-steps.py` | `task-steps.json`（图内步骤顺序 `k`） |
 | `gen-task-unlock.py` | `task-unlock.json`（商人好感门槛） |
 | `gen-extract-switchneed.py` | `extract-switchneed.json`（先说拉闸的出口） |

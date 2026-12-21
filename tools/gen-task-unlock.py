@@ -3,7 +3,7 @@
 """生成 task-unlock.json：任务的商人好感 / 声望解锁门槛。
 
 为什么要单独一个文件：
-  tasks.json（我们自己的）里没有商人门槛字段；滢汐的 task-limits.json 的 notes
+  tasks.json 中缺少商人门槛字段；辅助数据源 task-limits.json 的 notes
   只有 23 条「Fence 好感 -1 解锁」这种 anecdote，不是结构化门槛。
   tarkov.dev 的 tasks 端点带 traderRequirements（requirementType=level / reputation），
   正好是游戏里「该商人 XX 好感 3 级才能接」那句话，直接搬过来。

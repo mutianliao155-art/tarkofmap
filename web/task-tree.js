@@ -471,7 +471,7 @@
       h.push('</div>');
     }
 
-    // 解锁条件 = yx-tasks 的 uc（滢汐那边只有 1 条）+ task-unlock 的商人好感/声望门槛。
+    // 解锁条件 = yx-tasks 的 uc + task-unlock 的商人好感/声望门槛。
     // 后者是游戏里真正卡人的那一句「该商人 XX 级好感才能接」，所以单独标出来、放前面。
     var lk = unlock[id] || [];
     if (lk.length || (t.uc && t.uc.length)) {

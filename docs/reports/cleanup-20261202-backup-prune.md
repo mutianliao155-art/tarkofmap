@@ -1,6 +1,6 @@
 # backup/ 目录裁剪留档 · 2026-12-02
 
-- 触发：用户「清理」（承接上一轮 tarkov-cleanup 删除后发现的遗留）
+- 触发：常规备份目录清理（承接上一轮清理后发现的遗留文件）
 - 目录：`C:\Users\XOS\Desktop\自定义\塔科夫地图\backup\`
 - 依据：AGENTS.md「历史 exe 只留最近 3 个，build.ps1 自动写」
 
