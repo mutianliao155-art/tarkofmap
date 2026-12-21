@@ -71,6 +71,16 @@ def projector(js, mid, target):
     return convert
 
 
+def photos(marker):
+    paths = []
+    for url in marker.get('image_urls') or []:
+        match = re.fullmatch(r'/uploads/infoImg/([0-9]+\.webp)', url)
+        if not match:
+            raise ValueError(url)
+        paths.append('guide-images/doll-' + match[1])
+    return paths
+
+
 def main():
     maps = json.loads(Path('maps.json').read_text('utf8'))
     out = {}
@@ -83,7 +93,8 @@ def main():
         # Local Labyrinth raster has a different crop. Keep its verified marker layer.
         if key == 'labyrinth':
             local = json.loads(Path('yx-markers.json').read_text('utf8'))[key]
-            rows = [dict(u=r['u'], v=r['v'], t=r['n']) for r in local if '玩偶' in r['c']]
+            tagged = {p['title']: photos(p) for p in data['markers'] if '玩偶' in p['category']}
+            rows = [dict(u=r['u'], v=r['v'], t=r['n'], pics=tagged[r['n']]) for r in local if '玩偶' in r['c']]
             if len(rows) != 15:
                 raise ValueError('Check local Labyrinth markers')
             out[key] = rows
@@ -97,7 +108,7 @@ def main():
             u, v = project(p)
             f = str(p['floor_key'])
             title = p['category'] if key == 'labyrinth' else '玩偶刷点'
-            rows.append(dict(u=u, v=v, f=f, t=title+' · '+floors[f]))
+            rows.append(dict(u=u, v=v, f=f, t=title+' · '+floors[f], pics=photos(p)))
         if not rows or data['mapId'] != mid:
             raise ValueError(key)
         print(key, len(rows), sorted({r['f'] for r in rows}))

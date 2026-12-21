@@ -12,6 +12,8 @@ test('doll layer has unique in-bounds coordinates and supported floors', () => {
     assert.equal(new Set(rows.map(p => [p.u,p.v,p.f].join(':'))).size, n, id);
     for (const p of rows) {
       for (const x of [p.u,p.v]) assert.ok(Number.isFinite(x) && x >= 0 && x <= 1, id);
+      assert.ok(p.pics.length);
+      for (const pic of p.pics) assert.match(pic, /^guide-images\/doll-\d+\.webp$/);
       assert.match(p.t, /玩偶/);
       const floors = maps[id].Floors || [];
       if (floors.length > 1) assert.ok(/^(?:-1|[1-5])$/.test(p.f) && Number(p.f) < floors.length, id);

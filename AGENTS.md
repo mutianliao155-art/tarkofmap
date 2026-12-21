@@ -1,7 +1,7 @@
 # 塔科夫本地地图 · 项目笔记
 
 工作区：`D:\AI\02-开发项目\tarkov-map`（Go + WebView2 + 静态页面）
-当前版本：**v1.3.22**（`version.go` appVersion / `versioninfo.json` / `rsrc_windows_amd64.syso` 由 `build.ps1` 统一维护，不要手改单个文件）
+当前版本：**v1.3.23**（`version.go` appVersion / `versioninfo.json` / `rsrc_windows_amd64.syso` 由 `build.ps1` 统一维护，不要手改单个文件）
 
 ## 目录（找东西从这里进）
 

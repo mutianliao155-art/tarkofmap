@@ -325,7 +325,7 @@ function stepTipFit() {
     if (!/攻略图|在图里看/.test(stepTipEl.textContent)) {
       const note = document.createElement('div');
       note.className = 'st-meta';
-      note.textContent = '窗口太窄，另有 ' + (imgs.length - keep) + ' 张在图里看';
+      note.textContent = dollHover ? '放大窗口查看更多参考图' : '窗口太窄，另有 ' + (imgs.length - keep) + ' 张在图里看';
       stepTipEl.append(note);
     }
   }
@@ -334,7 +334,7 @@ function stepTipFit() {
     Array.prototype.slice.call(stepTipEl.querySelectorAll('img')).forEach(im => im.remove());
     const note = document.createElement('div');
     note.className = 'st-meta';
-    note.textContent = '窗口太小，攻略图请在任务树里看';
+    note.textContent = dollHover ? '请放大窗口查看参考图' : '窗口太小，攻略图请在任务树里看';
     stepTipEl.append(note);
     return;
   }
@@ -503,6 +503,51 @@ function formatStepFloor(f) {
   return parts.join('/');
 }
 
+function hideDollTip() {
+  if (!dollHover) return;
+  dollHover = null;
+  stepTipEl.hidden = true;
+  stepTipEl.replaceChildren();
+}
+
+function showDollTip(dot, ev) {
+  if (dot === dollHover) { stepTipPlace(ev); return; }
+  dollHover = dot;
+  lastTipPos = null;
+  lastTipTids = null;
+  const p = dot.__doll;
+  const head = document.createElement('div');
+  head.className = 'st-head';
+  const key = document.createElement('i');
+  key.className = 'doll-key';
+  head.append(key, p.t);
+  stepTipEl.replaceChildren(head);
+  const pics = Array.isArray(p.pics) ? [...new Set(p.pics.filter(Boolean))] : [];
+  const note = document.createElement('div');
+  note.className = 'st-meta';
+  note.textContent = pics.length ? '可能刷新 · 非必刷' : '该点暂无参考图';
+  stepTipEl.append(note);
+  for (const src of pics.slice(0, 2)) {
+    const img = document.createElement('img');
+    img.alt = p.t;
+    img.decoding = 'async';
+    img.onload = img.onerror = e => {
+      if (!stepTipEl.contains(img)) return;
+      if (e.type === 'error') {
+        img.remove();
+        if (!stepTipEl.querySelector('img')) note.textContent = '参考图暂时无法加载';
+      }
+      stepTipFit();
+      stepTipPlace(null);
+    };
+    img.src = src;
+    stepTipEl.append(img);
+  }
+  stepTipEl.hidden = false;
+  stepTipFit();
+  stepTipPlace(ev);
+}
+
 function stepTipShow(g, ev) {
   const group = g.__steps || (g.__p ? [g.__p] : []);
   if (!group.length || !stepTipEl) return;
@@ -647,6 +692,17 @@ function stepTipShow(g, ev) {
 
   function onMove(ev) {
     if (ev.pointerType === 'touch') return;
+    if (ev.target?.__doll && ev.target.isConnected) {
+      clearTimeout(hideTimer);
+      if (stepHoverSig) {
+        stepHoverSig = '';
+        hoverTasks = [];
+        refreshLight();
+      }
+      showDollTip(ev.target, ev);
+      return;
+    }
+    hideDollTip();
     const hits = markersNear(ev);
     if (!hits.length) {
       if (stepHoverSig) {
@@ -693,8 +749,17 @@ function stepTipShow(g, ev) {
     requestAnimationFrame(() => { queued = false; if (lastEv) onMove(lastEv); });
   }, { passive: true });
   // 指针离开窗口就收掉
-  document.addEventListener('pointerleave', () => { stepHoverSig = ''; hoverTasks = []; refreshLight(); stepTipEl.hidden = true; });
-  window.addEventListener('blur', () => { stepHoverSig = ''; hoverTasks = []; refreshLight(); stepTipEl.hidden = true; });
+  function resetTip() {
+    lastEv = null;
+    hideDollTip();
+    stepHoverSig = '';
+    hoverTasks = [];
+    refreshLight();
+    stepTipEl.hidden = true;
+  }
+  document.addEventListener('pointerleave', resetTip);
+  window.addEventListener('blur', resetTip);
+  document.addEventListener('wheel', () => { lastEv = null; hideDollTip(); }, {passive: true});
   // 窗口尺寸变了（小地图拖拽改尺寸、主界面缩放）要按新空间重排图高，否则图会顶出卡片
   window.addEventListener('resize', () => {
     if (!stepTipEl || stepTipEl.hidden) return;

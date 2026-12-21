@@ -26,6 +26,7 @@ let poiBox = '0 0 100 100';
 let poiDirty = false;
 let stepMarkers = [];        // 任务步骤的每个标记：{u,v,steps,node}，悬停时按距离就近命中
 let stepHoverSig = '';       // 当前卡片对应哪几个标记，没变就不重画（否则鼠标一动卡片就闪）
+let dollHover = null;
 let stepTipEl = null;        // 悬停卡片容器（#stepTip），在 bindStepTip 里取
 let litTasks = '';
 // 悬停时把同一任务的整条路线亮起来：路线默认半透，指到哪个任务就只留那个任务的线和点是亮的。
@@ -532,12 +533,14 @@ function renderDots(name, deferApply) {
   const svg = poiSvg[name];
   if (!svg) return;
   syncPoiBox();
+  if (name === 'dolls' && !layerOn(name)) hideDollTip();
   if (!layerOn(name)) { svg.replaceChildren(); renderedDots[name] = undefined; return; }
   ensureLoaded(name);
   // key 里带上「显示已完成任务」的状态：切换那个开关时点位要整层重画，
   // 否则 key 没变会直接 return，界面上看不到任何变化。
   const key = mapID + '|' + floorKey + (layerOn('showdonepoi') ? '|d' : '');
   if (key === renderedDots[name]) return;
+  if (name === 'dolls') hideDollTip();
   renderedDots[name] = key;
   let rows = poiRowsOf(name, mapID).filter(floorMatch);
   // 只画「自己接了的」任务点位。任务步骤层是按「全部任务」生成的，
@@ -563,6 +566,12 @@ function renderDots(name, deferApply) {
     dot.dataset.base = String(baseR);
     dot.setAttribute('r', (baseR * poiPer() / view.z).toFixed(3));
     dot.setAttribute('stroke-width', (1.2 * poiPer() / view.z).toFixed(3));
+    if (name === 'dolls') {
+      dot.__doll = p;
+      dot.setAttribute('aria-label', p.t);
+      frag.append(dot);
+      continue;
+    }
     const tip = document.createElementNS(ns, 'title');
     tip.textContent = (POI_LABEL[name] || (() => ''))(p.t);
     dot.append(tip);
@@ -668,7 +677,7 @@ function renderDots(name, deferApply) {
     stepPinned = new Set();
     litTasks = ' ';
     applyStepLight([]);
-    if (stepTipEl) stepTipEl.hidden = true;
+    if (stepTipEl && !dollHover) stepTipEl.hidden = true;
   }
   svg.replaceChildren(frag);
   if (name === 'yxpoi') { applyYxGroups(); updatePlaceLabels(); declutterPlaceLabels(true); }

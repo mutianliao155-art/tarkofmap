@@ -47,7 +47,7 @@ html,body{margin:0;height:100%;background:transparent;overflow:hidden;font:12px/
 <div id="title"><span class="name" id="titleName">小地图</span><span class="floor" id="titleFloor"></span><span class="pos" id="titlePos"></span></div>
 <div id="wrap"><div id="inner"><iframe id="frame" src="index.html?mini=1" scrolling="no" title="地图"></iframe></div></div>
 <p id="hint">等待战局…</p>
-<div id="bar"><button type="button" id="layertasks" class="on" title="任务点（只显示「进行中」的任务）">任务</button><button type="button" id="layerloot" class="on" title="物资点（资源箱、藏匿桶与草盖）">物资</button><button type="button" id="layerdolls" title="显示或隐藏玩偶刷点">玩偶</button><button type="button" id="pierce" class="on" title="鼠标穿透：开着时这扇小窗把鼠标漏给游戏。要操作它：鼠标移到窗口底部这一排按钮上就能点，移到顶部标题栏就能拖走，回到地图区继续穿透。快捷键 Ctrl+Alt+M 切换">穿透</button><input type="range" id="opacity" min="0" max="100" step="1" value="92" title="小地图填充不透明度：0% = 只剩墙线/道路/文字/任务圈的线框，100% = 实心底板。标题栏与底栏永远不透明"><button type="button" id="zin" title="放大">＋</button><button type="button" id="zout" title="缩小">－</button><button type="button" id="zreset" title="复位（双击地图同样可以）">复位</button><button type="button" id="resetpos" title="把小地图窗口摆回主屏右上角（拖丢了或跑到副屏时用）">位置</button><button type="button" id="follow" class="on" title="放大时把红色箭头留在画面中央">跟随</button><button type="button" id="routebtn" title="让主页面算一条到任务点/最近撤离点的路线，小地图上画出这条线">连线</button></div>
+<div id="bar"><button type="button" id="layertasks" class="on" title="任务点（只显示「进行中」的任务）">任务</button><button type="button" id="layerloot" class="on" title="物资点（资源箱、藏匿桶与草盖）">物资</button><button type="button" id="layerdolls" title="玩偶刷点 · 鼠标悬停查看参考图，需关闭穿透">玩偶</button><button type="button" id="pierce" class="on" title="鼠标穿透：开着时这扇小窗把鼠标漏给游戏。要操作它：鼠标移到窗口底部这一排按钮上就能点，移到顶部标题栏就能拖走，回到地图区继续穿透。快捷键 Ctrl+Alt+M 切换">穿透</button><input type="range" id="opacity" min="0" max="100" step="1" value="92" title="小地图填充不透明度：0% = 只剩墙线/道路/文字/任务圈的线框，100% = 实心底板。标题栏与底栏永远不透明"><button type="button" id="zin" title="放大">＋</button><button type="button" id="zout" title="缩小">－</button><button type="button" id="zreset" title="复位（双击地图同样可以）">复位</button><button type="button" id="resetpos" title="把小地图窗口摆回主屏右上角（拖丢了或跑到副屏时用）">位置</button><button type="button" id="follow" class="on" title="放大时把红色箭头留在画面中央">跟随</button><button type="button" id="routebtn" title="让主页面算一条到任务点/最近撤离点的路线，小地图上画出这条线">连线</button></div>
 <script>
 (function () {
   'use strict';
@@ -197,6 +197,9 @@ html,body{margin:0;height:100%;background:transparent;overflow:hidden;font:12px/
   function paintWinState() {
     if (pierceBtn) {
       pierceBtn.classList.toggle('on', winState.clickThrough);
+      dollBtn.title = winState.clickThrough
+        ? '玩偶刷点 · 请先关闭穿透（Ctrl+Alt+M），再悬停查看参考图'
+        : '玩偶刷点 · 悬停粉色圆点查看参考图';
       pierceBtn.textContent = winState.clickThrough ? '穿透' : '可点';
     }
     // 下限 0：允许拖到 0%（纯线框透视）。
