@@ -25,15 +25,19 @@ param(
     [ValidateSet('', 'patch', 'minor', 'major')]
     [string]$Bump = '',
     [switch]$SkipDeploy,
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [string]$ToolchainRoot = 'D:\AI\04-开发环境'
 )
 
 $ErrorActionPreference = 'Stop'
 $W = $PSScriptRoot
 Set-Location $W
 
-$go    = Join-Path $W '.build\go\bin\go.exe'
-$gvi   = Join-Path $W '.build\gopath\bin\goversioninfo.exe'
+# 共享工具链与离线模块缓存，仓库内 .build 只存构建产物、编译缓存和临时文件。
+$goRoot = Join-Path $ToolchainRoot 'Go'
+$goPath = Join-Path $ToolchainRoot 'GoCache\path'
+$go     = Join-Path $goRoot 'bin\go.exe'
+$gvi    = Join-Path $goPath 'bin\goversioninfo.exe'
 $ico   = Join-Path $W 'TarkovLocalMap.ico'
 $viJson = Join-Path $W 'versioninfo.json'
 $viGo   = Join-Path $W 'version.go'
@@ -41,7 +45,7 @@ $syso   = Join-Path $W 'rsrc_windows_amd64.syso'
 $out    = Join-Path $W '.build\TarkovLocalMap.check.exe'
 
 foreach ($need in @($go, $gvi, $ico, $viJson, $viGo)) {
-    if (-not (Test-Path $need)) { throw "缺文件：$need（.build 里的工具链要先用 README 里的办法装回来）" }
+    if (-not (Test-Path -LiteralPath $need -PathType Leaf)) { throw "缺文件：$need，请检查源码或 -ToolchainRoot" }
 }
 
 # --- 0. 先把原始状态收进内存（回滚用，必须早于任何写盘）------------------
@@ -88,12 +92,16 @@ if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "版本号要形如 1.0.0，�
 $pp = $Version.Split('.')
 
 # --- 2. 编译环境 ---------------------------------------------------------
-$env:GOROOT      = Join-Path $W '.build\go'
+$env:GOROOT      = $goRoot
 $env:GOCACHE     = Join-Path $W '.build\gocache'
-$env:GOPATH      = Join-Path $W '.build\gopath'
+$env:GOPATH      = $goPath
+$env:GOMODCACHE  = Join-Path $goPath 'pkg\mod'
+$env:GOENV       = 'off'
+$env:GOWORK      = 'off'
+$env:GONOPROXY   = 'none'
 $env:TMP         = Join-Path $W '.build\tmp'
 $env:TEMP        = Join-Path $W '.build\tmp'
-$env:GOPROXY     = 'off'          # 依赖已经在 .build\gopath 里，别再联网
+$env:GOPROXY     = 'off'          # 只使用本地模块缓存
 $env:GOTOOLCHAIN = 'local'        # 别让 go 顺手去下别的工具链
 
 if (-not (Test-Path $env:TMP)) { New-Item -ItemType Directory -Force -Path $env:TMP | Out-Null }
