@@ -723,7 +723,7 @@ function stepTipShow(g, ev) {
   }, {passive: true});
 })();
 
-// ===== 健身房只读节拍辅助 =====
+// ===== 健身房自动点击（模拟鼠标） =====
 (function () {
   const leadEl = document.querySelector('#gymLead');
   const startBtn = document.querySelector('#gymStart');
@@ -756,14 +756,14 @@ function stepTipShow(g, ev) {
   }
 
   startBtn.onclick = async () => {
-    const raw = leadEl ? Number(leadEl.value) : 150;
-    const leadMs = Number.isFinite(raw) ? Math.max(0, Math.min(1000, Math.round(raw))) : 150;
+    const raw = leadEl ? Number(leadEl.value) : 45;
+    const leadMs = Number.isFinite(raw) ? Math.max(0, Math.min(500, Math.round(raw))) : 45;
     if (leadEl) leadEl.value = String(leadMs);
     try {
       const res = await fetch('gym/start', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({leadMs}),
+        body: JSON.stringify({leadMs, dump: true}),
       });
       const data = await res.json();
       if (data && data.state) render(data.state);

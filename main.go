@@ -135,7 +135,8 @@ func openBookmark() {
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "--gym" {
 		if err := gym.RunRound(os.Args[2:], peek.CaptureRect, peek.GrabRegion); err != nil {
-			winos.MessageBox(err.Error(), "健身房提示")
+			fmt.Fprintln(os.Stderr, err.Error())
+			os.Exit(1)
 		}
 		return
 	}

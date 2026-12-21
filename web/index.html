@@ -126,11 +126,11 @@
       <div class="btns"><button type="button" id="hkReset">全部恢复默认</button></div>
     </details>
     <details id="gym-assist" open>
-      <summary>健身房节拍辅助（只读）</summary>
-      <p class="duhint">针对藏身处健身房同心六边形 QTE 的只读声画提示：无边框窗口化下截取中心三行像素并预测到达时刻，在提前量到点时响一声短音并闪白条。全程手动按左键，严禁输入注入和读取游戏内存。</p>
-      <label class="asrow">反应提前量 <input type="number" id="gymLead" min="0" max="1000" step="10" value="150" style="width:72px"> ms</label>
-      <div class="btns"><button type="button" id="gymStart">开始一轮</button><button type="button" id="gymStop">停止</button></div>
-      <p id="gymStatus" role="status">未启动（点击「开始一轮」后 45 秒内切回游戏窗口）</p>
+      <summary>健身房自动点击（模拟鼠标）</summary>
+      <p class="duhint">藏身处健身房同心六边形 QTE 自动左键：无边框窗口化下读取右侧两条竖直边收拢的像素轨迹（做法参照 TarkBot），预测碰线时刻并提前「点击提前量」用系统鼠标点一下。只在塔科夫窗口位于前台时工作，切走或窗口尺寸变化立即停止；至少 3 个连续读数确认收敛才出手。</p>
+<label class="asrow">点击提前量 <input type="number" id="gymLead" min="0" max="500" step="5" value="45" style="width:72px"> ms</label>
+      <div class="btns"><button type="button" id="gymStart">开始自动点击</button><button type="button" id="gymStop">停止</button></div>
+      <p id="gymStatus" role="status">未启动（站到健身房训练界面后点「开始自动点击」，45 秒内切回游戏窗口）</p>
     </details>
   </div>
   <div class="pane" data-pane="data">

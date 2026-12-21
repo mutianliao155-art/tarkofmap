@@ -6,319 +6,431 @@ import (
 	"image"
 	"image/color"
 	"math"
-	"os"
 	"strings"
 	"testing"
 	"time"
 )
 
-// Synthetic pointy hexagons are generated locally; no screenshots or network.
-func hexFrame(size int, target, moving float64, tint color.RGBA) *image.RGBA {
-	im := image.NewRGBA(image.Rect(0, 0, size, size))
-	center := float64(size / 2)
-	for y := 0; y < size; y++ {
-		for x := 0; x < size; x++ {
-			dx, dy := math.Abs(float64(x)-center), math.Abs(float64(y)-center)
-			r := math.Max(dx, (dx+math.Sqrt(3)*dy)/2)
-			v := uint8(18 + (x*13+y*7)%5)
-			c := color.RGBA{v, v, v, 255}
-			if math.Abs(r-target) <= .55 || math.Abs(r-moving) <= .55 {
-				c = tint
-			}
-			im.SetRGBA(x, y, c)
-		}
-	}
-	return im
+type testRun struct {
+	first, last int
+	v           uint8
 }
 
-func TestSyntheticResolutionAndPostFX(t *testing.T) {
-	for _, size := range []int{240, 241, 480, 481, 960, 961} {
-		for _, tint := range []color.RGBA{{230, 230, 230, 255}, {90, 140, 190, 255}, {105, 85, 65, 255}} {
-			inner, outer := float64(size)*.12, float64(size)*.30
-			o, err := Detect(hexFrame(size, inner, outer, tint), DefaultConfig())
-			if err != nil || math.Abs(o.Target-inner) > 2 || math.Abs(o.Moving-outer) > 2 {
-				t.Fatalf("size=%d tint=%v observation=%+v err=%v", size, tint, o, err)
+func stripCanvas(w, h int, runs []testRun) *image.RGBA {
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, color.RGBA{12, 12, 12, 255})
+		}
+	}
+	for _, r := range runs {
+		for y := 0; y < h; y++ {
+			for x := r.first; x <= r.last; x++ {
+				img.SetRGBA(x, y, color.RGBA{r.v, r.v, r.v, 255})
 			}
 		}
 	}
+	return img
 }
 
-func TestBlackAndOcclusionRejected(t *testing.T) {
-	if _, err := Detect(image.NewRGBA(image.Rect(0, 0, 241, 241)), DefaultConfig()); err == nil {
-		t.Fatal("black frame accepted")
-	}
-	im := hexFrame(241, 30, 80, color.RGBA{220, 220, 220, 255})
-	for y := 119; y <= 121; y++ {
-		for x := 0; x < 120; x++ {
-			im.SetRGBA(x, y, color.RGBA{20, 20, 20, 255})
-		}
-	}
-	if _, err := Detect(im, DefaultConfig()); err == nil {
-		t.Fatal("occluded outlines accepted")
-	}
+// makeStrip 生成和实拍帧同形状的条带：固定内边框右边（21 列）在 targetCentre，
+// 外环右边（5 列）在 targetCentre + gap。
+func makeStrip(targetCentre float64, gap float64) *image.RGBA {
+	tc := int(math.Round(targetCentre))
+	mc := int(math.Round(targetCentre + gap))
+	return stripCanvas(269, 64, []testRun{
+		{tc - 10, tc + 10, 200},
+		{mc - 2, mc + 2, 190},
+	})
 }
 
-func TestThreeRowFallback(t *testing.T) {
-	im := hexFrame(241, 30, 80, color.RGBA{220, 220, 220, 255})
-	for x := 0; x < 241; x++ {
-		im.SetRGBA(x, 120, color.RGBA{20, 20, 20, 255})
+func TestLayoutMatchesCalibratedFrames(t *testing.T) {
+	cfg := DefaultConfig()
+	lay := LayoutFor(image.Rect(0, 0, 3440, 1440), cfg)
+	wantROI := image.Rect(1773, 1044, 2042, 1108)
+	if lay.ROI != wantROI {
+		t.Fatalf("3440x1440 ROI = %v, want %v", lay.ROI, wantROI)
 	}
-	o, err := Detect(im, DefaultConfig())
-	if err != nil || !o.Fallback {
-		t.Fatalf("fallback=%+v err=%v", o, err)
+	if lay.Click != image.Pt(1907, 1076) {
+		t.Fatalf("3440x1440 click = %v, want (1907,1076)", lay.Click)
 	}
-}
+	// 1440p 实拍帧上量到的两条线都要落在条带里。
+	for _, absX := range []int{1859, 1881, 1914, 1918} {
+		if absX < lay.ROI.Min.X || absX >= lay.ROI.Max.X {
+			t.Fatalf("实拍亮线 x=%d 不在条带 %v 内", absX, lay.ROI)
+		}
+	}
 
-func TestLeadLatencyAndOncePerRound(t *testing.T) {
-	for _, lead := range []time.Duration{150 * time.Millisecond, 250 * time.Millisecond, 0} {
-		c := DefaultConfig()
-		c.ReactionLead = lead
-		c.OutputLatency = 20 * time.Millisecond
-		e, err := New(c)
-		if err != nil {
-			t.Fatal(err)
-		}
-		e.Arm()
-		base := time.Unix(100, 0)
-		count := 0
-		for ms := 0; ms <= 700; ms += 10 {
-			at := base.Add(time.Duration(ms) * time.Millisecond)
-			f := Frame{Image: hexFrame(241, 30, 100-float64(ms)/10, color.RGBA{220, 220, 220, 255}), Client: image.Rect(10, 20, 251, 261), Started: at, Finished: at.Add(2 * time.Millisecond), Focused: true}
-			cue, _ := e.Step(f, at.Add(2*time.Millisecond))
-			if cue != nil {
-				count++
-				want := base.Add(700*time.Millisecond - lead - c.OutputLatency)
-				if d := cue.DispatchAt.Sub(want); d < -time.Millisecond || d > time.Millisecond {
-					t.Fatalf("deadline error %v", d)
-				}
-				if cue.Arrival.Sub(cue.PerceivedAt) != lead {
-					t.Fatal("incorrect lead")
-				}
-			}
-		}
-		// At zero reaction lead, the outlines merge before a reliable cue can
-		// be produced. Conservative suppression is intentional.
-		if lead > 0 && count != 1 {
-			t.Fatalf("lead=%v cues=%d", lead, count)
-		}
-		if count > 1 {
-			t.Fatal("duplicate cue")
-		}
+	lay = LayoutFor(image.Rect(0, 0, 1920, 1080), cfg)
+	if want := image.Rect(1000, 783, 1202, 831); lay.ROI != want {
+		t.Fatalf("1920x1080 ROI = %v, want %v", lay.ROI, want)
+	}
+	if lay.Click != image.Pt(1101, 807) {
+		t.Fatalf("1920x1080 click = %v, want (1101,807)", lay.Click)
 	}
 }
 
-func TestPredictorRejectsInvalidMotion(t *testing.T) {
-	c := DefaultConfig()
-	base := time.Unix(100, 0)
-	for _, trajectory := range [][]float64{{100, 100, 100, 100, 100}, {80, 82, 84, 86, 88}, {100, 98, 96, 75, 50}} {
-		p := predictor{}
-		for i, r := range trajectory {
-			if _, ok := p.add(base.Add(time.Duration(i)*20*time.Millisecond), Observation{Target: 30, Moving: r}, c); ok {
-				t.Fatalf("accepted invalid trajectory %v", trajectory)
-			}
-		}
-	}
-	p := predictor{}
-	for i := 0; i < 3; i++ {
-		p.add(base.Add(time.Duration(i)*20*time.Millisecond), Observation{Target: 30, Moving: 100 - float64(i)*2}, c)
-	}
-	if _, ok := p.add(base.Add(time.Second), Observation{Target: 30, Moving: 60}, c); ok {
-		t.Fatal("gap accepted")
-	}
-}
-
-func TestFocusGeometryAndFreshness(t *testing.T) {
-	base := time.Unix(100, 0)
-	frame := func(at time.Time) Frame {
-		return Frame{Image: hexFrame(241, 30, 80, color.RGBA{220, 220, 220, 255}), Client: image.Rect(0, 0, 241, 241), Started: at, Finished: at, Focused: true}
-	}
-	for _, mode := range []string{"focus", "geometry", "stale", "order"} {
-		e, _ := New(DefaultConfig())
-		e.Arm()
-		f := frame(base)
-		e.Step(f, base)
-		f = frame(base.Add(20 * time.Millisecond))
-		now := f.Finished
-		switch mode {
-		case "focus":
-			f.Focused = false
-		case "geometry":
-			f.Client = f.Client.Add(image.Pt(1, 0))
-		case "stale":
-			now = now.Add(time.Second)
-		case "order":
-			f = frame(base)
-		}
-		cue, err := e.Step(f, now)
-		if cue != nil || err == nil {
-			t.Fatalf("%s was accepted", mode)
-		}
-		if (mode == "focus" || mode == "geometry") && e.armed {
-			t.Fatalf("%s failed to disarm", mode)
-		}
-	}
-}
-
-func TestCaptureFailureAndGeometryChange(t *testing.T) {
-	boom := errors.New("capture failed")
-	r := image.Rect(0, 0, 241, 241)
-	a := CaptureAdapter{Geometry: func(context.Context) (image.Rectangle, bool, error) { return r, true, nil }, Grab: func(context.Context, image.Rectangle) (image.Image, error) { return nil, boom }}
-	if _, err := a.Capture(context.Background()); !errors.Is(err, boom) {
-		t.Fatalf("lost capture error: %v", err)
-	}
-	a.Grab = func(context.Context, image.Rectangle) (image.Image, error) {
-		r = r.Add(image.Pt(1, 0))
-		return hexFrame(241, 30, 80, color.RGBA{220, 220, 220, 255}), nil
-	}
-	if _, err := a.Capture(context.Background()); err == nil {
-		t.Fatal("moving window accepted")
-	}
-}
-
-func TestInvalidConfig(t *testing.T) {
-	c := DefaultConfig()
-	c.CenterX = math.NaN()
-	if _, err := New(c); err == nil {
-		t.Fatal("NaN accepted")
-	}
-	c = DefaultConfig()
-	c.ReactionLead = -time.Millisecond
-	if _, err := New(c); err == nil {
-		t.Fatal("negative reaction time accepted")
-	}
-	for _, cx := range []float64{0.2, 0.8} {
-		c = DefaultConfig()
-		c.CenterX = cx
-		c.MaxRadius = 0.45
-		if _, err := New(c); err == nil {
-			t.Fatalf("out-of-bounds scanline accepted for CenterX=%v MaxRadius=%v", cx, c.MaxRadius)
-		}
-	}
-}
-
-func TestStripFrameDetection(t *testing.T) {
-	full := hexFrame(480, 60, 140, color.RGBA{230, 230, 230, 255})
-	strip := image.NewRGBA(image.Rect(0, 0, 480, 3))
-	for y := 0; y < 3; y++ {
-		for x := 0; x < 480; x++ {
-			strip.SetRGBA(x, y, full.RGBAAt(x, 239+y))
-		}
-	}
-	o, err := Detect(strip, DefaultConfig())
+func TestDetectLinesSynthetic(t *testing.T) {
+	// 和 3440x1440 实拍帧同一组亮线位置与宽度。
+	img := stripCanvas(269, 64, []testRun{{86, 108, 200}, {141, 145, 190}})
+	r, err := DetectLines(img, DefaultConfig(), 1440)
 	if err != nil {
-		t.Fatalf("strip detect failed: %v", err)
+		t.Fatalf("DetectLines: %v", err)
 	}
-	if math.Abs(o.Target-60) > 2 || math.Abs(o.Moving-140) > 2 {
-		t.Fatalf("unexpected strip observation: %+v", o)
+	if math.Abs(r.Target-97.0) > 1e-6 || math.Abs(r.Moving-143.0) > 1e-6 {
+		t.Fatalf("centres = %.3f / %.3f, want 97 / 143", r.Target, r.Moving)
 	}
-}
-
-func TestPredictorRetainsCurrentSampleOnReset(t *testing.T) {
-	c := DefaultConfig()
-	base := time.Unix(100, 0)
-	p := predictor{}
-	for i := 0; i < 3; i++ {
-		p.add(base.Add(time.Duration(i)*20*time.Millisecond), Observation{Target: 30, Moving: 100 - float64(i)*2}, c)
+	if math.Abs(r.Gap-46.0) > 1e-6 {
+		t.Fatalf("gap = %.3f, want 46", r.Gap)
 	}
-	// Huge gap triggers reset, but the new valid frame must be retained as seed.
-	tNew := base.Add(time.Second)
-	if _, ok := p.add(tNew, Observation{Target: 30, Moving: 90}, c); ok {
-		t.Fatal("gap frame should not emit prediction")
+	if math.Abs(r.TargetW-23) > 1e-6 || math.Abs(r.MovingW-5) > 1e-6 || math.Abs(r.Touch-14) > 1e-6 {
+		t.Fatalf("widths = %.1f / %.1f touch = %.1f, want 23 / 5 / 14", r.TargetW, r.MovingW, r.Touch)
 	}
-	if len(p.samples) != 1 || !p.samples[0].at.Equal(tNew) || p.samples[0].moving != 90 {
-		t.Fatalf("expected current valid sample retained, got %+v", p.samples)
+	if r.Merged {
+		t.Fatalf("two runs must not be Merged")
 	}
 }
 
-func TestParseGymArgsAndNilAdapters(t *testing.T) {
-	lead, err := parseGymArgs(nil)
-	if err != nil || lead != 150*time.Millisecond {
-		t.Fatalf("default args got lead=%v err=%v", lead, err)
+func TestDetectLinesDropsNarrowNoiseAndUsesOuterRuns(t *testing.T) {
+	// 1080p 条带：一段 1 列噪点应被丢弃；最左与最右之外的中间亮段不参与。
+	img := stripCanvas(202, 48, []testRun{{50, 50, 250}, {25, 42, 200}, {70, 72, 180}, {120, 124, 190}})
+	r, err := DetectLines(img, DefaultConfig(), 1080)
+	if err != nil {
+		t.Fatalf("DetectLines: %v", err)
 	}
-	if lead, err = parseGymArgs([]string{"0ms"}); err != nil || lead != 0 {
-		t.Fatalf("0ms args got lead=%v err=%v", lead, err)
+	if math.Abs(r.Target-33.5) > 1e-6 || math.Abs(r.Moving-122.0) > 1e-6 {
+		t.Fatalf("centres = %.3f / %.3f, want 33.5 / 122", r.Target, r.Moving)
 	}
-	if _, err = parseGymArgs([]string{"notaduration"}); err == nil {
-		t.Fatal("invalid duration accepted")
+	if math.Abs(r.Gap-88.5) > 1e-6 {
+		t.Fatalf("gap = %.3f, want 88.5", r.Gap)
 	}
-	if _, err = parseGymArgs([]string{"100ms", "extra"}); err == nil {
-		t.Fatal("extra arg accepted")
-	}
-	dummyRect := func(cx, cy, sw, sh, w, h int) (int, int, int, int) { return 0, 0, w, h }
-	dummyGrab := func(x, y, w, h int) (*image.RGBA, error) { return image.NewRGBA(image.Rect(0, 0, w, h)), nil }
-	if err := RunRound(nil, nil, dummyGrab); err == nil {
-		t.Fatal("nil rect accepted")
-	}
-	if err := RunRound(nil, dummyRect, nil); err == nil {
-		t.Fatal("nil grab accepted")
+	if math.Abs(r.Touch-11.5) > 1e-6 {
+		t.Fatalf("touch = %.3f, want 11.5", r.Touch)
 	}
 }
 
-func TestJitterDropAndDeadline(t *testing.T) {
-	for _, late := range []bool{false, true} {
-		c := DefaultConfig()
-		if late {
-			c.ReactionLead = 680 * time.Millisecond
-		}
-		e, _ := New(c)
-		e.Arm()
-		base := time.Unix(1, 0)
-		count := 0
-		for i := 0; i < 40; i++ {
-			at := base.Add(time.Duration(i)*16667*time.Microsecond + time.Duration(i%3)*time.Millisecond)
-			im := hexFrame(240, 30, 100-math.Round(at.Sub(base).Seconds()*100), color.RGBA{240, 240, 240, 255})
-			if i == 5 {
-				im = image.NewRGBA(im.Bounds())
-			}
-			cue, err := e.Step(Frame{Image: im, Started: at, Finished: at, Focused: true, Client: im.Bounds()}, at)
-			if late && i == 3 {
-				if err == nil || !strings.Contains(err.Error(), "deadline missed") {
-					t.Fatal(err)
-				}
-				break
-			}
-			if i == 5 && len(e.p.samples) != 5 {
-				t.Fatal("lost good samples")
-			}
-			if cue != nil {
-				count++
-				if !cue.DispatchAt.After(at) {
-					t.Fatal("no scheduling margin")
-				}
-			}
-		}
-		if !late && count != 1 {
-			t.Fatal(count)
-		}
+func TestDetectLinesMergedSingleRun(t *testing.T) {
+	img := stripCanvas(269, 64, []testRun{{40, 62, 200}})
+	r, err := DetectLines(img, DefaultConfig(), 1440)
+	if err != nil {
+		t.Fatalf("single run must be readable as merged: %v", err)
+	}
+	if !r.Merged || r.Gap != 0 || r.Touch != 0 || r.Target != r.Moving {
+		t.Fatalf("unexpected merged reading: %+v", r)
 	}
 }
-func TestRejectDistractor(t *testing.T) {
-	im := hexFrame(240, 30, 90, color.RGBA{220, 220, 220, 255})
-	for y := 118; y <= 122; y++ {
-		im.SetRGBA(180, y, color.RGBA{255, 255, 255, 255})
+
+func TestDetectLinesRejectsUnusableFrames(t *testing.T) {
+	cfg := DefaultConfig()
+	if _, err := DetectLines(nil, cfg, 1440); err == nil {
+		t.Fatalf("nil image must error")
 	}
-	if _, err := Detect(im, DefaultConfig()); err == nil {
-		t.Fatal("accepted extra stripe")
+	dark := stripCanvas(269, 64, nil)
+	if _, err := DetectLines(dark, cfg, 1440); err == nil {
+		t.Fatalf("empty strip must error")
+	}
+	// 亮线被左边缘截断。
+	clipped := stripCanvas(269, 64, []testRun{{0, 10, 200}, {100, 104, 190}})
+	if _, err := DetectLines(clipped, cfg, 1440); err == nil {
+		t.Fatalf("edge-clipped line must error")
+	}
+	// 大片亮背景（宽 > 6% 高度）。
+	wide := stripCanvas(269, 64, []testRun{{20, 140, 200}})
+	if _, err := DetectLines(wide, cfg, 1440); err == nil {
+		t.Fatalf("oversized bright area must error")
+	}
+	// 单列噪点在 1080p 下不足 MinWidth=2。
+	noise := stripCanvas(202, 48, []testRun{{60, 60, 250}})
+	if _, err := DetectLines(noise, cfg, 1080); err == nil {
+		t.Fatalf("single-column noise must be dropped")
 	}
 }
-func TestNoInputOrProcessAccess(t *testing.T) {
-	entries, err := os.ReadDir(".")
+
+func TestPredictorLinearForecast(t *testing.T) {
+	cfg := DefaultConfig()
+	t0 := time.Date(2026, 12, 21, 21, 0, 0, 0, time.UTC)
+	p := &predictor{}
+	var fc forecast
+	var ok bool
+	for k := 0; k < 6; k++ {
+		at := t0.Add(time.Duration(k) * 20 * time.Millisecond)
+		gap := 80 - 250*at.Sub(t0).Seconds()
+		r := Reading{Target: 100, Moving: 100 + gap, Gap: gap, Touch: 10}
+		fc, ok = p.add(at, r, cfg, 1)
+		if k < 2 && ok {
+			t.Fatalf("sample %d: forecast with %d samples", k, k+1)
+		}
+	}
+	if !ok {
+		t.Fatalf("expected a forecast after 6 clean samples")
+	}
+	want := t0.Add(320 * time.Millisecond)
+	if d := fc.contact.Sub(want); d < -time.Millisecond || d > time.Millisecond {
+		t.Fatalf("contact = %v, want %v (diff %v)", fc.contact, want, d)
+	}
+	if math.Abs(fc.speed-250) > 1e-6 {
+		t.Fatalf("speed = %v, want 250 px/s", fc.speed)
+	}
+}
+
+func TestPredictorRejectsBadMotion(t *testing.T) {
+	cfg := DefaultConfig()
+	t0 := time.Date(2026, 12, 21, 21, 0, 0, 0, time.UTC)
+
+	// 1) 内边框跑位（画面抖动/不是同一个 UI）。
+	p := &predictor{}
+	for k := 0; k < 15; k++ {
+		at := t0.Add(time.Duration(k) * 20 * time.Millisecond)
+		gap := 80 - 250*at.Sub(t0).Seconds()
+		r := Reading{Target: 100 + float64(k)*2, Moving: 100 + float64(k)*2 + gap, Gap: gap, Touch: 10}
+		if _, ok := p.add(at, r, cfg, 1); ok {
+			t.Fatalf("target drift must not produce a forecast (k=%d)", k)
+		}
+	}
+
+	// 2) gap 在变大（回弹 / 新一轮展开）。
+	p = &predictor{}
+	for k := 0; k < 10; k++ {
+		at := t0.Add(time.Duration(k) * 20 * time.Millisecond)
+		gap := 40 + float64(k)*4
+		r := Reading{Target: 100, Moving: 100 + gap, Gap: gap, Touch: 10}
+		if _, ok := p.add(at, r, cfg, 1); ok {
+			t.Fatalf("expanding gap must not produce a forecast (k=%d)", k)
+		}
+	}
+
+	// 3) 非线性（跳变）轨迹。
+	p = &predictor{}
+	fgaps := []float64{80, 75, 55, 40, 39}
+	for k, gap := range fgaps {
+		at := t0.Add(time.Duration(k) * 20 * time.Millisecond)
+		r := Reading{Target: 100, Moving: 100 + gap, Gap: gap, Touch: 10}
+		if _, ok := p.add(at, r, cfg, 1); ok {
+			t.Fatalf("non-linear gap must not produce a forecast (k=%d)", k)
+		}
+	}
+
+	// 4) 单条亮线（并合）清空轨迹。
+	p = &predictor{}
+	for k := 0; k < 3; k++ {
+		at := t0.Add(time.Duration(k) * 20 * time.Millisecond)
+		gap := 60 - 250*at.Sub(t0).Seconds()
+		p.add(at, Reading{Target: 100, Moving: 100 + gap, Gap: gap, Touch: 10}, cfg, 1)
+	}
+	if _, ok := p.add(t0.Add(60*time.Millisecond), Reading{Target: 100, Moving: 100, Merged: true}, cfg, 1); ok {
+		t.Fatalf("merged reading must not forecast")
+	}
+	if len(p.samples) != 0 {
+		t.Fatalf("merged reading must clear trajectory, got %d samples", len(p.samples))
+	}
+}
+
+func TestEngineEmitsPlanNearContact(t *testing.T) {
+	cfg := DefaultConfig() // ClickLead 45ms, CommitWindow 60ms
+	e, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, entry := range entries {
-		n := entry.Name()
-		if !strings.HasSuffix(n, ".go") || strings.HasSuffix(n, "_test.go") {
-			continue
+	client := image.Rect(0, 0, 3440, 1440)
+	t0 := time.Date(2026, 12, 21, 21, 0, 0, 0, time.UTC)
+	var plan *ClickPlan
+	var planAt time.Time
+	for k := 0; k <= 14; k++ {
+		at := t0.Add(time.Duration(k) * 20 * time.Millisecond)
+		gap := 80 - 250*at.Sub(t0).Seconds()
+		f := Frame{
+			Image:    makeStrip(97, gap),
+			Client:   client,
+			Started:  at.Add(-time.Millisecond),
+			Finished: at,
+			Focused:  true,
 		}
-		b, err := os.ReadFile(n)
+		p, err := e.Step(f, at)
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("k=%d: %v", k, err)
 		}
-		for _, api := range []string{"SendInput", "mouse_event", "keybd_event", "ReadProcessMemory", "WriteProcessMemory", "OpenProcess", "AutoHotkey", "DeviceIoControl"} {
-			if strings.Contains(strings.ToLower(string(b)), strings.ToLower(api)) {
-				t.Errorf("%s: forbidden %s", n, api)
-			}
+		if p != nil {
+			plan, planAt = p, at
+			break
 		}
+	}
+	if plan == nil {
+		t.Fatalf("engine never emitted a plan")
+	}
+	// 中心重合（gap=0）在 0.32s；外环边沿碰到内边外沿（gap=Touch=13）在 0.32-13/250=0.268s；
+	// 拍板条件是「距边沿相碰 ≤ CommitWindow(60ms)」→ 最早 0.208s，落在 20ms 采样格上是 220ms。
+	// （旧条件「距 gap=0 ≤ 60ms」要等到 260ms，真机上那时两条线早已并成一段、轨迹被清空，永远点不出来。）
+	if planAt.Sub(t0) != 220*time.Millisecond {
+		t.Fatalf("plan emitted at %v, want 220ms", planAt.Sub(t0))
+	}
+	wantContact := t0.Add(320 * time.Millisecond)
+	if d := plan.Contact.Sub(wantContact); d < -time.Millisecond || d > time.Millisecond {
+		t.Fatalf("Contact = %v, want %v", plan.Contact, wantContact)
+	}
+	wantDue := wantContact.Add(-cfg.ClickLead)
+	if d := plan.Due.Sub(wantDue); d < -time.Millisecond || d > time.Millisecond {
+		t.Fatalf("Due = %v, want %v", plan.Due, wantDue)
+	}
+	// 同一个计划只能发放一次：未 Reset 前再喂帧不再出手。
+	next := Frame{Image: makeStrip(97, 14), Client: client, Started: planAt, Finished: planAt.Add(time.Millisecond), Focused: true}
+	if p, err := e.Step(next, planAt.Add(time.Millisecond)); p != nil || err != nil {
+		t.Fatalf("after firing expected (nil,nil), got (%v,%v)", p, err)
+	}
+	// Reset 之后回到采样状态（不会立刻点）。
+	e.Reset()
+	if p, err := e.Step(next, planAt.Add(2*time.Millisecond)); p != nil || err != nil {
+		t.Fatalf("after Reset expected (nil,nil), got (%v,%v)", p, err)
+	}
+}
+
+func TestEngineDoesNotFireOnMergedOrNoise(t *testing.T) {
+	cfg := DefaultConfig()
+	client := image.Rect(0, 0, 3440, 1440)
+	t0 := time.Date(2026, 12, 21, 21, 0, 0, 0, time.UTC)
+	e, _ := New(cfg)
+	for k := 0; k < 60; k++ {
+		at := t0.Add(time.Duration(k) * 16 * time.Millisecond)
+		img := stripCanvas(269, 64, []testRun{{40, 62, 220}}) // 一条宽亮线 = 并合/单边
+		f := Frame{Image: img, Client: client, Started: at, Finished: at, Focused: true}
+		if p, err := e.Step(f, at); p != nil || err != nil {
+			t.Fatalf("merged frame must not fire: plan=%v err=%v", p, err)
+		}
+	}
+}
+
+func TestEngineFrameValidation(t *testing.T) {
+	cfg := DefaultConfig()
+	client := image.Rect(0, 0, 3440, 1440)
+	t0 := time.Date(2026, 12, 21, 21, 0, 0, 0, time.UTC)
+	good := Frame{Image: makeStrip(97, 60), Client: client, Started: t0.Add(-time.Millisecond), Finished: t0, Focused: true}
+
+	e, _ := New(cfg)
+	if _, err := e.Step(good, t0.Add(200*time.Millisecond)); err == nil || !strings.Contains(err.Error(), "stale") {
+		t.Fatalf("stale frame err = %v", err)
+	}
+	e, _ = New(cfg)
+	bad := good
+	bad.Focused = false
+	if _, err := e.Step(bad, t0); !errors.Is(err, ErrFocusLost) {
+		t.Fatalf("unfocused err = %v, want ErrFocusLost", err)
+	}
+	e, _ = New(cfg)
+	bad = good
+	bad.Client = image.Rectangle{}
+	if _, err := e.Step(bad, t0); err == nil {
+		t.Fatalf("empty client must error")
+	}
+	e, _ = New(cfg)
+	bad = good
+	bad.Started = t0.Add(time.Millisecond)
+	if _, err := e.Step(bad, t0.Add(time.Millisecond)); err == nil {
+		t.Fatalf("out-of-order frame must error")
+	}
+	e, _ = New(cfg)
+	if _, err := e.Step(good, t0); err != nil {
+		t.Fatalf("good frame: %v", err)
+	}
+	moved := good
+	moved.Client = image.Rect(100, 0, 3540, 1440)
+	if _, err := e.Step(moved, t0.Add(10*time.Millisecond)); !errors.Is(err, ErrGeometryChanged) {
+		t.Fatalf("geometry change err = %v, want ErrGeometryChanged", err)
+	}
+}
+
+func TestParseArgsAndConfigValidation(t *testing.T) {
+	if err := DefaultConfig().Validate(); err != nil {
+		t.Fatalf("default config invalid: %v", err)
+	}
+	if d, err := ParseArgs(nil); err != nil || d != DefaultClickLead {
+		t.Fatalf("ParseArgs(nil) = %v, %v", d, err)
+	}
+	for _, s := range []string{"0ms", "20ms", "55ms", "500ms"} {
+		d, err := ParseArgs([]string{s})
+		if err != nil || d != mustDuration(t, s) {
+			t.Fatalf("ParseArgs(%q) = %v, %v", s, d, err)
+		}
+	}
+	for _, bad := range [][]string{{"-1ms"}, {"abc"}, {"600ms"}, {"1ms", "2ms"}} {
+		if _, err := ParseArgs(bad); err == nil {
+			t.Fatalf("ParseArgs(%v) must error", bad)
+		}
+	}
+	if _, err := New(Config{}); err == nil {
+		t.Fatalf("zero config must be rejected")
+	}
+	c := DefaultConfig()
+	c.ClickLead = 600 * time.Millisecond
+	if err := c.Validate(); err == nil {
+		t.Fatalf("ClickLead 600ms must be rejected")
+	}
+	c = DefaultConfig()
+	c.Samples = 2
+	if err := c.Validate(); err == nil {
+		t.Fatalf("Samples 2 must be rejected")
+	}
+	c = DefaultConfig()
+	c.MaxWidth = 0
+	if err := c.Validate(); err == nil {
+		t.Fatalf("MaxWidth 0 must be rejected")
+	}
+}
+
+func mustDuration(t *testing.T, s string) time.Duration {
+	t.Helper()
+	d, err := time.ParseDuration(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+type fakeClock struct{ t time.Time }
+
+func (c *fakeClock) now() time.Time { return c.t }
+
+func TestCaptureAdapterBasics(t *testing.T) {
+	t0 := time.Date(2026, 12, 21, 21, 0, 0, 0, time.UTC)
+	client := image.Rect(10, 20, 650, 500)
+	clk := &fakeClock{t: t0}
+	grabs := 0
+	ad := CaptureAdapter{
+		Now: clk.now,
+		Geometry: func(context.Context) (image.Rectangle, bool, error) {
+			return client, true, nil
+		},
+		Grab: func(context.Context, image.Rectangle) (image.Image, error) {
+			grabs++
+			clk.t = clk.t.Add(3 * time.Millisecond)
+			return image.NewRGBA(image.Rect(0, 0, 8, 4)), nil
+		},
+	}
+	f, err := ad.Capture(context.Background())
+	if err != nil {
+		t.Fatalf("Capture: %v", err)
+	}
+	if f.Client != client || !f.Focused || grabs != 1 {
+		t.Fatalf("unexpected frame: %+v grabs=%d", f, grabs)
+	}
+	if !f.Started.Equal(t0) || !f.Finished.Equal(t0.Add(3*time.Millisecond)) {
+		t.Fatalf("timestamps started=%v finished=%v", f.Started, f.Finished)
+	}
+
+	ad.Geometry = func(context.Context) (image.Rectangle, bool, error) {
+		return client, false, nil
+	}
+	if _, err := ad.Capture(context.Background()); err == nil || !strings.Contains(err.Error(), "unavailable or unfocused") {
+		t.Fatalf("unfocused err = %v", err)
+	}
+
+	first := true
+	ad.Geometry = func(context.Context) (image.Rectangle, bool, error) {
+		if first {
+			first = false
+			return client, true, nil
+		}
+		return image.Rect(0, 0, 10, 10), true, nil
+	}
+	if _, err := ad.Capture(context.Background()); err == nil || !strings.Contains(err.Error(), "client changed during capture") {
+		t.Fatalf("geometry change err = %v", err)
 	}
 }

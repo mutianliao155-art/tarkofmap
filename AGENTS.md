@@ -1,7 +1,7 @@
 # 塔科夫本地地图 · 项目笔记
 
 工作区：`D:\AI\02-开发项目\tarkov-map`（Go + WebView2 + 静态页面）
-当前版本：**v1.3.17**（`version.go` appVersion / `versioninfo.json` / `rsrc_windows_amd64.syso` 由 `build.ps1` 统一维护，不要手改单个文件）
+当前版本：**v1.3.21**（`version.go` appVersion / `versioninfo.json` / `rsrc_windows_amd64.syso` 由 `build.ps1` 统一维护，不要手改单个文件）
 
 ## 目录（找东西从这里进）
 
@@ -17,6 +17,7 @@
 | 物品需求、藏身处、FIR 标记 | `docs/history/history-items.md` |
 | 语音导航 | `docs/history/voice-nav-history.md` |
 | 手机行动面板（本局 / 任务 / 拿到、抓图 OCR、adb 推面板） | `docs/history/history-phone-panel.md` |
+| 健身房 QTE 自动点击（条带读取、预测、模拟左键） | `docs/history/history-gym.md` |
 | 工作区瘦身、目录清理、黑框干扰 | `docs/history/history-workspace.md` |
 | 闪窗（cmd 黑框）定位与消除 | `docs/history/v1.0.9-console-black-frame.md` |
 | 任务步骤连线交接单（**已全部实现，仅作历史**） | `docs/HANDOFF-任务步骤连线.md` |
