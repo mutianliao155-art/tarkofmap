@@ -57,7 +57,7 @@ function miniPublish() {
     status: !lastPosition ? '· 没有位置' : (posStale() ? '· 定位已过期' : ''),
     z: view.z,
     follow: miniFollow,
-    layers: { tasks: layerOn('tasksteps') || layerOn('quests'), loot: layerOn('loot') },
+    layers: { tasks: layerOn('tasksteps') || layerOn('quests'), loot: layerOn('loot'), dolls: layerOn('dolls') },
     routeOn: routeOn,
   }, '*');
 }
@@ -158,6 +158,7 @@ const FLOOR_ALIAS = {
   '0': ['地面', '一层', 'ground', 'ground_floor'],
   '2': ['二层', '二楼', 'second', 'second_floor', '2'],
   '3': ['三层', '三楼', 'third', 'third_floor', '3'],
+  '5': ['五层', '五楼', 'fifth'],
   '4': ['四层', '四楼', 'fourth', '4'],
   '-1': ['地下', '地下一层', '地下技术层', 'basement', '-1'],
   '-2': ['地下二层', '地下', 'basement', '-2'],
@@ -389,7 +390,7 @@ function applyView() {
     }
   }
   const per = poiPer();
-  for (const c of document.querySelectorAll('#loot circle, #caches circle, #spawns circle, #switches circle, #weapons circle, #transits circle, #yxpoi circle, #tasksteps circle')) {
+  for (const c of document.querySelectorAll('#loot circle, #dolls circle, #caches circle, #spawns circle, #switches circle, #weapons circle, #transits circle, #yxpoi circle, #tasksteps circle')) {
     const base = Number(c.dataset.base);
     if (!base) continue;
     c.setAttribute('r', (base * per / view.z).toFixed(3));

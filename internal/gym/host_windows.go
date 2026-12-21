@@ -181,6 +181,15 @@ func RunRound(args []string, rect RectFunc, grab GrabFunc) error {
 	if err != nil {
 		return err
 	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if os.Getenv("TARKOV_GYM_PARENT_PIPE") == "1" {
+		go func() {
+			var b [1]byte
+			_, _ = os.Stdin.Read(b[:])
+			cancel()
+		}()
+	}
 	cfg := DefaultConfig()
 	cfg.ClickLead = lead
 	engine, err := New(cfg)
@@ -197,6 +206,9 @@ func RunRound(args []string, rect RectFunc, grab GrabFunc) error {
 	var client image.Rectangle
 	waitDeadline := time.Now().Add(gymFocusWait)
 	for {
+		if ctx.Err() != nil {
+			return nil
+		}
 		h, r := foreground()
 		if h != 0 && r.Dx() >= gymMinClientDim && r.Dy() >= gymMinClientDim {
 			hwnd, client = h, r
@@ -259,8 +271,11 @@ func RunRound(args []string, rect RectFunc, grab GrabFunc) error {
 	}
 
 	started := time.Now()
-	ctx := context.Background()
+
 	for {
+		if ctx.Err() != nil {
+			return nil
+		}
 		if time.Since(started) >= gymSessionTimeout {
 			report("已结束：达到 30 分钟自动点击上限")
 			return nil
@@ -362,6 +377,9 @@ func RunRound(args []string, rect RectFunc, grab GrabFunc) error {
 			continue
 		}
 		lay := LayoutFor(client, cfg)
+		if ctx.Err() != nil {
+			return nil
+		}
 		pressedAt, err := sendLeftClick(lay.Click)
 		if err != nil {
 			debug.Note("CLICK FAILED " + err.Error())

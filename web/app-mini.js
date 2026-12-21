@@ -38,9 +38,9 @@ function bindMiniHost() {
         if (window.TarkovState) window.TarkovState.patch('mini', {mode: MINI_MODE, follow: miniFollow, autoFit: miniAutoFit});
         break;
       case 'layer': {
-        // 壳上只有「任务 / 物资」两个粗粒度开关，落到主页面具体的图层上。
+        // 壳上只有「任务 / 物资 / 玩偶」三个粗粒度开关，落到主页面具体的图层上。
         const on = !!d.on;
-        if (d.name === 'loot') { layerState.loot = on; renderAllLayers(); }
+        if (d.name === 'loot' || d.name === 'dolls') { layerState[d.name] = on; renderAllLayers(); }
         else {
           layerState.tasksteps = on;
           layerState.quests = on;

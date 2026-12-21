@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"image"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"tarkovmap/internal/gym"
 	"tarkovmap/internal/peek"
@@ -77,5 +79,26 @@ func TestGymStripGrabRectMatchesROI(t *testing.T) {
 		if got != lay.ROI {
 			t.Fatalf("client %v：条带截图矩形 %v != ROI %v（传了 ROI.Min 而不是 ROI 中心？）", client, got, lay.ROI)
 		}
+	}
+}
+
+func TestGymStopWaitsForRelease(t *testing.T) {
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	g := gymState{running: true, stop: writer, done: make(chan struct{})}
+	if g.requestStop(time.Millisecond) || !g.running {
+		t.Fatal("timeout must not claim exit")
+	}
+	if _, err := reader.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("stop signal: %v", err)
+	}
+	go func() {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		g.running = false
+		close(g.done)
+	}()
+	if !g.requestStop(time.Second) || !g.requestStop(time.Second) {
+		t.Fatal("stop should be idempotent")
 	}
 }

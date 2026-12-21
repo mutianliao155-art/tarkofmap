@@ -185,7 +185,7 @@ func (emptyFS) Open(string) (fs.File, error) { return nil, fs.ErrNotExist }
 // LayerDefaults 是每一种图层的默认开关。存盘只遍历这张表，所以新图层必须在这里登记，
 // 否则前端勾了也存不下来，刷新就丢。
 var LayerDefaults = map[string]bool{
-	"extracts": true, "doors": true, "quests": true, "loot": false, "caches": true,
+	"extracts": true, "doors": true, "quests": true, "loot": false, "caches": true, "dolls": false,
 	"spawns": false, "switches": false, "transits": true, "weapons": false, "track": true,
 	"yxpoi": false, "yxtask": true, "tasksteps": true, "yx_mark": true, "yx_key": true, "yx_doc": true, "yx_boss": true,
 	"yx_side": true, "yx_misc": true,

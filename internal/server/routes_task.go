@@ -110,7 +110,7 @@ func RegisterTaskRoutes(mux *http.ServeMux, env *AppEnv) {
 	// task-steps.json / yx-taskpoints.json 已从这里摘掉 —— 它们是 tools/gen_point_merge.py
 	// 的输入（只读磁盘），不是运行期数据；留在白名单里等于把 302 KB 白嵌进二进制，
 	// 还提供一个没人调、内容还可能是旧版的接口。
-	for _, name := range []string{"doors.json", "loot.json", "caches.json", "spawns.json", "switches.json", "transits.json", "weapons.json", "mapinfo.json", "extracts.json", "task-guides.json", "quest-locale.json", "yx-markers.json", "items.json", "yx-tree.json", "yx-tasks.json", "task-points.json", "task-fir.json", "task-unlock.json", "extract-switchneed.json"} {
+	for _, name := range []string{"doors.json", "loot.json", "caches.json", "dolls.json", "spawns.json", "switches.json", "transits.json", "weapons.json", "mapinfo.json", "extracts.json", "task-guides.json", "quest-locale.json", "yx-markers.json", "items.json", "yx-tree.json", "yx-tasks.json", "task-points.json", "task-fir.json", "task-unlock.json", "extract-switchneed.json"} {
 		name := name
 		mux.HandleFunc("/"+name, func(w http.ResponseWriter, r *http.Request) {
 			serveJSONWithETag(w, r, loadLayerFile(appDir(), name))

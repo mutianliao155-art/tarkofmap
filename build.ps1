@@ -33,6 +33,9 @@ param(
 $ErrorActionPreference = 'Stop'
 $W = $PSScriptRoot
 Set-Location $W
+if (-not $SkipDeploy -and (-not $DeployDir -or -not (Test-Path -LiteralPath $DeployDir -PathType Container))) {
+    throw "部署目录不存在，已取消部署：$DeployDir"
+}
 
 # 共享工具链与离线模块缓存，仓库内 .build 只存构建产物、编译缓存和临时文件。
 $goRoot = Join-Path $ToolchainRoot 'Go'
@@ -196,7 +199,7 @@ if ($Bump -eq '' -and $touchedVersionFiles) {
 
 # --- 6. 部署 -------------------------------------------------------------
 if (-not $SkipDeploy) {
-    $deployRoot = if ($DeployDir -and (Test-Path -LiteralPath $DeployDir)) { $DeployDir } else { $W }
+    $deployRoot = (Resolve-Path -LiteralPath $DeployDir).Path
     $tgt = Join-Path $deployRoot 'TarkovLocalMap.exe'
     $bakDir = Join-Path $deployRoot 'backup'
     Write-Host "  部署目录    $deployRoot"

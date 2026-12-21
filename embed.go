@@ -29,7 +29,7 @@ var assets embed.FS
 // task-steps.json / yx-taskpoints.json 不再嵌二进制：运行期没有任何代码读它们，
 // 只有 tools/gen_point_merge.py 在生成 task-points.json 时读磁盘原件。
 //
-//go:embed doors.json loot.json caches.json spawns.json switches.json transits.json weapons.json mapinfo.json extracts.json yx-markers.json items.json yx-tree.json yx-tasks.json task-points.json task-fir.json task-unlock.json extract-switchneed.json
+//go:embed doors.json loot.json caches.json dolls.json spawns.json switches.json transits.json weapons.json mapinfo.json extracts.json yx-markers.json items.json yx-tree.json yx-tasks.json task-points.json task-fir.json task-unlock.json extract-switchneed.json
 var layerAssets embed.FS
 
 // 语音片段是 Opus（.ogg）：原始 wav 24 MB，同内容转 Opus 32k/24kHz 单声道只有 2.3 MB。

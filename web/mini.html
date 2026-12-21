@@ -37,6 +37,7 @@ html,body{margin:0;height:100%;background:transparent;overflow:hidden;font:12px/
 #title .floor{flex:0 0 auto;font-size:10.5px;color:#8fadb5;padding:0 4px;border-radius:4px;background:#16262E}
 /* 底栏不再放文字（会被挤成「· 没…」），状态改到标题条右侧的 #titlePos */
 #bar button{font:11px system-ui,sans-serif;line-height:1;padding:2px 5px;flex:0 0 auto;border-radius:5px;border:1px solid #33505a;background:#122229;color:#cfe2e6;cursor:pointer}
+@media(max-width:455px){#bar{gap:2px;padding:0 2px;overflow-x:auto;scrollbar-width:none}#bar button{padding:2px}#bar input[type=range]{width:32px;margin:0}}
 #bar button:hover{background:#1b323b}
 #bar button.on{background:#2b5f34;border-color:#46a05a;color:#e8ffec}
 #bar input[type=range]{width:46px;height:14px;flex:0 0 auto;accent-color:#46a05a;cursor:pointer}
@@ -46,7 +47,7 @@ html,body{margin:0;height:100%;background:transparent;overflow:hidden;font:12px/
 <div id="title"><span class="name" id="titleName">小地图</span><span class="floor" id="titleFloor"></span><span class="pos" id="titlePos"></span></div>
 <div id="wrap"><div id="inner"><iframe id="frame" src="index.html?mini=1" scrolling="no" title="地图"></iframe></div></div>
 <p id="hint">等待战局…</p>
-<div id="bar"><button type="button" id="layertasks" class="on" title="任务点（只显示「进行中」的任务）">任务</button><button type="button" id="layerloot" class="on" title="物资点（资源箱、藏匿桶与草盖）">物资</button><button type="button" id="pierce" class="on" title="鼠标穿透：开着时这扇小窗把鼠标漏给游戏。要操作它：鼠标移到窗口底部这一排按钮上就能点，移到顶部标题栏就能拖走，回到地图区继续穿透。快捷键 Ctrl+Alt+M 切换">穿透</button><input type="range" id="opacity" min="0" max="100" step="1" value="92" title="小地图填充不透明度：0% = 只剩墙线/道路/文字/任务圈的线框，100% = 实心底板。标题栏与底栏永远不透明"><button type="button" id="zin" title="放大">＋</button><button type="button" id="zout" title="缩小">－</button><button type="button" id="zreset" title="复位（双击地图同样可以）">复位</button><button type="button" id="resetpos" title="把小地图窗口摆回主屏右上角（拖丢了或跑到副屏时用）">位置</button><button type="button" id="follow" class="on" title="放大时把红色箭头留在画面中央">跟随</button><button type="button" id="routebtn" title="让主页面算一条到任务点/最近撤离点的路线，小地图上画出这条线">连线</button></div>
+<div id="bar"><button type="button" id="layertasks" class="on" title="任务点（只显示「进行中」的任务）">任务</button><button type="button" id="layerloot" class="on" title="物资点（资源箱、藏匿桶与草盖）">物资</button><button type="button" id="layerdolls" title="显示或隐藏玩偶刷点">玩偶</button><button type="button" id="pierce" class="on" title="鼠标穿透：开着时这扇小窗把鼠标漏给游戏。要操作它：鼠标移到窗口底部这一排按钮上就能点，移到顶部标题栏就能拖走，回到地图区继续穿透。快捷键 Ctrl+Alt+M 切换">穿透</button><input type="range" id="opacity" min="0" max="100" step="1" value="92" title="小地图填充不透明度：0% = 只剩墙线/道路/文字/任务圈的线框，100% = 实心底板。标题栏与底栏永远不透明"><button type="button" id="zin" title="放大">＋</button><button type="button" id="zout" title="缩小">－</button><button type="button" id="zreset" title="复位（双击地图同样可以）">复位</button><button type="button" id="resetpos" title="把小地图窗口摆回主屏右上角（拖丢了或跑到副屏时用）">位置</button><button type="button" id="follow" class="on" title="放大时把红色箭头留在画面中央">跟随</button><button type="button" id="routebtn" title="让主页面算一条到任务点/最近撤离点的路线，小地图上画出这条线">连线</button></div>
 <script>
 (function () {
   'use strict';
@@ -70,6 +71,7 @@ html,body{margin:0;height:100%;background:transparent;overflow:hidden;font:12px/
   var pierceBtn = document.querySelector('#pierce');
   var opacityInput = document.querySelector('#opacity');
   var layerTasksBtn = document.querySelector('#layertasks');
+  var dollBtn = document.querySelector('#layerdolls');
   var layerLootBtn = document.querySelector('#layerloot');
 
   var follow = true;
@@ -77,7 +79,7 @@ html,body{margin:0;height:100%;background:transparent;overflow:hidden;font:12px/
   // 否则 250ms 连发会把用户自己拖动的视口一遍遍拽回去 —— 表现就是"载入后 10 秒拖不动"。
   var refreshIv = 0;
   var last = { title: '', name: '', floor: '', map: '', hasMap: false, hasPos: false, stale: false, status: '',
-               layers: { tasks: true, loot: true }, route: false };
+               layers: { tasks: true, loot: true, dolls: false }, route: false };
 
   function send(cmd, extra) {
     var m = { type: 'tarkov-mini-cmd', cmd: cmd };
@@ -150,6 +152,11 @@ html,body{margin:0;height:100%;background:transparent;overflow:hidden;font:12px/
     paintLayers();
     send('layer', { name: 'tasks', on: last.layers.tasks });
   });
+  dollBtn.addEventListener('click', function () {
+    last.layers.dolls = !last.layers.dolls;
+    paintLayers();
+    send('layer', { name: 'dolls', on: last.layers.dolls });
+  });
   layerLootBtn.addEventListener('click', function () {
     last.layers.loot = !last.layers.loot;
     paintLayers();
@@ -164,6 +171,7 @@ html,body{margin:0;height:100%;background:transparent;overflow:hidden;font:12px/
 
   function paintLayers() {
     layerTasksBtn.classList.toggle('on', !!last.layers.tasks);
+    dollBtn.classList.toggle('on', !!last.layers.dolls);
     layerLootBtn.classList.toggle('on', !!last.layers.loot);
   }
   function paintRouteBtn() {
@@ -264,7 +272,7 @@ html,body{margin:0;height:100%;background:transparent;overflow:hidden;font:12px/
     last.hasPos = !!d.hasPos;
     last.stale = !!d.stale;
     last.route = !!d.routeOn;
-    if (d.layers) last.layers = { tasks: !!d.layers.tasks, loot: !!d.layers.loot };
+    if (d.layers) last.layers = { tasks: !!d.layers.tasks, loot: !!d.layers.loot, dolls: !!d.layers.dolls };
     titleName.textContent = last.title + (last.name ? ' · ' + last.name : '');
     titleFloor.textContent = last.floor || '';
     titleFloor.style.display = last.floor ? '' : 'none';

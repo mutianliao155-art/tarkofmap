@@ -19,6 +19,7 @@
 
 | 版本 | 日期 | 改了什么 | 摘要 |
 | --- | --- | --- | --- |
+| v1.3.22 | 2026-12-22 | 主地图与小地图增加玩偶刷点，健身房改为协作停止，部署目录缺失时中止。 | [版本摘要](docs/releases/v1.3/v1.3.22.md) |
 | v1.3.21 | 2026-12-21 | **模拟左键改为按下 → 保持 43ms → 松开**：对齐 Tarkov-Gym-AHK 的 43.2ms 按住，让末尾薄目标带（约 ±10ms）也有帧落进判定窗口；`late` 改为相对按下时刻计算；日志与 dump `@` 标记多带 `hold=43ms`。验证：`gofmt`、`go vet ./internal/gym`、`go test ./internal/gym ./internal/server` 通过，部署 v1.3.21 后 `/app-version` 与 `/gym/status`（leadMs 45）回读一致；真机未测。 | [版本摘要](docs/releases/v1.3/v1.3.21.md) |
 | v1.3.20 | 2026-12-21 | **点击提前量 20 → 45ms（真机标定）**：游戏对落键的判定帧滞后约 40–48ms；默认值在 config/routes/前端三处同步 45ms；dump 上限扩到 4000 帧并记录点击标记与等待期/点击后逐帧条带。验证：22:19 轮（20ms）倒数 4/3/2 失败，22:24 轮（45ms）前 10 拍命中、仅最后一拍（wT=9px）失败（按点击后边框绿/红判读）；AHK 固定时间表与视觉预测 P 间隔逐拍差 ≤57ms、累计 25ms/10 拍。 | [版本摘要](docs/releases/v1.3/v1.3.20.md) |
 | v1.3.19 | 2026-12-21 | **健身房 QTE 自动点击（模拟鼠标）**：`internal/gym` 整体重写，参照 TarkBot 的 `read_lines`/`gym_bot`：右侧两条竖直亮边条带读取（逐列最大值 + 亮度加权中心 + Gap/Touch）→ 12 条滑窗线性预测碰线时刻 → 提前 20ms 用 `SetCursorPos`+`SendInput` 点左键，只在前台塔科夫窗口出手，失焦/几何变化即停；路由与面板提前量默认 20ms（0..500）；删除只读峰值检测 `detect.go`。验证：`go test ./...` 15 包全 ok，`TestRealGymFrame` 在 3440x1440 实拍帧上 Target 96.71 / Moving 142.70 / Gap 46 / Touch 14；`contract_check.py` 全 PASS。 | [打开](docs/releases/v1.3/v1.3.19.md) |

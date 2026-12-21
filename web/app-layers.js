@@ -1,7 +1,7 @@
 // ===== 图层、点位与地名去重叠渲染域独立脚本：图层开关与持久化 / 点位加载与渲染 / 地名分组与去重叠摆位 =====
-const layerState = {extracts: true, transits: true, doors: true, quests: true, track: true, loot: false, caches: true, switches: false, weapons: false, spawns: false, yxpoi: true, tasksteps: true, yx_label: true, yx_mark: true, yx_key: true, yx_doc: true, yx_boss: true, yx_side: true, yx_misc: true};
+const layerState = {extracts: true, transits: true, doors: true, quests: true, track: true, loot: false, dolls: false, caches: true, switches: false, weapons: false, spawns: false, yxpoi: true, tasksteps: true, yx_label: true, yx_mark: true, yx_key: true, yx_doc: true, yx_boss: true, yx_side: true, yx_misc: true};
 const doorsBox = document.querySelector('#doors');
-const poiFiles = {loot: 'loot.json', caches: 'caches.json', spawns: 'spawns.json', switches: 'switches.json', weapons: 'weapons.json', transits: 'transits.json', yxpoi: 'yx-markers.json', tasksteps: 'task-points.json'};
+const poiFiles = {loot: 'loot.json', dolls: 'dolls.json', caches: 'caches.json', spawns: 'spawns.json', switches: 'switches.json', weapons: 'weapons.json', transits: 'transits.json', yxpoi: 'yx-markers.json', tasksteps: 'task-points.json'};
 // 图层文件里的图名和程序的图 id 不一定一致（v1.2.45 踩到）：
 // `yx-markers.json` 只有 `factory` / `sandbox` 两个键，而地图页的 id 是
 // factory4_day / factory4_night / sandbox_high —— 工厂两张图上的地名、钥匙、BOSS
@@ -11,6 +11,8 @@ const POI_MAP_FALLBACK = {factory4_day: 'factory', factory4_night: 'factory', sa
 function poiRowsOf(name, mid) {
   const byMap = (poiData[name] || {});
   const rows = byMap[mid];
+  if (name === 'yxpoi' && mid === 'labyrinth' && rows)
+    return rows.filter(p => !(p.c || '').includes('玩偶'));
   if (rows && rows.length) return rows;
   const alt = POI_MAP_FALLBACK[mid];
   return (alt && byMap[alt]) || rows || [];
@@ -68,7 +70,7 @@ let stepRouteInfo = new Map(); // 任务 id -> 这张图上按顺序排好的步
 
 let renderedDoorKey, renderedDots = {};
 let layerSave, layerLoads = {};
-const POI_BOX_IDS = ['loot', 'caches', 'spawns', 'switches', 'weapons', 'transits', 'yxpoi', 'tasksteps', 'quests', 'overlay', 'routesvg'];
+const POI_BOX_IDS = ['loot', 'dolls', 'caches', 'spawns', 'switches', 'weapons', 'transits', 'yxpoi', 'tasksteps', 'quests', 'overlay', 'routesvg'];
 function syncPoiBox() {
   const base = mapsvg.firstElementChild;
   const vb = base && base.getAttribute ? base.getAttribute('viewBox') : null;
@@ -102,7 +104,7 @@ function poiPer() {
 }
 // 图层默认是开的（layerState 里没记录就当开）。少数几个例外记在这里：
 // showdonepoi 是「回看用」的开关，默认必须是关的，否则已完成任务照样占地图。
-const LAYER_DEFAULT_OFF = new Set(['showdonepoi']);
+const LAYER_DEFAULT_OFF = new Set(['dolls', 'showdonepoi']);
 function layerOn(name) {
   if (LAYER_DEFAULT_OFF.has(name)) return layerState[name] === true;
   return layerState[name] !== false;
@@ -147,7 +149,7 @@ function renderDoors() {
     return badge;
   }));
 }
-const POI_R = {loot: 3.2, caches: 5.0, spawns: 4.0, switches: 3.6, weapons: 3.6, transits: 4.4, yxpoi: 3.4, tasksteps: 6.4};   // 单位：屏幕像素（applyView 里按 poiPer() 换算成 viewBox 单位）
+const POI_R = {loot: 3.2, dolls: 5.6, caches: 5.0, spawns: 4.0, switches: 3.6, weapons: 3.6, transits: 4.4, yxpoi: 3.4, tasksteps: 6.4};   // 单位：屏幕像素（applyView 里按 poiPer() 换算成 viewBox 单位）
 const YX_GROUPS = ['mark', 'key', 'doc', 'boss', 'side', 'misc'];
 function yxGroupOn(g) { return layerState['yx_' + g] !== false; }
 function applyYxGroups() {
@@ -362,7 +364,7 @@ function yxNode(p, ns) {
   return wrap;
 }
 const POI_LABEL = {spawns: t => ({pmc: 'PMC 出生点', scav: 'Scav 出生点', boss: 'BOSS / 守卫', bot: 'Bot'})[t] || '出生点',
-  switches: t => '开关', weapons: t => '固定武器', transits: t => '转移点', loot: t => '', caches: t => ''};
+  switches: t => '开关', weapons: t => '固定武器', transits: t => '转移点', loot: t => '', dolls: t => t, caches: t => ''};
 // 步骤文字的统一拼法。两处（悬停提示 stepTip / 悬停卡片 stepTipShow）都走这里。
 // 为什么要有：`task-points.json` 有两种来源，我们自己的点带步骤号 i，
 // 另一份补齐的点只有描述 d、没有 i（684 个点里 193 个是这种，全是 s=2）。

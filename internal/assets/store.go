@@ -63,7 +63,7 @@ func SetWarnFunc(fn func(string, ...any)) {
 // 顺序固定，方便报告与测试稳定对比。
 var coreAssetNames = []string{
 	"keys.json", "tasks.json",
-	"doors.json", "loot.json", "caches.json", "spawns.json", "switches.json",
+	"doors.json", "loot.json", "caches.json", "dolls.json", "spawns.json", "switches.json",
 	"transits.json", "weapons.json", "mapinfo.json", "items.json", "extracts.json",
 	"task-guides.json", "quest-locale.json", "yx-markers.json", "yx-tree.json", "yx-tasks.json",
 	"task-points.json", "task-fir.json", "task-unlock.json", "extract-switchneed.json",

@@ -2,22 +2,26 @@ package server
 
 // 健身房 QTE 自动点击（模拟鼠标）的桌面端控制接口。
 // 以子进程方式拉起 `exe --gym <leadMs>ms`：子进程在塔科夫窗口前台时读取条带像素、
-// 预测碰线时刻并用 SendInput 点左键；退出主程序或点击停止时立即结束子进程。
+// 预测碰线时刻并用 SendInput 点左键；退出主程序或点击停止时通知子进程完成释放后退出。
 
 import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"strings"
 	"sync"
+	"time"
 )
 
 type gymState struct {
 	mu      sync.Mutex
 	cmd     *exec.Cmd
+	stop    io.Closer
+	done    chan struct{}
 	running bool
 	leadMs  int
 	message string
@@ -38,17 +42,38 @@ func gymSnapshot() map[string]any {
 	}
 }
 
-// StopGymProcess terminates the running --gym helper child process, if any.
-func StopGymProcess() {
-	gymCtl.mu.Lock()
-	cmd := gymCtl.cmd
-	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Kill()
+// Closing stdin requests a cooperative stop, including when the parent exits.
+// Keep ownership until Wait confirms exit: never kill between button down/up.
+func StopGymProcess() bool { return gymCtl.requestStop(3 * time.Second) }
+
+func (g *gymState) requestStop(timeout time.Duration) bool {
+	g.mu.Lock()
+	if !g.running {
+		g.mu.Unlock()
+		return true
 	}
-	gymCtl.cmd = nil
-	gymCtl.running = false
-	gymCtl.message = "已停止"
-	gymCtl.mu.Unlock()
+	done := g.done
+	if g.stop != nil {
+		if err := g.stop.Close(); err != nil {
+			g.message = "未能发送停止请求，等待退出确认"
+		} else {
+			g.message = "正在停止，等待子进程退出"
+		}
+		g.stop = nil
+	}
+	g.mu.Unlock()
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if g.done != done || !g.running {
+			return true
+		}
+		g.message = "停止超时，尚未确认子进程退出"
+		return false
+	}
 }
 
 // startGymProcess 拉起 `exe --gym <leadMs>ms`。dump=true 时给子进程加上
@@ -68,15 +93,23 @@ func startGymProcess(leadMs int, dump bool) (bool, string) {
 		return true, fmt.Sprintf("已经在运行中（提前量 %dms）", gymCtl.leadMs)
 	}
 	cmd := exec.Command(exe, "--gym", fmt.Sprintf("%dms", leadMs))
+	cmd.Env = append(os.Environ(), "TARKOV_GYM_PARENT_PIPE=1")
+	pipe, err := cmd.StdinPipe()
+	if err != nil {
+		return false, "无法建立停止通道"
+	}
 	if dump {
-		cmd.Env = append(os.Environ(), "TARKOV_GYM_DUMP=1")
+		cmd.Env = append(cmd.Env, "TARKOV_GYM_DUMP=1")
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Start(); err != nil {
+		pipe.Close()
 		gymCtl.message = "启动失败：" + err.Error()
 		return false, gymCtl.message
 	}
+	gymCtl.stop = pipe
+	gymCtl.done = make(chan struct{})
 	gymCtl.cmd = cmd
 	gymCtl.running = true
 	gymCtl.leadMs = leadMs
@@ -89,8 +122,15 @@ func startGymProcess(leadMs int, dump bool) (bool, string) {
 		if gymCtl.cmd != c {
 			return
 		}
+		requested := gymCtl.stop == nil
+		gymCtl.stop = nil
+		close(gymCtl.done)
 		gymCtl.cmd = nil
 		gymCtl.running = false
+		if requested && waitErr == nil {
+			gymCtl.message = "已停止"
+			return
+		}
 		if summary := lastNonEmptyLine(errBuf.String()); summary != "" {
 			gymCtl.message = summary
 			return
@@ -171,9 +211,9 @@ func RegisterGymRoutes(mux *http.ServeMux, env *AppEnv) {
 			http.Error(w, "Invalid origin", http.StatusForbidden)
 			return
 		}
-		StopGymProcess()
+		ok := StopGymProcess()
 		json.NewEncoder(w).Encode(map[string]any{
-			"ok":    true,
+			"ok":    ok,
 			"state": gymSnapshot(),
 		})
 	})

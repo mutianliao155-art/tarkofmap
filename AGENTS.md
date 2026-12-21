@@ -1,7 +1,7 @@
 # 塔科夫本地地图 · 项目笔记
 
 工作区：`D:\AI\02-开发项目\tarkov-map`（Go + WebView2 + 静态页面）
-当前版本：**v1.3.21**（`version.go` appVersion / `versioninfo.json` / `rsrc_windows_amd64.syso` 由 `build.ps1` 统一维护，不要手改单个文件）
+当前版本：**v1.3.22**（`version.go` appVersion / `versioninfo.json` / `rsrc_windows_amd64.syso` 由 `build.ps1` 统一维护，不要手改单个文件）
 
 ## 目录（找东西从这里进）
 
@@ -398,7 +398,7 @@ go clean -cache
 **磁盘优先、embed 兜底**（`internal/assets/store.go` 的 `loadLayerFile`），所以下面这些是**可热替换的覆盖层**，
 删了会悄悄退回二进制里的旧数据：
 
-- 图层：`doors.json`、`loot.json`、`caches.json`、`spawns.json`、`switches.json`、`transits.json`、
+- 图层：`doors.json`、`loot.json`、`caches.json`、`dolls.json`、`spawns.json`、`switches.json`、`transits.json`、
   `weapons.json`、`mapinfo.json`、`extracts.json`、`task-guides.json`、`quest-locale.json`、
   `yx-markers.json`、`yx-tree.json`、`yx-tasks.json`、
   `items.json`、`keys.json`、`tasks.json`（`registerTaskRoutes` 里 `serveJSONWithETag` 的白名单循环）

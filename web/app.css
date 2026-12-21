@@ -255,8 +255,12 @@ img[hidden]{display:none}img{width:100%;height:auto;display:block}#mapsvg[hidden
 #layerbox input{margin:0;accent-color:#5cc9f5}
 #doors{position:absolute;inset:0;pointer-events:none;z-index:1}
 .kdoor{position:absolute;transform:translate(-50%,-50%);width:15px;height:15px;border-radius:4px;background:#d9a441;color:#1a1206;display:flex;align-items:center;justify-content:center;font:700 9px/1 system-ui,sans-serif;border:1px solid #00000066;box-shadow:0 0 4px #0007;pointer-events:auto}
-#loot,#caches{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:1}
+#loot,#dolls,#caches{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:1}
 #loot circle{fill:#7ad7a0;opacity:.5}
+#dolls{z-index:3}
+#dolls circle{fill:#ff6ba6;stroke:#38152e;pointer-events:visiblePainted;cursor:help}
+#dolls circle:hover{fill:white;stroke:#ff438d}
+.doll-key{display:inline-block;width:9px;height:9px;border-radius:50%;background:#ff6ba6;margin-right:6px;box-shadow:0 0 0 1px #38152e}
 #caches circle{fill:#d08bff;opacity:.8;stroke:#2a0f3d;stroke-width:.1}
 #quests{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:1}
 #quests polygon{stroke-linejoin:round;vector-effect:non-scaling-stroke}
