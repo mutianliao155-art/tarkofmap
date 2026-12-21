@@ -79,17 +79,17 @@ var archHierarchy = map[string]archRule{
 	// L3 平台层：只许 L0–L2。
 	"phone": {Layer: 3, Allow: []string{
 		"assets", "fsutil", "ocr", "security", "catalog", "mapstate",
-		"automation", "updater", "peek", "quest",
+		"automation", "updater", "gym", "peek", "quest",
 	}},
 	"winos": {Layer: 3, Allow: []string{
 		"assets", "fsutil", "ocr", "security", "catalog", "mapstate",
-		"automation", "updater", "peek", "quest",
+		"automation", "updater", "gym", "peek", "quest",
 	}},
 
 	// L4 装配层：允许 L0–L3 任意子包，但禁止 import 根包（红线 1 兜住）。
 	"server": {Layer: 4, Allow: []string{
 		"assets", "fsutil", "ocr", "security", "catalog", "mapstate",
-		"automation", "updater", "peek", "quest", "phone", "winos",
+		"automation", "updater", "gym", "peek", "quest", "phone", "winos",
 	}},
 }
 

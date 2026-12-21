@@ -6,11 +6,11 @@ import (
 )
 
 type sample struct {
-	at time.Time
+	at             time.Time
 	moving, target float64
 }
 
-type predictor struct { samples []sample }
+type predictor struct{ samples []sample }
 
 // fit smooths quantization by fitting up to eight timestamped observations.
 // It rejects expansion, a moving target, excessive gaps and nonlinear motion.
@@ -23,27 +23,49 @@ func (p *predictor) add(at time.Time, o Observation, c Config) (time.Time, bool)
 		}
 	}
 	p.samples = append(p.samples, sample{at, o.Moving, o.Target})
-	if len(p.samples) > 8 { p.samples = p.samples[len(p.samples)-8:] }
-	if len(p.samples) < 4 || at.Sub(p.samples[0].at) < 40*time.Millisecond { return time.Time{}, false }
+	if len(p.samples) > 8 {
+		p.samples = p.samples[len(p.samples)-8:]
+	}
+	if len(p.samples) < 4 || at.Sub(p.samples[0].at) < 40*time.Millisecond {
+		return time.Time{}, false
+	}
 	var mx, my, target float64
-	for _, s := range p.samples { mx += s.at.Sub(at).Seconds(); my += s.moving; target += s.target }
-	n := float64(len(p.samples)); mx /= n; my /= n; target /= n
+	for _, s := range p.samples {
+		mx += s.at.Sub(at).Seconds()
+		my += s.moving
+		target += s.target
+	}
+	n := float64(len(p.samples))
+	mx /= n
+	my /= n
+	target /= n
 	var xx, xy float64
 	for _, s := range p.samples {
-		x := s.at.Sub(at).Seconds()-mx
-		xx += x*x; xy += x*(s.moving-my)
-		if math.Abs(s.target-target) > c.ResidualPX { p.samples = nil; return time.Time{}, false }
-	}
-	if xx <= 0 { return time.Time{}, false }
-	v := xy/xx
-	if v >= -1 { return time.Time{}, false }
-	intercept := my-v*mx
-	for _, s := range p.samples {
-		if math.Abs(s.moving-(intercept+v*s.at.Sub(at).Seconds())) > c.ResidualPX {
-			p.samples = nil; return time.Time{}, false
+		x := s.at.Sub(at).Seconds() - mx
+		xx += x * x
+		xy += x * (s.moving - my)
+		if math.Abs(s.target-target) > c.ResidualPX {
+			p.samples = nil
+			return time.Time{}, false
 		}
 	}
-	seconds := (target-intercept)/v
-	if !finite(seconds) || seconds <= 0 || seconds > c.MaxHorizon.Seconds() { return time.Time{}, false }
-	return at.Add(time.Duration(seconds*float64(time.Second))), true
+	if xx <= 0 {
+		return time.Time{}, false
+	}
+	v := xy / xx
+	if v >= -c.ResidualPX/1.5 {
+		return time.Time{}, false
+	}
+	intercept := my - v*mx
+	for _, s := range p.samples {
+		if math.Abs(s.moving-(intercept+v*s.at.Sub(at).Seconds())) > c.ResidualPX {
+			p.samples = nil
+			return time.Time{}, false
+		}
+	}
+	seconds := (target - intercept) / v
+	if !finite(seconds) || seconds <= 0 || seconds > c.MaxHorizon.Seconds() {
+		return time.Time{}, false
+	}
+	return at.Add(time.Duration(seconds * float64(time.Second))), true
 }

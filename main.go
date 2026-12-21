@@ -16,6 +16,7 @@ import (
 	"tarkovmap/internal/automation"
 	"tarkovmap/internal/catalog"
 	"tarkovmap/internal/fsutil"
+	"tarkovmap/internal/gym"
 	"tarkovmap/internal/mapstate"
 	"tarkovmap/internal/ocr"
 	"tarkovmap/internal/peek"
@@ -132,6 +133,12 @@ func openBookmark() {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--gym" {
+		if err := gym.RunRound(os.Args[2:], peek.CaptureRect); err != nil {
+			winos.MessageBox(err.Error(), "健身房提示")
+		}
+		return
+	}
 	// --mini：小地图独立置顶窗口（由主进程的 /mini-window/toggle 拉起，不参与单实例检查）。
 	if len(os.Args) > 2 && os.Args[1] == "--mini" {
 		winos.RunMiniWindow(os.Args[2])
