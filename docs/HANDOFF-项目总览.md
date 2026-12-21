@@ -324,8 +324,8 @@ Select-String -Path *.go, internal\server\*.go -Pattern 'Handle(?:Func)?\(\s*"([
 
 | 项 | 说明 | 建议动作 |
 | --- | --- | --- |
-| `.build\gocache` 定期清理 | 当前 **7243.64 MB**（2026-12-14 21:49 实测，已到 GB 级），持续构建还会涨 | 按 `AGENTS.md` §目录约定的命令清（`GOCACHE`/`GOROOT` **必须是 Windows 路径**，MSYS 的 `/c/...` 会报 `cannot find GOROOT`） |
-| `app.log` 232 KB 持续增长 | 每分钟 `alive` + `task sync` 心跳 | 已有轮转逻辑，不用管 |
+| `.build\gocache` 定期清理 | 2026-12-21 实测 **373.33 MB**（2026-12-14 曾到 7243.64 MB），持续构建会涨 | 盘紧时按 `AGENTS.md` §目录约定的命令清（`GOCACHE`/`GOROOT` **必须是 Windows 路径**，MSYS 的 `/c/...` 会报 `cannot find GOROOT`） |
+| `app.log` 持续增长 | 2026-12-21 实测开发目录 **4.73 KB**、独立应用目录 **168.54 KB**（每分钟 `alive` + `task sync` 心跳） | 已有轮转逻辑，不用管 |
 | 模块化的"层"只写了 L0~L4 的分级 | 各子包的包内 `import` 没有机械门禁（靠 review 与分单约束），`internal/server` 也不禁止反向去调更低的层 | 要做自动化就在 CI 里加一条 import 方向检查；短期仍按本文章程表 review |
 
 ### 文档地图（接手别重复劳动）

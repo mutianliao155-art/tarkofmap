@@ -168,18 +168,19 @@ func guideImgExists(name string) bool {
 	guideImgMu.Lock()
 	defer guideImgMu.Unlock()
 	if guideImgSet == nil {
-		guideImgSet = map[string]bool{}
 		dir := filepath.Join(AppDir(), "guide-images")
 		ents, err := os.ReadDir(dir)
 		if err != nil {
 			logEvent("phone: guide-images 读不到：" + err.Error())
 			return false
 		}
+		set := make(map[string]bool, len(ents))
 		for _, e := range ents {
 			if !e.IsDir() {
-				guideImgSet[e.Name()] = true
+				set[e.Name()] = true
 			}
 		}
+		guideImgSet = set
 	}
 	return guideImgSet[name]
 }

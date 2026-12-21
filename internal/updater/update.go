@@ -141,11 +141,16 @@ func SetOnDataUpdated(fn func()) {
 	updateMu.Unlock()
 }
 
-// StatusSnapshot 读一份状态副本给页面轮询。
+// StatusSnapshot 读一份状态副本给页面轮询（Msgs 切片独立拷贝，避免调用方原位改写污染内部状态）。
 func StatusSnapshot() Status {
 	updateMu.Lock()
 	defer updateMu.Unlock()
-	return updateState
+	snap := updateState
+	if updateState.Msgs != nil {
+		snap.Msgs = make([]string, len(updateState.Msgs))
+		copy(snap.Msgs, updateState.Msgs)
+	}
+	return snap
 }
 
 func setUpdateStep(step string) {

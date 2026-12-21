@@ -40,3 +40,20 @@ func TestDebtProgressFailureThenCleanRetry(t *testing.T) {
 		t.Fatalf("dirty retry=%+v", s)
 	}
 }
+
+func TestDebtStatusSnapshotCopiesMsgs(t *testing.T) {
+	ResetForTest()
+	t.Cleanup(ResetForTest)
+	updateMu.Lock()
+	updateState.Msgs = []string{"a", "b"}
+	updateMu.Unlock()
+
+	snap := StatusSnapshot()
+	snap.Msgs[0] = "mutated"
+	snap.Msgs = append(snap.Msgs, "c")
+
+	again := StatusSnapshot()
+	if len(again.Msgs) != 2 || again.Msgs[0] != "a" || again.Msgs[1] != "b" {
+		t.Fatalf("StatusSnapshot leaked slice backing array: %#v", again.Msgs)
+	}
+}

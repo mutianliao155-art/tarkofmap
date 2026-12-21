@@ -1,6 +1,8 @@
 package phone
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"sync"
 	"testing"
@@ -45,5 +47,27 @@ func TestDebtGuideReadersDuringReplacement(t *testing.T) {
 	got := GuideImgs([]string{"missing.jpg", "/a.jpg#anchor"})
 	if !reflect.DeepEqual(got, []string{"../guide-images/a.jpg"}) {
 		t.Fatal(got)
+	}
+}
+
+func TestDebtGuideImgExistsRetriesAfterReadError(t *testing.T) {
+	dir := useTempDir(t)
+	ResetGuideImages()
+	t.Cleanup(ResetGuideImages)
+
+	// guide-images 不存在时读取失败，不应把缓存锁死成空表。
+	if GuideImageExists("retry.jpg") {
+		t.Fatal("expected missing directory to report false")
+	}
+
+	imgDir := filepath.Join(dir, "guide-images")
+	if err := os.MkdirAll(imgDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(imgDir, "retry.jpg"), []byte("ok"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if !GuideImageExists("retry.jpg") {
+		t.Fatal("expected retry after directory becomes readable to find retry.jpg")
 	}
 }
