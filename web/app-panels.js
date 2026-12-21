@@ -715,3 +715,66 @@ function stepTipShow(g, ev) {
     refreshLight();
   }, {passive: true});
 })();
+
+// ===== 健身房只读节拍辅助 =====
+(function () {
+  const leadEl = document.querySelector('#gymLead');
+  const startBtn = document.querySelector('#gymStart');
+  const stopBtn = document.querySelector('#gymStop');
+  const statusEl = document.querySelector('#gymStatus');
+  if (!startBtn || !stopBtn || !statusEl) return;
+  let timer = null;
+
+  function render(state) {
+    if (!state) return;
+    if (leadEl && document.activeElement !== leadEl && typeof state.leadMs === 'number') {
+      leadEl.value = String(state.leadMs);
+    }
+    statusEl.textContent = state.message || (state.running ? '等待中…' : '未启动');
+    startBtn.disabled = !!state.running;
+    stopBtn.disabled = !state.running;
+    if (state.running && !timer) {
+      timer = setInterval(load, 1500);
+    } else if (!state.running && timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+  }
+
+  async function load() {
+    try {
+      const res = await fetch('gym/status', {cache: 'no-store'});
+      if (res.ok) render(await res.json());
+    } catch (e) {}
+  }
+
+  startBtn.onclick = async () => {
+    const raw = leadEl ? Number(leadEl.value) : 150;
+    const leadMs = Number.isFinite(raw) ? Math.max(0, Math.min(1000, Math.round(raw))) : 150;
+    if (leadEl) leadEl.value = String(leadMs);
+    try {
+      const res = await fetch('gym/start', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({leadMs}),
+      });
+      const data = await res.json();
+      if (data && data.state) render(data.state);
+      if (data && data.message) statusEl.textContent = data.message;
+    } catch (e) {
+      statusEl.textContent = '启动请求失败';
+    }
+  };
+
+  stopBtn.onclick = async () => {
+    try {
+      const res = await fetch('gym/stop', {method: 'POST'});
+      const data = await res.json();
+      if (data && data.state) render(data.state);
+    } catch (e) {
+      statusEl.textContent = '停止请求失败';
+    }
+  };
+
+  if (!MINI_MODE) load();
+})();

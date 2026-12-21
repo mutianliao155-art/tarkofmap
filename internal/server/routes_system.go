@@ -37,6 +37,7 @@ func RegisterSystemRoutes(mux *http.ServeMux, env *AppEnv) {
 				// 小地图进程也得在这里收掉：它自己靠 3 秒 × 3 次的探活才反应，
 				// 这段时间主进程已经没了、窗口还挂在那儿，就是用户看到的孤儿小窗。
 				winos.KillMiniProcess()
+				StopGymProcess()
 				os.Exit(0)
 			}()
 		}))
@@ -304,5 +305,6 @@ func RegisterSystemRoutes(mux *http.ServeMux, env *AppEnv) {
 		})
 	}))
 	RegisterGammaRoutes(mux, env)
+	RegisterGymRoutes(mux, env)
 	RegisterDiagnoseRoute(mux, env)
 }

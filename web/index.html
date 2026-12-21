@@ -125,6 +125,13 @@
       <p id="hkstatus" role="status"></p>
       <div class="btns"><button type="button" id="hkReset">全部恢复默认</button></div>
     </details>
+    <details id="gym-assist" open>
+      <summary>健身房节拍辅助（只读）</summary>
+      <p class="duhint">针对藏身处健身房同心六边形 QTE 的只读声画提示：无边框窗口化下截取中心三行像素并预测到达时刻，在提前量到点时响一声短音并闪白条。全程手动按左键，严禁输入注入和读取游戏内存。</p>
+      <label class="asrow">反应提前量 <input type="number" id="gymLead" min="0" max="1000" step="10" value="150" style="width:72px"> ms</label>
+      <div class="btns"><button type="button" id="gymStart">开始一轮</button><button type="button" id="gymStop">停止</button></div>
+      <p id="gymStatus" role="status">未启动（点击「开始一轮」后 45 秒内切回游戏窗口）</p>
+    </details>
   </div>
   <div class="pane" data-pane="data">
     <details id="dataupdate">
