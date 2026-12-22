@@ -225,8 +225,35 @@ func TestPredictorRejectsBadMotion(t *testing.T) {
 	}
 }
 
+// 末段加速：固定长窗口的残差会超标，必须从最老样本开始丢、用短窗口跟住瞬时速度。
+// 数据：gap(t) = 80 − 100t − 3000t²（px），t = 0,20,…,100ms。
+func TestPredictorAdaptsToAcceleratingRing(t *testing.T) {
+	cfg := DefaultConfig()
+	p := &predictor{}
+	t0 := time.Date(2026, 12, 21, 21, 0, 0, 0, time.UTC)
+	gaps := []float64{80, 76.8, 71.2, 63.2, 52.8, 40}
+	var fc forecast
+	var ok bool
+	for k, gap := range gaps {
+		at := t0.Add(time.Duration(k) * 20 * time.Millisecond)
+		r := Reading{Target: 100, Moving: 100 + gap, Gap: gap, Touch: 10}
+		fc, ok = p.add(at, r, cfg, 1)
+	}
+	if !ok {
+		t.Fatalf("accelerating ring must still forecast after dropping stale samples")
+	}
+	if d := fc.speed - 580; d < -1 || d > 1 {
+		t.Fatalf("speed = %.1f px/s, want ~580 (fresh 3-sample window)", fc.speed)
+	}
+	remSec := 40.0 / 580.0
+	wantContact := t0.Add(100*time.Millisecond + time.Duration(remSec*float64(time.Second)))
+	if d := fc.contact.Sub(wantContact); d < -time.Millisecond || d > time.Millisecond {
+		t.Fatalf("contact = %v, want ~%v", fc.contact, wantContact)
+	}
+}
+
 func TestEngineEmitsPlanNearContact(t *testing.T) {
-	cfg := DefaultConfig() // ClickLead 45ms, CommitWindow 60ms
+	cfg := DefaultConfig() // ClickLead 15ms, CommitWindow 60ms
 	e, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -280,6 +307,78 @@ func TestEngineEmitsPlanNearContact(t *testing.T) {
 	e.Reset()
 	if p, err := e.Step(next, planAt.Add(2*time.Millisecond)); p != nil || err != nil {
 		t.Fatalf("after Reset expected (nil,nil), got (%v,%v)", p, err)
+	}
+}
+
+// 高速末拍：读数抖一下（gap 回弹）会让 predictor 重建轨迹，等不到 3 个样本两条线就并合。
+// 只要旧拟合还新鲜、还没到碰线、当前帧没有 Merged，必须沿用旧预测出手。
+func TestEngineFallsBackToLastForecastNearTouch(t *testing.T) {
+	cfg := DefaultConfig()
+	e, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := image.Rect(0, 0, 3440, 1440)
+	t0 := time.Date(2026, 12, 21, 21, 0, 0, 0, time.UTC)
+	contact := t0.Add(320 * time.Millisecond)
+	// 0..200ms 正常线性收敛：此刻 remTouch=68ms > CommitWindow(60ms)，不拍板。
+	for k := 0; k <= 10; k++ {
+		at := t0.Add(time.Duration(k) * 20 * time.Millisecond)
+		gap := 80 - 250*at.Sub(t0).Seconds()
+		f := Frame{Image: makeStrip(97, gap), Client: client, Started: at.Add(-time.Millisecond), Finished: at, Focused: true}
+		p, err := e.Step(f, at)
+		if err != nil {
+			t.Fatalf("k=%d: %v", k, err)
+		}
+		if p != nil {
+			t.Fatalf("k=%d: fired before commit window: %+v", k, p)
+		}
+	}
+	// 220ms：gap 从 30 回弹到 34（> 30+2px@1080p×1.333）→ predictor reset、新样本只有 1 个。
+	// 旧预测 20ms 前才拟合，此刻 remTouch=48ms ≤ 60ms → 必须沿用旧预测出手。
+	at := t0.Add(220 * time.Millisecond)
+	f := Frame{Image: makeStrip(97, 34), Client: client, Started: at.Add(-time.Millisecond), Finished: at, Focused: true}
+	plan, err := e.Step(f, at)
+	if err != nil {
+		t.Fatalf("bounce frame: %v", err)
+	}
+	if plan == nil {
+		t.Fatalf("stale forecast not used: fast late beats would never fire (21:17 run beats 12/13)")
+	}
+	if d := plan.Contact.Sub(contact); d < -time.Millisecond || d > time.Millisecond {
+		t.Fatalf("Contact=%v, want %v", plan.Contact, contact)
+	}
+	wantDue := contact.Add(-cfg.ClickLead)
+	if d := plan.Due.Sub(wantDue); d < -time.Millisecond || d > time.Millisecond {
+		t.Fatalf("Due=%v, want %v", plan.Due, wantDue)
+	}
+	next := Frame{Image: makeStrip(97, 14), Client: client, Started: at, Finished: at.Add(time.Millisecond), Focused: true}
+	if p, err := e.Step(next, at.Add(time.Millisecond)); p != nil || err != nil {
+		t.Fatalf("after stale plan expected (nil,nil), got (%v,%v)", p, err)
+	}
+}
+
+// 并合（两条线已碰）之后旧预测不能再用：必须等下一拍重新拟合。
+func TestEngineStaleForecastNotUsedAfterMerge(t *testing.T) {
+	cfg := DefaultConfig()
+	e, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := image.Rect(0, 0, 3440, 1440)
+	t0 := time.Date(2026, 12, 21, 21, 0, 0, 0, time.UTC)
+	for k := 0; k <= 10; k++ {
+		at := t0.Add(time.Duration(k) * 20 * time.Millisecond)
+		gap := 80 - 250*at.Sub(t0).Seconds()
+		f := Frame{Image: makeStrip(97, gap), Client: client, Started: at.Add(-time.Millisecond), Finished: at, Focused: true}
+		if _, err := e.Step(f, at); err != nil {
+			t.Fatalf("k=%d: %v", k, err)
+		}
+	}
+	at := t0.Add(220 * time.Millisecond)
+	f := Frame{Image: stripCanvas(269, 64, []testRun{{40, 62, 220}}), Client: client, Started: at.Add(-time.Millisecond), Finished: at, Focused: true}
+	if p, err := e.Step(f, at); p != nil || err != nil {
+		t.Fatalf("merged frame must not fire with stale forecast: plan=%v err=%v", p, err)
 	}
 }
 

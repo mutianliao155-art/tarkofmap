@@ -29,10 +29,23 @@ type Engine struct {
 	hasCli bool
 	fired  bool
 
+	// lastFC 是最近一次「轨迹成立」时算出的预测。高速末拍（v≈260~310px/s）里，
+	// 环快贴上内边时读数会抖：gap 回弹 1~2px 或内边中心漂 >2.5px 就会让 predictor
+	// reset，等凑够 3 个样本时两条线已经并合——这一拍就永远进不了 CommitWindow。
+	// 只要旧预测还新鲜（≤ predictStaleAge）、还没到碰线时刻、且当前帧不是 Merged，
+	// 就沿用旧预测照常拍板（21:17 轮第 12/13 拍没 PLAN 的根因）。
+	lastFC forecast
+	hasFC  bool
+	fcAt   time.Time
+
 	// Trace 非 nil 时，每次 Step 都会收到一行诊断（读到了什么、预测成不成、是否拍板）。
 	// 只用于排障；是否节流由调用方决定。
 	Trace func(line string)
 }
+
+// predictStaleAge 是沿用旧预测的最大时长：从最后一次有效拟合到当前帧。
+// 必须 ≥ CommitWindow + 一个帧周期，又短于「回弹到新一轮」通常要花的时间。
+const predictStaleAge = 120 * time.Millisecond
 
 // New 校验参数并返回一个未点过的引擎。
 func New(c Config) (*Engine, error) {
@@ -46,6 +59,7 @@ func New(c Config) (*Engine, error) {
 func (e *Engine) Reset() {
 	e.p.reset()
 	e.fired = false
+	e.hasFC = false
 }
 
 // Step 喂入一帧。
@@ -79,6 +93,7 @@ func (e *Engine) step(f Frame, now time.Time) (*ClickPlan, string, error) {
 	}
 	if age := now.Sub(f.Finished); age > e.cfg.MaxFrameAge || age < -5*time.Millisecond {
 		e.p.reset()
+		e.hasFC = false
 		return nil, fmt.Sprintf("stale frame age=%.1fms", float64(age)/float64(time.Millisecond)), errors.New("gym: stale or invalid capture timestamps")
 	}
 	if !e.hasCli {
@@ -94,14 +109,35 @@ func (e *Engine) step(f Frame, now time.Time) (*ClickPlan, string, error) {
 	if derr != nil {
 		// 这一帧读不出两条收敛的边（没有 UI、已并合、背景干扰）：轨迹作废，不点。
 		e.p.reset()
+		e.hasFC = false
 		return nil, "read: " + derr.Error(), nil
 	}
 	b := f.Image.Bounds()
 	head := fmt.Sprintf("gap=%.2f target=%.2f moving=%.2f wT=%.1f wM=%.1f touch=%.1f merged=%v img=%dx%d", r.Gap, r.Target, r.Moving, r.TargetW, r.MovingW, r.Touch, r.Merged, b.Dx(), b.Dy())
+	if r.Merged {
+		// 两条线已经并成一条：这一拍结束了，旧预测不能再用。
+		e.p.reset()
+		e.hasFC = false
+	}
 	fc, ok := e.p.add(f.Finished, r, e.cfg, scale)
 	if !ok {
+		if e.hasFC && !r.Merged {
+			age := f.Finished.Sub(e.fcAt)
+			if age >= 0 && age <= predictStaleAge && f.Finished.Before(e.lastFC.contact) {
+				remTouch := e.lastFC.touchAt.Sub(now)
+				due := e.lastFC.contact.Add(-e.cfg.ClickLead)
+				if remTouch <= e.cfg.CommitWindow && !due.Before(now.Add(-e.cfg.LateTolerance)) {
+					e.fired = true
+					return &ClickPlan{Due: due, Contact: e.lastFC.contact, Speed: e.lastFC.speed},
+						head + fmt.Sprintf(" predict=stale age=%.1fms remTouch=%.1fms n=%d PLAN", float64(age)/float64(time.Millisecond), float64(remTouch)/float64(time.Millisecond), len(e.p.samples)), nil
+				}
+			}
+		}
 		return nil, head + fmt.Sprintf(" predict=no n=%d", len(e.p.samples)), nil
 	}
+	e.lastFC = fc
+	e.fcAt = f.Finished
+	e.hasFC = true
 	remain := fc.contact.Sub(now)
 	remTouch := fc.touchAt.Sub(now)
 	tail := fmt.Sprintf(" predict=yes v=%.1f remain=%.1fms remTouch=%.1fms n=%d", fc.speed,

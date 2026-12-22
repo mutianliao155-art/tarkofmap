@@ -9,7 +9,7 @@
 ## 一、流程
 
 ```
-TarkovLocalMap.exe --gym [45ms]          （由 POST /gym/start 以子进程拉起）
+TarkovLocalMap.exe --gym [15ms]          （由 POST /gym/start 以子进程拉起）
   │
   ├─ 等 45s：GetForegroundWindow 标题是塔科夫、客户区 ≥300x300
   ├─ CaptureAdapter：抓条带像素（peek.CaptureRect + peek.GrabRegion）+ 前后各查一次前台窗口/客户区
@@ -17,9 +17,11 @@ TarkovLocalMap.exe --gym [45ms]          （由 POST /gym/start 以子进程拉�
   │                   最左段 = 固定内边框右边(target)，最右段 = 收拢外环右边(moving)
   │                   Gap = moving - target；Touch = (两段宽度之和)/2
   │                   只有一段 = Merged（并合/单边）→ 不点
-  ├─ predictor.add ：滑窗（最近 12 条）线性回归外环速度 v，碰线时刻 contact = 最新读数时刻 + Gap/v
-  ├─ Engine.Step   ：contact - now ≤ CommitWindow(60ms) 才拍板，发一次 ClickPlan{Due: contact - ClickLead}
-  └─ host          ：等到 Due（最后 2ms 自旋）→ 再查前台窗口没变 → SendInput 左键按下 → 保持 43ms → 抬起
+  ├─ predictor.add ：滑窗（最多 12 条）线性回归外环速度 v；残差/target 漂移超标时自动丢最老样本缩窗重算（最少 3 条），碰线时刻 contact = 最新读数时刻 + Gap/v
+  ├─ Engine.Step   ：remTouch ≤ CommitWindow(60ms) 才拍板，发一次 ClickPlan{Due: contact - ClickLead}
+  │                   高速末拍 predictor 被回弹/漂移清零时，若旧预测仍新鲜（≤ predictStaleAge 120ms）
+  │                   且当前帧未 Merged，沿用旧预测拍板（日志 predict=stale ... PLAN）
+  └─ host          ：等到 Due（最后 3ms 纯忙等 + 临时 THREAD_PRIORITY_HIGHEST）→ 再查前台窗口没变 → SendInput 左键按下 → 保持 43ms → 抬起
                      → Reset → 冷却 500ms
 ```
 
@@ -32,7 +34,7 @@ TarkovLocalMap.exe --gym [45ms]          （由 POST /gym/start 以子进程拉�
 | `Threshold` | 100 | 每列最亮亮度 > 它才算亮线（0..255） |
 | `MinWidth` | 2 | 亮线最少列数（1080p 基准，随高度缩放） |
 | `MaxWidth` | 0.06 | 亮线最大宽度（占高度比例），大片亮背景视为干扰 |
-| `ClickLead` | 45ms（`--gym` 参数可改，0..500ms） | 比预测碰线早多久按左键。2026-12-21 两轮真机：20ms 时后段薄带（倒数 4/3/2）失败，45ms 时前 10 拍命中、仅最后一拍（wT=9px）落空——游戏判定相对落键约有 40–48ms 滞后，详见 `docs/history/history-gym.md` |
+| `ClickLead` | 15ms（`--gym` 参数可改，0..500ms） | 比预测碰线早多久按左键。2026-12-21「立刻松开」时标定为 45ms；2026-12-22 hold 43ms 后判定点缩到约 15ms（两轮反推重叠区 14.5~15.4ms）；v1.3.25 去掉 dump 写盘抖动后按下 ≈ Due，默认取 15ms 对准判定点，详见 `docs/history/history-gym.md` |
 | `gymClickHold`（常量） | 43ms | 按下后保持多久再松开（对齐 Tarkov-Gym-AHK 的 `Sleep 43.2ms`），按下状态跨过约 6 帧，薄目标带也有帧落进判定窗口 |
 | `Cooldown` | 500ms | 一次点击后忽略多久（一次重叠只点一下） |
 | `CommitWindow` | 60ms | 距预测碰线还剩 ≤ 它才拍板，等滑窗把速度估准 |
@@ -73,7 +75,7 @@ TarkBot 在 `read_lines` 之前先模板匹配「六边形+鼠标」图标（`gy
 
 | 文件 | 内容 |
 | --- | --- |
-| `config.go` | `Config`、`DefaultConfig()`（1080p 标定默认值）、`Validate`、`ParseArgs`（`--gym [45ms]`） |
+| `config.go` | `Config`、`DefaultConfig()`（1080p 标定默认值）、`Validate`、`ParseArgs`（`--gym [15ms]`） |
 | `lines.go` | `LayoutFor`（条带/点击点几何）、`Reading`、`DetectLines`（亮段 → 中心 → Gap/Touch） |
 | `predict.go` | 滑窗 `predictor`（`add` → contact 时刻） |
 | `gym.go` | `Engine.Step`：帧校验、条带读取、预测、只在 `CommitWindow` 内发一次 `ClickPlan` |
@@ -97,9 +99,9 @@ $env:TARKOV_GYM_SHOT = '<3440x1440 健身房 QTE 截图绝对路径>'
 
 ## 七、已知边界 / 待真机验证
 
-- 真机已跑过三轮（2026-12-21 22:12 / 22:19 / 22:24）：20ms 提前量下后段薄带失败（倒数 4/3/2），45ms 下前 10 拍命中、仅最后一拍失败；21:29 起改为「按下后保持 43ms 再松开」，还没在实机上验证过。
+- 真机已跑七轮：2026-12-21 22:12 / 22:19 / 22:24（立刻松开；20ms 时后段薄带失败，45ms 下前 10 拍命中、仅最后一拍失败）；2026-12-22 20:58（v1.3.23，hold 43ms，lead=45ms）12 拍 10 中 2 败（#9、#11）→ 默认 lead 改 18ms；2026-12-22 21:11（v1.3.24，lead=18ms，dump=true）13 拍前 11 中、末两拍红 → 定位到 dump 的 PNG 编码把按压推迟 2~26ms；2026-12-22 21:17（v1.3.25，lead=15ms，dump=false）11 拍点击全中（`overshoot` 0.1~17.4ms），但第 12/13 拍引擎没发 PLAN → v1.3.26 纯忙等 + 沿用旧预测；2026-12-22 21:28（v1.3.26，lead=15）**已点击 13 次命中 12、落空 1（#11 偶发迟到 +34.4ms）**、overshoot 多数 0.5~8.5ms，但游戏出到第 14/15 拍（v≈313~319、wT=4~5px）时固定 12 样本窗口残差超标判整条轨迹无效、又没出手 → v1.3.27：`predictor.add` 自适应缩窗（残差/漂移超标丢最老样本重算，最少 3 条），新增 `TestPredictorAdaptsToAcceleratingRing`，待下一轮验证。
 - 命中判定可看点击后条带亮像素的平均色：成功约 20ms 内变绿（约 60/99/53），失败变红（约 140/54/54）。
-- `web/app-panels.js` 在启动请求里带了 `dump:true`（排障用），稳定后应撤掉并清 `gym-frames`。
+- `web/app-panels.js` 正式启动请求已改 `dump:false`（v1.3.25 起）；排障要逐帧落盘时单独用 `TARKOV_GYM_DUMP=1` 跑，不要在日常使用里开。
 - 没有图标模板门禁；若以后实拍 1920x1080 / 2560x1440 的 `gym_rep_hexagon` 图标，可把 TarkBot 的
   `ICON_ROI_FRACTIONS = (890/1920, 735/1080, 1035/1920, 890/1080)` 模板匹配加回 `Engine.Step` 之前。
 - 客户端必须是无边框全屏/窗口化（UI 按客户区高度缩放）；独占全屏 BitBlt 抓不到，会报「抓屏中断」。

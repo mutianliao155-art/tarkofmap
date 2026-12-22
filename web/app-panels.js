@@ -821,14 +821,14 @@ function stepTipShow(g, ev) {
   }
 
   startBtn.onclick = async () => {
-    const raw = leadEl ? Number(leadEl.value) : 45;
-    const leadMs = Number.isFinite(raw) ? Math.max(0, Math.min(500, Math.round(raw))) : 45;
+    const raw = leadEl ? Number(leadEl.value) : 15;
+    const leadMs = Number.isFinite(raw) ? Math.max(0, Math.min(500, Math.round(raw))) : 15;
     if (leadEl) leadEl.value = String(leadMs);
     try {
       const res = await fetch('gym/start', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({leadMs, dump: true}),
+        body: JSON.stringify({leadMs, dump: false}),
       });
       const data = await res.json();
       if (data && data.state) render(data.state);

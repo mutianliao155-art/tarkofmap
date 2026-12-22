@@ -27,8 +27,11 @@ type gymState struct {
 	message string
 }
 
+// defaultGymLeadMs 与 gym.DefaultClickLead 保持一致（15ms，按住 43ms 实机标定）。
+const defaultGymLeadMs = 15
+
 var gymCtl = gymState{
-	leadMs:  45,
+	leadMs:  defaultGymLeadMs,
 	message: "未启动（切到游戏里的健身房训练界面，再点「开始自动点击」）",
 }
 
@@ -185,7 +188,7 @@ func RegisterGymRoutes(mux *http.ServeMux, env *AppEnv) {
 				return
 			}
 		}
-		lead := 45
+		lead := defaultGymLeadMs
 		if body.LeadMs != nil {
 			lead = *body.LeadMs
 		}

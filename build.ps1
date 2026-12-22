@@ -212,6 +212,10 @@ if (-not $SkipDeploy) {
         try { $old | Wait-Process -Timeout 8 -ErrorAction SilentlyContinue } catch { }
         $alive = @(Get-Process TarkovLocalMap -ErrorAction SilentlyContinue)
         if ($alive.Count -gt 0) { throw "旧进程 8 秒内没退出（pid $($alive[0].Id)），不覆盖正在运行的文件" }
+        # 旧进程的 WebView2 子进程（msedgewebview2.exe）在父进程退出后还要收尾、放开
+        # webview2-data。立刻起新进程时实测会卡在 WebView2 初始化：HTTP 服务正常、
+        # app.log 没有 "native window hwnd=" 行，窗口一直隐藏 → 用户看到「地图打不开了」。
+        Start-Sleep -Milliseconds 1500
     }
 
     $bak = ''
@@ -294,6 +298,35 @@ if (-not $SkipDeploy) {
     }
 
     if ($okUrl -eq '') { throw "健康检查超时：10 秒内没等到 v$Version 就绪（最后一次：$lastErr）" }
+
+    # --- 8. 原生窗口就绪门禁（2026-12-22 实测踩坑）---------------------------
+    # 服务就绪 ≠ 窗口出来：WebView2 初始化卡住时 /app-version 照样 200，但 app.log
+    # 不会写 "native window hwnd="，窗口隐藏。以本 pid 的这行日志为准，等不到就重启。
+    $logPath = Join-Path $deployRoot 'app.log'
+    function Wait-NativeWindowLine([int]$procId, [string]$path, [int]$seconds) {
+        $until = (Get-Date).AddSeconds($seconds)
+        while ((Get-Date) -lt $until) {
+            if (Test-Path -LiteralPath $path) {
+                $hit = Select-String -LiteralPath $path -Pattern ('\[' + $procId + '\] native window hwnd=') -Quiet -ErrorAction SilentlyContinue
+                if ($hit) { return $true }
+            }
+            Start-Sleep -Milliseconds 500
+        }
+        return $false
+    }
+    $winReady = Wait-NativeWindowLine -procId $proc.Id -path $logPath -seconds 15
+    for ($try = 1; -not $winReady -and $try -le 2; $try++) {
+        Write-Host "  窗口没出来（app.log 无本 pid 的 native window 行）→ 结束 pid $($proc.Id) 后重试 $try/2"
+        try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch { }
+        Start-Sleep -Milliseconds 2000
+        $proc = Start-Process -FilePath $tgt -WorkingDirectory $deployRoot -PassThru
+        $winReady = Wait-NativeWindowLine -procId $proc.Id -path $logPath -seconds 15
+    }
+    if (-not $winReady) {
+        Write-Host "  警告：服务正常但 15 秒内没等到原生窗口（app.log 无 native window 行），可手工重启程序"
+    } else {
+        Write-Host "  原生窗口就绪（app.log 已写 native window hwnd）"
+    }
 
     $p = Get-Process -Id $proc.Id -ErrorAction SilentlyContinue
     Write-Host "  已启动 pid $($proc.Id) 窗口 [$($p.MainWindowTitle)]"

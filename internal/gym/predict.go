@@ -64,43 +64,65 @@ func (p *predictor) add(at time.Time, r Reading, c Config, scale float64) (forec
 	if n := len(p.samples); n > c.Samples {
 		p.samples = append(p.samples[:0], p.samples[n-c.Samples:]...)
 	}
-	if len(p.samples) < predictMinSamples {
-		return forecast{}, false
-	}
-	first := p.samples[0]
-	last := p.samples[len(p.samples)-1]
-	span := last.at.Sub(first.at)
-	if span < predictMinSpan {
-		return forecast{}, false
-	}
-	for _, s := range p.samples {
-		if math.Abs(s.target-last.target) > predictTargetDrift*scale {
+	// 末段（最后 2~3 拍）环会加速、两条线也越来越窄：固定 12 个样本的窗口里，
+	// 旧读数的残差会被顶出阈值 → 整条轨迹判无效；等不到下一次有效拟合就并合了
+	// （21:28 轮第 14/15 拍就是这样没 PLAN、没出手）。残差/漂移超标时从最老的样本
+	// 开始丢、用更短更新的窗口重算瞬时速度；只剩 3 个样本仍不直才放弃。
+	for len(p.samples) >= predictMinSamples {
+		first := p.samples[0]
+		last := p.samples[len(p.samples)-1]
+		span := last.at.Sub(first.at)
+		if span < predictMinSpan {
 			return forecast{}, false
 		}
-	}
-	v := (first.gap - last.gap) / span.Seconds()
-	if !(v >= predictMinSpeed*scale && v <= predictMaxSpeed*scale) {
-		return forecast{}, false
-	}
-	for _, s := range p.samples {
-		predicted := last.gap + v*last.at.Sub(s.at).Seconds()
-		if math.Abs(s.gap-predicted) > predictResidual*scale {
+		targetOK := true
+		for _, s := range p.samples {
+			if math.Abs(s.target-last.target) > predictTargetDrift*scale {
+				targetOK = false
+				break
+			}
+		}
+		if !targetOK {
+			if len(p.samples) > predictMinSamples {
+				p.samples = p.samples[1:]
+				continue
+			}
 			return forecast{}, false
 		}
+		v := (first.gap - last.gap) / span.Seconds()
+		if !(v >= predictMinSpeed*scale && v <= predictMaxSpeed*scale) {
+			return forecast{}, false
+		}
+		residOK := true
+		for _, s := range p.samples {
+			predicted := last.gap + v*last.at.Sub(s.at).Seconds()
+			if math.Abs(s.gap-predicted) > predictResidual*scale {
+				residOK = false
+				break
+			}
+		}
+		if !residOK {
+			if len(p.samples) > predictMinSamples {
+				p.samples = p.samples[1:]
+				continue
+			}
+			return forecast{}, false
+		}
+		ttc := last.gap / v // 秒
+		if !(ttc > 0) || !finite(ttc) {
+			return forecast{}, false
+		}
+		if time.Duration(ttc*float64(time.Second)) > c.MaxHorizon {
+			return forecast{}, false
+		}
+		contact := last.at.Add(time.Duration(ttc * float64(time.Second)))
+		// 边沿相碰时刻（gap 降到 Touch）：两条线从这一刻起视觉上并成一段，
+		// 之后再读就只有一条线（Merged）→ 轨迹会被清空，所以「拍板」必须在这之前。
+		ttcTouch := (last.gap - last.touch) / v
+		touchAt := last.at.Add(time.Duration(ttcTouch * float64(time.Second)))
+		return forecast{contact: contact, touchAt: touchAt, speed: v}, true
 	}
-	ttc := last.gap / v // 秒
-	if !(ttc > 0) || !finite(ttc) {
-		return forecast{}, false
-	}
-	if time.Duration(ttc*float64(time.Second)) > c.MaxHorizon {
-		return forecast{}, false
-	}
-	contact := last.at.Add(time.Duration(ttc * float64(time.Second)))
-	// 边沿相碰时刻（gap 降到 Touch）：两条线从这一刻起视觉上并成一段，
-	// 之后再读就只有一条线（Merged）→ 轨迹会被清空，所以「拍板」必须在这之前。
-	ttcTouch := (last.gap - last.touch) / v
-	touchAt := last.at.Add(time.Duration(ttcTouch * float64(time.Second)))
-	return forecast{contact: contact, touchAt: touchAt, speed: v}, true
+	return forecast{}, false
 }
 
 func finite(v float64) bool { return !math.IsNaN(v) && !math.IsInf(v, 0) }

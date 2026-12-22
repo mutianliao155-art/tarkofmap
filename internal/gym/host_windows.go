@@ -31,8 +31,9 @@ const (
 )
 
 var (
-	user32 = syscall.NewLazyDLL("user32.dll")
-	winmm  = syscall.NewLazyDLL("winmm.dll")
+	user32   = syscall.NewLazyDLL("user32.dll")
+	winmm    = syscall.NewLazyDLL("winmm.dll")
+	kernel32 = syscall.NewLazyDLL("kernel32.dll")
 
 	procGetForegroundWindow = user32.NewProc("GetForegroundWindow")
 	procGetWindowTextW      = user32.NewProc("GetWindowTextW")
@@ -43,6 +44,9 @@ var (
 	procGetSystemMetrics    = user32.NewProc("GetSystemMetrics")
 	procTimeBeginPeriod     = winmm.NewProc("timeBeginPeriod")
 	procTimeEndPeriod       = winmm.NewProc("timeEndPeriod")
+	procGetCurrentThread    = kernel32.NewProc("GetCurrentThread")
+	procGetThreadPriority   = kernel32.NewProc("GetThreadPriority")
+	procSetThreadPriority   = kernel32.NewProc("SetThreadPriority")
 )
 
 const (
@@ -155,7 +159,9 @@ func sendLeftClick(pt image.Point) (time.Time, error) {
 	return pressedAt, nil
 }
 
-// waitUntil 等到 due：远的时候用睡眠，最后 2ms 自旋（time.Sleep 在 Windows 上粒度约 1ms）。
+// waitUntil 等到 due：远的时候用睡眠，最后 3ms 纯忙等，并把本线程临时提到
+// THREAD_PRIORITY_HIGHEST。不能用 runtime.Gosched 自旋：它把 CPU 让给游戏和抓帧
+// 线程，调度回来时已经晚 5~20ms（21:17 轮 overshoot 0.1~17.4ms 就是这么来的）。
 func waitUntil(due time.Time) {
 	for {
 		d := time.Until(due)
@@ -166,7 +172,16 @@ func waitUntil(due time.Time) {
 			time.Sleep(d - 2*time.Millisecond)
 			continue
 		}
-		runtime.Gosched()
+		break
+	}
+	tid, _, _ := procGetCurrentThread.Call()
+	old, _, _ := procGetThreadPriority.Call(tid)
+	procSetThreadPriority.Call(tid, 2) // THREAD_PRIORITY_HIGHEST
+	for time.Until(due) > 0 {
+		// 忙等：最后几毫秒必须占着 CPU，让 time.Now 的读数和 SendInput 之间不再被调度插入。
+	}
+	if old <= 15 {
+		procSetThreadPriority.Call(tid, old)
 	}
 }
 
@@ -247,6 +262,7 @@ func RunRound(args []string, rect RectFunc, grab GrabFunc) error {
 		},
 	}
 	var clicks, misses, captures, staleFrames, badCaptures int
+	var hits, reds, toneUnknown int
 	debug := openDebugLog()
 	defer debug.Close()
 	var dump *frameDump
@@ -267,7 +283,11 @@ func RunRound(args []string, rect RectFunc, grab GrabFunc) error {
 	}
 	report := func(reason string) {
 		debug.Note("END " + reason)
-		fmt.Fprintf(os.Stderr, "%s（已点击 %d 次，错过 %d 次，抓帧 %d 次，失效帧 %d）\n", reason, clicks, misses, captures, staleFrames)
+		extra := ""
+		if dump == nil {
+			extra = fmt.Sprintf("；命中 %d、落空 %d、未判读 %d", hits, reds, toneUnknown)
+		}
+		fmt.Fprintf(os.Stderr, "%s（已点击 %d 次%s；窗口跳过 %d 次，抓帧 %d 次，失效帧 %d）\n", reason, clicks, extra, misses, captures, staleFrames)
 	}
 
 	started := time.Now()
@@ -346,8 +366,10 @@ func RunRound(args []string, rect RectFunc, grab GrabFunc) error {
 		}
 
 		// 排障落盘：等拍子的时候继续逐帧记录（不进引擎），能看到环一路收到目标的全过程。
+		// 必须比 Due 提前 35ms 收手：dump.Add 会同步编码写 PNG（5~20ms），最后一帧若跨过
+		// Due 就会把按键推迟十几毫秒——20:58 与 21:11 两轮薄带落空的主因之一。
 		if dump != nil {
-			stopAt := plan.Due.Add(-4 * time.Millisecond)
+			stopAt := plan.Due.Add(-35 * time.Millisecond)
 			for time.Now().Before(stopAt) {
 				lay := LayoutFor(client, cfg)
 				gx, gy, gw, gh := StripGrabArgs(lay, int(screenW), int(screenH), rect)
@@ -388,7 +410,31 @@ func RunRound(args []string, rect RectFunc, grab GrabFunc) error {
 		}
 		clicks++
 		lateMs := float64(pressedAt.Sub(plan.Contact)) / float64(time.Millisecond)
-		debug.Note(fmt.Sprintf("CLICK #%d at %v (late=%.1fms, v=%.0fpx/s, hold=%v)", clicks, lay.Click, lateMs, plan.Speed, gymClickHold))
+		dueMs := float64(pressedAt.Sub(plan.Due)) / float64(time.Millisecond)
+		tone := ""
+		if dump == nil {
+			// 正式路径不落盘：点完约 70ms 回读条带颜色，自己数命中/落空，结果写进 CLICK 日志与结束摘要。
+			time.Sleep(70 * time.Millisecond)
+			gx, gy, gw, gh := StripGrabArgs(lay, int(screenW), int(screenH), rect)
+			if img, gerr := grab(gx, gy, gw, gh); gerr == nil {
+				gr, rd := StripTone(img)
+				switch {
+				case gr > rd && gr > 20:
+					hits++
+					tone = ", 结果=命中"
+				case rd > gr && rd > 20:
+					reds++
+					tone = ", 结果=落空"
+				default:
+					toneUnknown++
+					tone = ", 结果=未判读"
+				}
+			} else {
+				toneUnknown++
+				tone = ", 结果=未判读"
+			}
+		}
+		debug.Note(fmt.Sprintf("CLICK #%d at %v (late=%.1fms, v=%.0fpx/s, hold=%v, overshoot=%.1fms%s)", clicks, lay.Click, lateMs, plan.Speed, gymClickHold, dueMs, tone))
 		if dump != nil {
 			dump.Mark(fmt.Sprintf("CLICK #%d late=%.1fms v=%.0f hold=%v", clicks, lateMs, plan.Speed, gymClickHold))
 		}
@@ -406,8 +452,8 @@ func RunRound(args []string, rect RectFunc, grab GrabFunc) error {
 				dump.Add(img, dumpLineDiag(img, cfg, client.Dy(), "post "))
 				time.Sleep(time.Millisecond)
 			}
-		} else {
-			time.Sleep(cfg.Cooldown)
+		} else if rest := cfg.Cooldown - 70*time.Millisecond; rest > 0 {
+			time.Sleep(rest)
 		}
 	}
 }
