@@ -67,7 +67,7 @@ img[hidden]{display:none}img{width:100%;height:auto;display:block}#mapsvg[hidden
 #autoshot .duhint,#shotclean .duhint{margin:8px 0;line-height:1.5;color:#8fa6ac}
 #autoshot .asrow,#shotclean .asrow{display:flex;align-items:center;gap:6px;margin:6px 0}
 #autoshot select,#shotclean select{background:#12383f;color:#c9f2f4;border:1px solid #2d6b74;border-radius:4px;padding:2px 4px;font-size:12.5px}
-#autoshot #asTest,#shotclean #scRun{white-space:nowrap;flex:0 0 auto}
+#autoshot #asTest,#shotclean #scRun,#shotclean #scPurgeTrash{white-space:nowrap;flex:0 0 auto}
 #autoshot .asrow .duhint,#shotclean .asrow .duhint{flex:1 1 auto;min-width:0}
 #asstatus:empty,#scstatus:empty{display:none}
 #asstatus,#scstatus{margin:8px 0 0;line-height:1.5;color:#a9d6bb}

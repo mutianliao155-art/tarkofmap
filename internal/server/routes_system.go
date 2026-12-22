@@ -263,6 +263,15 @@ func RegisterSystemRoutes(mux *http.ServeMux, env *AppEnv) {
 		}
 		json.NewEncoder(w).Encode(automation.CleanShotNow(env.folderOf(), true))
 	}))
+	mux.HandleFunc("POST /shotclean/purge-trash", security.DesktopOnlyHandler(env.isMobile(), func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+r.Host {
+			http.Error(w, "Invalid origin", 403)
+			return
+		}
+		json.NewEncoder(w).Encode(automation.PurgeStagedShotsNow(env.folderOf()))
+	}))
 	mux.HandleFunc("POST /peek", security.DesktopOnlyHandler(env.isMobile(), func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")

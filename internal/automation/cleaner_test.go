@@ -1030,3 +1030,116 @@ func TestListShotFilesFreshSeesNewFile(t *testing.T) {
 		t.Fatalf("Fresh 必须重新读一次目录（否则跟随模式可能漏看新图），实际读了 %d 次", grew)
 	}
 }
+
+// TestRunShotCleanPurgesExpiredAndExcessTrash 锁住暂存区自动淘汰：
+// 即使主目录已在 Keep 以内，暂存区里超过 shotTrashMaxAge 或超出 shotTrashMaxFiles 的
+// 旧自动截图也必须被彻底删除释放空间，而仍在保护期且未超量的暂存图继续保留。
+func TestRunShotCleanPurgesExpiredAndExcessTrash(t *testing.T) {
+	dir := withTempAppDir(t)
+	resetShotMarksForClean(t)
+	resetShotCleanForTest(t)
+
+	oldMaxAge, oldMaxFiles := shotTrashMaxAge, shotTrashMaxFiles
+	shotTrashMaxAge = 24 * time.Hour
+	shotTrashMaxFiles = 3
+	t.Cleanup(func() {
+		shotTrashMaxAge, shotTrashMaxFiles = oldMaxAge, oldMaxFiles
+	})
+
+	if err := SaveShotCleanConfig(ShotCleanConfig{Enabled: true, Keep: 20}); err != nil {
+		t.Fatalf("SaveShotCleanConfig: %v", err)
+	}
+	// 主目录只放 1 张手动图（远低于 Keep=20），验证不会因为 len(auto)<=Keep 跳过暂存区淘汰。
+	manual := touchShot(t, dir, "manual.png", time.Now().Add(-2*time.Hour))
+
+	trash := ShotTrashDir(dir)
+	if err := os.MkdirAll(trash, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	now := time.Now()
+	// 1 张超过 24 小时 + 4 张近期图 → 共 5 张，maxFiles=3 且最旧那张超龄，应删最旧 2 张，留最新 3 张。
+	writeShotBytes(t, trash, shotNameAt(now.Add(-48*time.Hour), "old0"), now.Add(-48*time.Hour), "0123456789")
+	for i := 0; i < 4; i++ {
+		when := now.Add(-time.Duration(4-i) * time.Hour)
+		writeShotBytes(t, trash, shotNameAt(when, "recent"+itoa(i)), when, "abcdefghij")
+	}
+
+	deleted, freed, err := RunShotClean(dir, false)
+	if err != nil {
+		t.Fatalf("RunShotClean: %v", err)
+	}
+	if deleted != 2 {
+		t.Fatalf("deleted = %d, want 2（1 张超龄 + 1 张超量）", deleted)
+	}
+	if freed != 20 {
+		t.Fatalf("freed = %d, want 20", freed)
+	}
+	if left := stagedNames(t, dir); len(left) != 3 {
+		t.Fatalf("暂存区应剩 3 张，实际 %d：%v", len(left), left)
+	}
+	if _, err := os.Stat(manual); err != nil {
+		t.Fatalf("主目录手动截图不能动: %v", err)
+	}
+}
+
+// TestPurgeStagedShotsNowEmptiesTrash 锁住「清空暂存区」接口：
+// 立即删除暂存区全部 PNG 并释放字节，不影响主目录文件。
+func TestPurgeStagedShotsNowEmptiesTrash(t *testing.T) {
+	dir := withTempAppDir(t)
+	resetShotMarksForClean(t)
+	resetShotCleanForTest(t)
+
+	live := touchShot(t, dir, "live.png", time.Now().Add(-time.Hour))
+	trash := ShotTrashDir(dir)
+	if err := os.MkdirAll(trash, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	writeShotBytes(t, trash, "t1.png", time.Now().Add(-2*time.Hour), "12345")
+	writeShotBytes(t, trash, "t2.png", time.Now().Add(-1*time.Hour), "67890")
+
+	view := PurgeStagedShotsNow(dir)
+	if view.StagedCount != 0 || view.StagedBytes != 0 {
+		t.Fatalf("清空后暂存区应归零，实际 %+v", view)
+	}
+	if view.Deleted != 2 || view.Freed != 10 {
+		t.Fatalf("应累计删除 2 张 / 10 字节，实际 deleted=%d freed=%d", view.Deleted, view.Freed)
+	}
+	if _, err := os.Stat(live); err != nil {
+		t.Fatalf("主目录文件不能被清空暂存区波及: %v", err)
+	}
+}
+
+// TestRunShotCleanUnmarksStagedFiles 锁住收进暂存区后同步释放 shotMarks.files 额度。
+func TestRunShotCleanUnmarksStagedFiles(t *testing.T) {
+	dir := withTempAppDir(t)
+	resetShotMarksForClean(t)
+	resetShotCleanForTest(t)
+
+	if err := SaveShotCleanConfig(ShotCleanConfig{Enabled: true, Keep: 20}); err != nil {
+		t.Fatalf("SaveShotCleanConfig: %v", err)
+	}
+	base := time.Now().Add(-3 * time.Hour).Truncate(time.Minute)
+	for i := 0; i < 24; i++ {
+		when := base.Add(time.Duration(i) * time.Minute)
+		name := shotNameAt(when, "u"+itoa(i))
+		touchShot(t, dir, name, when)
+		MarkAutoShotFile(name)
+	}
+	if _, _, err := RunShotClean(dir, false); err != nil {
+		t.Fatalf("RunShotClean: %v", err)
+	}
+	shotMarks.Lock()
+	gotLen := len(shotMarks.files)
+	shotMarks.Unlock()
+	if gotLen != 20 {
+		t.Fatalf("移出 4 张后 shotMarks.files 应剩 20 条，实际 %d", gotLen)
+	}
+}
+
+// TestObserveNewShotFileWindowBelowMinInterval 锁住观察窗严格小于最小自动截图间隔（3 秒），
+// 防止 3 秒连拍时下一拍撞进上一拍的观察窗导致漏登记。
+func TestObserveNewShotFileWindowBelowMinInterval(t *testing.T) {
+	if autoShotObserve >= 3*time.Second {
+		t.Fatalf("autoShotObserve = %v，必须严格小于最小自动截图间隔 3s", autoShotObserve)
+	}
+}

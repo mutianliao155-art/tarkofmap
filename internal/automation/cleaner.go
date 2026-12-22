@@ -36,10 +36,18 @@ const (
 	shotCleanEvery = 20 * time.Second
 	shotMinAge     = 60 * time.Second // 太新的不收，可能正在被读
 
-	// shotTrashDirName 是截图目录内的固定隐藏暂存区名。清理不再永久删除，
-	// 而是把超额的已登记自动截图挪进这里，随时能搬回来。
+	// shotTrashDirName 是截图目录内的固定隐藏暂存区名。清理先将超额的已登记自动截图
+	// 挪进这里作为可恢复缓冲，超过暂存区保留时长或数量上限后再彻底删除以释放空间。
 	// ListShotFiles 只收 .png 文件、跳过子目录，所以暂存区不会混进截图计数或定位扫描。
 	shotTrashDirName = ".tarkovmap-trash"
+)
+
+// 暂存区自动淘汰阈值（变量便于单测覆盖）：
+// 超过 shotTrashMaxAge 或超出最近 shotTrashMaxFiles 张的已暂存自动截图会被彻底删除，
+// 防止 .tarkovmap-trash 无限膨胀占满硬盘。
+var (
+	shotTrashMaxAge   = 24 * time.Hour
+	shotTrashMaxFiles = 200
 )
 
 var shotMarks struct {
@@ -147,6 +155,43 @@ func MarkAutoShotFile(name string) {
 	if len(shotMarks.files) > shotMarkCap {
 		shotMarks.files = shotMarks.files[len(shotMarks.files)-shotMarkCap:]
 	}
+	shotMarks.dirty = true
+	if time.Since(shotMarks.lastSave) > 10*time.Second {
+		saveShotMarksLocked()
+	}
+}
+
+// unmarkAutoShotFiles 从精确登记集合里移除已经移出主目录的文件名，
+// 避免暂存区里的旧记录长期占满 shotMarkCap(4000) 挤掉主目录里还在的自动截图。
+func unmarkAutoShotFiles(names []string) {
+	if len(names) == 0 {
+		return
+	}
+	drop := make(map[string]bool, len(names))
+	for _, n := range names {
+		if n != "" {
+			drop[n] = true
+		}
+	}
+	if len(drop) == 0 {
+		return
+	}
+	loadShotMarks()
+	shotMarks.Lock()
+	defer shotMarks.Unlock()
+	kept := shotMarks.files[:0]
+	removed := false
+	for _, f := range shotMarks.files {
+		if drop[f] {
+			removed = true
+			continue
+		}
+		kept = append(kept, f)
+	}
+	if !removed {
+		return
+	}
+	shotMarks.files = kept
 	shotMarks.dirty = true
 	if time.Since(shotMarks.lastSave) > 10*time.Second {
 		saveShotMarksLocked()
@@ -490,8 +535,9 @@ var shotClean struct {
 	PendingCount int
 	PendingBytes int64
 
-	// 暂存区：超额的已登记自动截图挪进这里（不是永久删除），可 RestoreStagedShots 搬回。
+	// 暂存区：超额的已登记自动截图先挪进这里作为可恢复缓冲，超期或超量后再彻底删除。
 	StagedCount int
+	StagedBytes int64
 	StagedDir   string
 	LastStaged  int
 }
@@ -516,10 +562,12 @@ type ShotCleanView struct {
 	PendingCount int    `json:"pendingCount,omitempty"`
 	PendingBytes int64  `json:"pendingBytes,omitempty"`
 
-	// 暂存区（.tarkovmap-trash）：清理只把超额的自动截图挪进去，不再永久删除。
-	// 两个字段都是可选的，老前端读不到就当没有；stagedDir 在暂存区为空时省略。
+	// 暂存区（.tarkovmap-trash）：超额的自动截图先挪进去缓冲，超期或超量后彻底删除。
+	// 以下字段均为可选，老前端读不到就当没有；stagedDir 在暂存区为空时省略。
 	StagedCount int    `json:"stagedCount,omitempty"`
+	StagedBytes int64  `json:"stagedBytes,omitempty"`
 	StagedDir   string `json:"stagedDir,omitempty"`
+	LastStaged  int    `json:"lastStaged,omitempty"`
 }
 
 // ShotCleanSnapshot 汇总清理状态给页面轮询（含 5 秒内的目录计数快照）。
@@ -546,7 +594,9 @@ func ShotCleanSnapshot(dir string) ShotCleanView {
 		PendingBytes: shotClean.PendingBytes,
 
 		StagedCount: shotClean.StagedCount,
+		StagedBytes: shotClean.StagedBytes,
 		StagedDir:   shotClean.StagedDir,
+		LastStaged:  shotClean.LastStaged,
 	}
 	return view
 }
@@ -590,12 +640,16 @@ func refreshShotCounts(dir string) {
 	// 混进暂存区会让页面显示的总数比文件夹里实际看到的还多。
 	stagedFiles, stagedErr := ListStagedShots(dir)
 	staged, stagedDir := len(stagedFiles), ""
+	var stagedBytes int64
 	if staged > 0 {
 		stagedDir = ShotTrashDir(dir)
+		for _, f := range stagedFiles {
+			stagedBytes += f.Size
+		}
 	}
 	shotClean.Lock()
 	shotClean.Total, shotClean.Auto = total, auto
-	shotClean.StagedCount, shotClean.StagedDir = staged, stagedDir
+	shotClean.StagedCount, shotClean.StagedBytes, shotClean.StagedDir = staged, stagedBytes, stagedDir
 	shotClean.Folder, shotClean.Scanned = dir, time.Now()
 	if err != nil {
 		shotClean.Error = "读取截图文件夹失败：" + err.Error()
@@ -605,11 +659,59 @@ func refreshShotCounts(dir string) {
 	shotClean.Unlock()
 }
 
-// RunShotClean 保留最近 Keep 张已登记的自动截图，把更早的移进暂存区（手动截图不动）。
+// purgeTrashFiles 清理暂存区（.tarkovmap-trash）里的自动截图。
 //
-// deleted/freed 的语义保持不变（真删掉的张数 / 释放的字节），但现在正常路径不删任何东西：
-// 超额的自动截图只是挪进 shotTrashDirName，随时能 RestoreStagedShots 搬回来。
-// 只有「挪不动」时（HIPS 拦了截图目录写操作）才退回 blocked → writePurgeBat 兜底。
+// purgeAll 为 false 时只删除超过 shotTrashMaxAge（默认 24 小时）或超出最近
+// shotTrashMaxFiles（默认 200 张）的旧图；purgeAll 为 true 时清空整个暂存区。
+// 暂存区里只存放已确认归属本程序并被收走的自动截图，手动截图绝不进这里。
+func purgeTrashFiles(dir string, purgeAll bool) (deleted int, freed int64, blockedPaths []string, blockedBytes int64, err error) {
+	trash := ShotTrashDir(dir)
+	if trash == "" {
+		return 0, 0, nil, 0, nil
+	}
+	staged, err := ListStagedShots(dir)
+	if err != nil {
+		return 0, 0, nil, 0, err
+	}
+	if len(staged) == 0 {
+		return 0, 0, nil, 0, nil
+	}
+	now := time.Now()
+	excess := 0
+	if !purgeAll && shotTrashMaxFiles >= 0 && len(staged) > shotTrashMaxFiles {
+		excess = len(staged) - shotTrashMaxFiles
+	}
+	var deletedNames []string
+	for i, f := range staged {
+		shouldPurge := purgeAll ||
+			i < excess ||
+			(shotTrashMaxAge > 0 && now.Sub(f.Mod) > shotTrashMaxAge)
+		if !shouldPurge {
+			continue
+		}
+		p := filepath.Join(trash, f.Name)
+		if rmErr := os.Remove(p); rmErr == nil {
+			deleted++
+			freed += f.Size
+			deletedNames = append(deletedNames, f.Name)
+		} else if !os.IsNotExist(rmErr) {
+			blockedPaths = append(blockedPaths, p)
+			blockedBytes += f.Size
+		}
+	}
+	if deleted > 0 {
+		// 同步清理旧版本遗留在 shotMarks.files 中的暂存区记录。
+		unmarkAutoShotFiles(deletedNames)
+		InvalidateShotIndex(trash)
+	}
+	return deleted, freed, blockedPaths, blockedBytes, nil
+}
+
+// RunShotClean 保留最近 Keep 张已登记的自动截图，把更早的移进暂存区（手动截图不动），
+// 同时淘汰暂存区里超期（默认 >24h）或超量（默认 >200 张）的旧自动截图以真正释放磁盘空间。
+//
+// deleted/freed 反映本轮从暂存区真正删除的张数与释放的字节；刚挪进暂存区且未超期/超量的图
+// 仍保留可恢复缓冲（deleted=0）。遇到 HIPS 拦截写操作时退回 blocked → writePurgeBat 兜底。
 func RunShotClean(dir string, force bool) (deleted int, freed int64, err error) {
 	cfg := LoadShotCleanConfig()
 	if !cfg.Enabled && !force {
@@ -634,58 +736,64 @@ func RunShotClean(dir string, force bool) (deleted int, freed int64, err error) 
 	shotClean.Lock()
 	shotClean.LastStaged = 0
 	shotClean.Unlock()
-	if len(auto) <= cfg.Keep {
-		// 已经回到保留线以内：上一轮攒下的「待清理」提示不再成立，清掉它。
-		// 这一条不能漏——否则用户双击跑完 bat、自动截图降到 keep 以下，
-		// 下一轮直接在这里 return，页面会一直挂着「还有 30 张删不动」的假警报。
-		clearPendingPurge()
-		return 0, 0, nil
-	}
-	cut := time.Now().Add(-shotMinAge)
-	var blocked []mapstate.ShotFile // 挪不进暂存区的，才写成批处理等用户双击
+
+	var blockedPaths []string
+	var blockedBytes int64
 	staged := 0
-	for _, f := range auto[:len(auto)-cfg.Keep] {
-		if f.Mod.After(cut) {
-			continue
+	var stagedOrigNames []string
+
+	if len(auto) > cfg.Keep {
+		cut := time.Now().Add(-shotMinAge)
+		for _, f := range auto[:len(auto)-cfg.Keep] {
+			if f.Mod.After(cut) {
+				continue
+			}
+			if _, err := stageShotFile(dir, f.Name); err == nil {
+				staged++ // 进暂存区了：可恢复，不算删除
+				stagedOrigNames = append(stagedOrigNames, f.Name)
+				continue
+			}
+			// 挪不动基本只有一种原因：HIPS 拦了本程序的进程树（见 cleaner_purge.go 顶部注释）。
+			// 这里不逐张尝试别的 API——实测那几条路全被拦，只是白花时间。
+			blockedPaths = append(blockedPaths, filepath.Join(dir, f.Name))
+			blockedBytes += f.Size
 		}
-		if _, err := stageShotFile(dir, f.Name); err == nil {
-			staged++ // 进暂存区了：可恢复，不算删除
-			continue
+		shotClean.Lock()
+		shotClean.LastStaged = staged
+		shotClean.Unlock()
+		if staged > 0 {
+			// 已移出主目录的名字从 shotMarks.files 剔除，腾出 4000 条登记额度，
+			// 且用户日后手动恢复它们时不会被下一轮自动清理再次收走。
+			unmarkAutoShotFiles(stagedOrigNames)
+			// 目录里的文件刚被挪走：共享索引必须立刻作废，否则定位 / 跟随 / 计数在
+			// 下一次轻量检测之前还会把这些已经不存在的文件当成截图（选图会选中空路径）。
+			InvalidateShotIndex(dir)
+			InvalidateShotIndex(ShotTrashDir(dir))
 		}
-		// 挪不动基本只有一种原因：HIPS 拦了本程序的进程树（见 cleaner_purge.go 顶部注释）。
-		// 这里不逐张尝试别的 API——实测那几条路全被拦，只是白花时间。
-		blocked = append(blocked, f)
 	}
-	shotClean.Lock()
-	shotClean.LastStaged = staged
-	shotClean.Unlock()
-	if staged > 0 {
-		// 目录里的文件刚被挪走：共享索引必须立刻作废，否则定位 / 跟随 / 计数在
-		// 下一次轻量检测之前还会把这些已经不存在的文件当成截图（选图会选中空路径）。
-		InvalidateShotIndex(dir)
-		InvalidateShotIndex(ShotTrashDir(dir))
-	}
-	if len(blocked) > 0 {
-		paths := make([]string, 0, len(blocked))
-		var sum int64
-		for _, f := range blocked {
-			paths = append(paths, filepath.Join(dir, f.Name))
-			sum += f.Size
-		}
-		if bat, n := writePurgeBat(paths); n > 0 {
+
+	// 即使主目录已在 Keep 以内，也要检查暂存区是否有超期或超量的旧自动截图需要彻底删除。
+	trashDel, trashFreed, trashBlocked, trashBlockedBytes, trashErr := purgeTrashFiles(dir, false)
+	deleted += trashDel
+	freed += trashFreed
+	blockedPaths = append(blockedPaths, trashBlocked...)
+	blockedBytes += trashBlockedBytes
+
+	if len(blockedPaths) > 0 {
+		if bat, n := writePurgeBat(blockedPaths); n > 0 {
 			// 批处理还没被执行，这几个数只是「待清理」，不能当成已释放。
 			shotClean.Lock()
 			shotClean.PendingBat = bat
 			shotClean.PendingCount = n
-			shotClean.PendingBytes = sum
+			shotClean.PendingBytes = blockedBytes
 			shotClean.Unlock()
 		}
-	} else {
+	} else if trashErr == nil {
 		// 上一轮攒的 bat 已经被用户点过（或本来就没拦住），清掉待清理状态，
 		// 否则页面会一直挂着一条早就不成立的「请双击」提示。
 		clearPendingPurge()
 	}
-	return deleted, freed, nil
+	return deleted, freed, trashErr
 }
 
 // clearPendingPurge 撤销「待清理」状态。注意它只清状态、不删 bat 文件：
@@ -720,11 +828,59 @@ func CleanShotNow(dir string, force bool) ShotCleanView {
 	}
 	shotClean.Deleted += deleted
 	shotClean.Freed += freed
-	if staged > 0 {
-		shotClean.Last = time.Now().Format("15:04:05") + " 收走 " + itoa(staged) + " 张到暂存区"
+	nowStr := time.Now().Format("15:04:05")
+	switch {
+	case staged > 0 && deleted > 0:
+		shotClean.Last = nowStr + " 收走 " + itoa(staged) + " 张，彻底删 " + itoa(deleted) + " 张"
+	case staged > 0:
+		shotClean.Last = nowStr + " 收走 " + itoa(staged) + " 张到暂存区"
+	case deleted > 0:
+		shotClean.Last = nowStr + " 彻底删了 " + itoa(deleted) + " 张"
 	}
+	shotClean.Scanned = time.Time{} // 强制重数
+	shotClean.Unlock()
+	return ShotCleanSnapshot(dir)
+}
+
+// PurgeStagedShotsNow 立刻清空暂存区（.tarkovmap-trash）里的所有自动截图并释放磁盘空间。
+func PurgeStagedShotsNow(dir string) ShotCleanView {
+	if dir == "" {
+		return ShotCleanSnapshot(dir)
+	}
+	shotClean.Lock()
+	if shotClean.Running {
+		shotClean.Unlock()
+		return ShotCleanSnapshot(dir)
+	}
+	shotClean.Running = true
+	shotClean.LastStaged = 0
+	shotClean.Unlock()
+
+	deleted, freed, blockedPaths, blockedBytes, purgeErr := purgeTrashFiles(dir, true)
+
+	if len(blockedPaths) > 0 {
+		if bat, n := writePurgeBat(blockedPaths); n > 0 {
+			shotClean.Lock()
+			shotClean.PendingBat = bat
+			shotClean.PendingCount = n
+			shotClean.PendingBytes = blockedBytes
+			shotClean.Unlock()
+		}
+	} else if purgeErr == nil {
+		clearPendingPurge()
+	}
+
+	shotClean.Lock()
+	shotClean.Running = false
+	if purgeErr != nil {
+		shotClean.Error = purgeErr.Error()
+	} else {
+		shotClean.Error = ""
+	}
+	shotClean.Deleted += deleted
+	shotClean.Freed += freed
 	if deleted > 0 {
-		shotClean.Last = time.Now().Format("15:04:05") + " 删了 " + itoa(deleted) + " 张"
+		shotClean.Last = time.Now().Format("15:04:05") + " 清空暂存区 " + itoa(deleted) + " 张"
 	}
 	shotClean.Scanned = time.Time{} // 强制重数
 	shotClean.Unlock()

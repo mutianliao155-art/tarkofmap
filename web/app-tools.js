@@ -91,6 +91,7 @@ if (!MINI_MODE) setInterval(() => { if (!document.hidden) asLoad(); }, 2000);
 const scEnabled = document.querySelector('#scEnabled');
 const scKeep = document.querySelector('#scKeep');
 const scLine = document.querySelector('#scstatus');
+const scPurgeBtn = document.querySelector('#scPurgeTrash');
 let scNote = {text: '', until: 0};
 function scNoteSet(text, ms) {
   scNote = {text, until: Date.now() + (ms || 6000)};
@@ -104,6 +105,10 @@ function fmtBytes(n) {
   return n + ' B';
 }
 function scPaint(s) {
+  if (scPurgeBtn) {
+    scPurgeBtn.disabled = !(s.stagedCount > 0);
+    scPurgeBtn.textContent = s.stagedCount > 0 ? ('清空暂存区 (' + s.stagedCount + ')') : '清空暂存区';
+  }
   if (Date.now() < scNote.until) {
     scLine.textContent = scNote.text;
     return;
@@ -120,7 +125,8 @@ function scPaint(s) {
   bits.push('文件夹里 ' + (s.total || 0) + ' 张');
   bits.push('其中自动 ' + (s.auto || 0) + ' 张');
   bits.push('保留最近 ' + s.keep + ' 张');
-  if (s.deleted) bits.push('已删 ' + s.deleted + ' 张 / ' + fmtBytes(s.freed));
+  if (s.stagedCount) bits.push('暂存区 ' + s.stagedCount + ' 张' + (s.stagedBytes ? ' / ' + fmtBytes(s.stagedBytes) : ''));
+  if (s.deleted) bits.push('已彻底删 ' + s.deleted + ' 张 / ' + fmtBytes(s.freed));
   if (s.blocked) bits.push('还有 ' + s.pendingCount + ' 张删不动（' + fmtBytes(s.pendingBytes) + '），已生成清理脚本');
   if (s.last) bits.push('最近一次 ' + s.last);
   if (s.error) bits.push(s.error);
@@ -158,15 +164,35 @@ document.querySelector('#scRun').onclick = async () => {
     scNoteSet('清理失败：' + e);
   }
 };
+if (scPurgeBtn) {
+  scPurgeBtn.onclick = async () => {
+    try {
+      const r = await fetch('shotclean/purge-trash', {method: 'POST'});
+      if (!r.ok) {
+        scNoteSet('清空暂存区失败：HTTP ' + r.status);
+        return;
+      }
+      const d = await r.json();
+      scNoteSet(scRunNote(d), 12000);
+      scPaint(d);
+    } catch (e) {
+      scNoteSet('清空暂存区失败：' + e);
+    }
+  };
+}
 // scRunNote 把一次清理的结果说成人话。删不动时必须给出下一步动作——
-// 以前这里对 deleted:0 一律回「没有可删的」，把 HIPS 拦截伪装成了「本来就没东西删」。
+// 以前这里对 deleted:0 一律回「没有可删的」，把 HIPS 拦截或收进暂存区伪装成了「本来就没东西删」。
 function scRunNote(d) {
   if (d.blocked && d.pendingCount) {
     return '删不动 ' + d.pendingCount + ' 张（' + fmtBytes(d.pendingBytes) + '）：安全软件拦住了本程序的删除操作。' +
            '已生成 ' + d.pendingBat + '，双击运行一次即可清掉。';
   }
-  if (d.deleted) return '删了 ' + d.deleted + ' 张，释放 ' + fmtBytes(d.freed);
-  return '没有可删的（自动截图还没超过保留张数）';
+  if (d.last) {
+    const extra = d.stagedCount ? ('（暂存区现有 ' + d.stagedCount + ' 张' + (d.stagedBytes ? ' / ' + fmtBytes(d.stagedBytes) : '') + '）') : '';
+    return d.last + extra;
+  }
+  if (d.deleted) return '已彻底删 ' + d.deleted + ' 张，释放 ' + fmtBytes(d.freed);
+  return '没有可清理的（自动截图未超过保留张数）';
 }
 scEnabled.onchange = scSave;
 scKeep.onchange = scSave;
